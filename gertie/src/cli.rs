@@ -35,6 +35,10 @@ USAGE:
                                      its output contract, with the contracts
                                      and without (live calls); --endpoint
                                      NAME as above
+    gertie eval handoff              run one long task three ways per model:
+                                     as is, with early compaction, and handed
+                                     to a fresh session with a brief (live
+                                     calls); --endpoint NAME as above
 
 OPTIONS:
     --config <PATH>    config file (default: the standard config dir)
@@ -100,6 +104,12 @@ pub enum Command {
     /// `gertie eval state` (#55): answering workspace questions with the
     /// workspace state at turn start and without, per model.
     EvalState {
+        config: Option<PathBuf>,
+        endpoints: Vec<String>,
+    },
+    /// `gertie eval handoff` (#61): a long task with no intervention,
+    /// with compaction and handed to a fresh session, per model.
+    EvalHandoff {
         config: Option<PathBuf>,
         endpoints: Vec<String>,
     },
@@ -214,14 +224,24 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 }
                 Ok(Command::EvalState { config, endpoints })
             }
+            [suite] if suite == "handoff" => {
+                if !settings.is_empty() {
+                    return Err(UsageError(
+                        "eval handoff varies the turn budgets itself; --set belongs to eval \
+                         memory"
+                            .into(),
+                    ));
+                }
+                Ok(Command::EvalHandoff { config, endpoints })
+            }
             [] => Err(UsageError(
                 "eval needs a suite: `gertie eval memory`, `gertie eval nav`, `gertie eval \
-                 state` or `gertie eval agents`"
+                 state`, `gertie eval agents` or `gertie eval handoff`"
                     .into(),
             )),
             [other, ..] => Err(UsageError(format!(
-                "unknown eval suite: {other} (the suites are `memory`, `nav`, `state` and \
-                 `agents`)"
+                "unknown eval suite: {other} (the suites are `memory`, `nav`, `state`, \
+                 `agents` and `handoff`)"
             ))),
         };
     }
@@ -461,6 +481,14 @@ mod tests {
                 endpoints: Vec::new()
             }
         );
+        assert_eq!(
+            parse_arguments(&["eval", "handoff", "--endpoint", "a"]).unwrap(),
+            Command::EvalHandoff {
+                config: None,
+                endpoints: vec!["a".into()]
+            }
+        );
+        assert!(parse_arguments(&["eval", "handoff", "--set", "repo_map=false"]).is_err());
         assert!(parse_arguments(&["eval"]).is_err());
         assert!(parse_arguments(&["eval", "speed"]).is_err());
         assert!(parse_arguments(&["run", "--endpoint", "a", "hi"]).is_err());

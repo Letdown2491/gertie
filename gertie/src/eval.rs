@@ -347,6 +347,29 @@ pub(crate) fn config_for(
             }
         }
     }
+    let turn = [
+        (
+            "max_tool_rounds",
+            overrides.max_tool_rounds.map(|n| n as i64),
+        ),
+        ("grace_rounds", overrides.grace_rounds.map(|n| n as i64)),
+        (
+            "compact_at_tokens",
+            overrides.compact_at_tokens.map(|n| n as i64),
+        ),
+    ];
+    if turn.iter().any(|(_, value)| value.is_some()) {
+        let section = table
+            .entry("turn")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        if let Some(section) = section.as_table_mut() {
+            for (key, value) in turn {
+                if let Some(value) = value {
+                    section.insert(key.into(), toml::Value::Integer(value));
+                }
+            }
+        }
+    }
     if let Some(enabled) = overrides.repo_map {
         let section = table
             .entry("repo_map")
@@ -377,6 +400,11 @@ pub struct Overrides {
     /// The built-in agent types without their output contracts, as
     /// `[[agents]]` entries (#53's before arm).
     pub uncontracted_agents: bool,
+    /// `[turn]` budgets for a run (#61): rounds before the wrap-up
+    /// nudge, grace after it, and the compaction threshold.
+    pub max_tool_rounds: Option<usize>,
+    pub grace_rounds: Option<usize>,
+    pub compact_at_tokens: Option<u64>,
 }
 
 impl Overrides {
@@ -478,49 +506,16 @@ pub(crate) fn run_fixture(
     if let Some(error) = boot.config_error.clone() {
         return failed(root, error);
     }
-    let Some(provider) = boot.provider() else {
-        return failed(root, "no endpoint".into());
-    };
-    provider.refresh_window();
-    let context_window = boot.compaction_window(provider.context_window());
-    let provider: std::sync::Arc<dyn gertie_core::Provider> = provider;
     let session = match boot.store.create_session(name) {
         Ok(session) => session,
         Err(error) => return failed(root, error.to_string()),
     };
-    let _ = boot
-        .store
-        .append_message(session, None, gertie_core::Role::User, prompt);
-    let mut approve = |_: &gertie_core::ToolCall| gertie_core::PermissionDecision::Approve;
-    let (outcome, text) = crate::headless::drive_turn(
-        &boot,
-        provider,
-        context_window,
-        session,
-        prompt.to_string(),
-        &mut approve,
-    );
-    let error = match outcome {
-        crate::headless::Outcome::Done => None,
-        crate::headless::Outcome::CutOff { reason } => Some(reason.note()),
-        crate::headless::Outcome::Error { message }
-        | crate::headless::Outcome::Limited { message }
-        | crate::headless::Outcome::Budgeted { message } => Some(message),
+    let (outcome, text) = match drive(&boot, session, prompt) {
+        Ok(turn) => turn,
+        Err(error) => return failed(root, error),
     };
-    let calls = boot
-        .store
-        .load_messages(session)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| row.role == gertie_core::Role::Tool)
-        .map(|row| {
-            (
-                row.tool_name.unwrap_or_default(),
-                row.tool_arguments.unwrap_or_default(),
-                row.content,
-            )
-        })
-        .collect();
+    let error = outcome_error(outcome);
+    let calls = tool_calls(&boot, session);
     let tier = root.join(".gertie/memory");
     let entries = boot
         .memory
@@ -539,6 +534,63 @@ pub(crate) fn run_fixture(
         error,
         _fixture: Some(dir),
     }
+}
+
+/// One turn of `prompt` in `session`, every call approved.
+pub(crate) fn drive(
+    boot: &crate::bootstrap::Bootstrap,
+    session: gertie_core::SessionId,
+    prompt: &str,
+) -> Result<(crate::headless::Outcome, String), String> {
+    let Some(provider) = boot.provider() else {
+        return Err("no endpoint".into());
+    };
+    provider.refresh_window();
+    let context_window = boot.compaction_window(provider.context_window());
+    let provider: std::sync::Arc<dyn gertie_core::Provider> = provider;
+    let _ = boot
+        .store
+        .append_message(session, None, gertie_core::Role::User, prompt);
+    let mut approve = |_: &gertie_core::ToolCall| gertie_core::PermissionDecision::Approve;
+    Ok(crate::headless::drive_turn(
+        boot,
+        provider,
+        context_window,
+        session,
+        prompt.to_string(),
+        &mut approve,
+    ))
+}
+
+/// What went wrong with a turn, None when it finished.
+pub(crate) fn outcome_error(outcome: crate::headless::Outcome) -> Option<String> {
+    match outcome {
+        crate::headless::Outcome::Done => None,
+        crate::headless::Outcome::CutOff { reason } => Some(reason.note()),
+        crate::headless::Outcome::Error { message }
+        | crate::headless::Outcome::Limited { message }
+        | crate::headless::Outcome::Budgeted { message } => Some(message),
+    }
+}
+
+/// A session's tool calls, (tool, arguments, result) in order.
+pub(crate) fn tool_calls(
+    boot: &crate::bootstrap::Bootstrap,
+    session: gertie_core::SessionId,
+) -> Vec<(String, String, String)> {
+    boot.store
+        .load_messages(session)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.role == gertie_core::Role::Tool)
+        .map(|row| {
+            (
+                row.tool_name.unwrap_or_default(),
+                row.tool_arguments.unwrap_or_default(),
+                row.content,
+            )
+        })
+        .collect()
 }
 
 /// One endpoint's row.
