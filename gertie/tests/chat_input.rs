@@ -782,6 +782,53 @@ fn the_running_work_side_is_a_now_line_and_a_growing_list() {
             "1. Writing notes.md (waiting on you)".to_string(),
         ]
     );
+
+    // Approved and done, the same list in the same order: only the
+    // endings changed, and the write says how much it changed.
+    let card = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .pending_card_index_for_test("write_file")
+            .expect("the write waits")
+    });
+    fixture.act(|window, cx| window.click(format!("approve-{card}"), cx));
+    let finished = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .work_lines_for_test()
+        })
+    };
+    let mut done = Vec::new();
+    for _ in 0..4000 {
+        pump(&mut fixture, 1);
+        let streaming = fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .streaming_state_for_test()
+        });
+        if !streaming {
+            done = finished(&mut fixture);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(
+        done,
+        vec![
+            "Read 2 files: a.rs, b.rs".to_string(),
+            "1. Wrote notes.md: +1 −0".to_string(),
+        ]
+    );
 }
 
 /// #97: a call shows on the work side while the model is still writing
@@ -5048,15 +5095,27 @@ fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
             window.try_find("work-pane").is_some(),
             "the strip opens what the turn left behind"
         );
+        // One view (#101): the write is a line, its card a click away.
+        assert!(
+            window.try_find("live-step-2").is_some(),
+            "the write is a line in the list"
+        );
+        assert!(
+            window.try_find("edit-card-2").is_none(),
+            "collapsed until asked"
+        );
+        assert!(window.try_find("approve-2").is_none(), "nothing waits now");
+    });
+    fixture.act(|window, cx| window.click("live-step-2", cx));
+    fixture.act(|window, _| {
         assert!(
             window.try_find("edit-card-2").is_some(),
-            "the write is an edit card"
+            "the line opens the write's edit card"
         );
         assert!(
             window.try_find("edit-overview-2").is_some(),
             "with a strip of where in the file it changed"
         );
-        assert!(window.try_find("approve-2").is_none(), "nothing waits now");
     });
 }
 

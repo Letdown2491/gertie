@@ -125,7 +125,9 @@ impl ChatView {
             };
             // Asks and memory live in the words; bookkeeping nowhere.
             let pending = matches!(status, ToolStatus::Pending(_));
-            if !pending && matches!(item.kind, Kind::Quiet | Kind::Ask | Kind::Memory) {
+            if matches!(item.kind, Kind::Ask | Kind::Memory)
+                || (item.kind == Kind::Quiet && !pending)
+            {
                 continue;
             }
             let running = matches!(status, ToolStatus::Running);
@@ -159,13 +161,18 @@ impl ChatView {
             let ending = match status {
                 ToolStatus::Pending(_) => Ending::Waiting,
                 ToolStatus::Running => Ending::Running,
+                ToolStatus::Done(result) if crate::tools_ui::result_failed(result) => {
+                    Ending::Failed(crate::tools_ui::result_summary(&call.name, result))
+                }
+                // An edit says how much it changed, the same counts its
+                // card's diff has.
+                ToolStatus::Done(_) if item.kind == Kind::Edit => Ending::Done(
+                    self.patch_for(item.index, call)
+                        .map(|patch| format!("+{} −{}", patch.adds, patch.removes))
+                        .unwrap_or_default(),
+                ),
                 ToolStatus::Done(result) => {
-                    let summary = crate::tools_ui::result_summary(&call.name, result);
-                    if crate::tools_ui::result_failed(result) {
-                        Ending::Failed(summary)
-                    } else {
-                        Ending::Done(summary)
-                    }
+                    Ending::Done(crate::tools_ui::result_summary(&call.name, result))
                 }
             };
             lines.push(LiveLine {
@@ -242,6 +249,13 @@ impl ChatView {
         }
     }
 
+    /// The work side's list as words, running or done (#101).
+    pub fn work_lines_for_test(&self) -> Vec<String> {
+        self.work_view()
+            .map(|view| self.live_lines(&view).iter().map(LiveLine::text).collect())
+            .unwrap_or_default()
+    }
+
     /// The now line's words: the one thing happening, by precedence.
     pub(crate) fn now_text(&self, view: &WorkView) -> String {
         let span = &self.turns[view.start..view.end];
@@ -312,30 +326,67 @@ impl ChatView {
     pub(crate) fn render_live_lines(
         &mut self,
         view: &WorkView,
+        mut waiting: std::collections::HashMap<usize, AnyElement>,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let lines = self.live_lines(view);
-        // Follow the bottom as lines are added, unless the user has
-        // scrolled up to read.
-        let at_bottom = {
-            let offset = self.work_scroll.offset().y;
-            let max = self.work_scroll.max_offset().y;
-            offset <= -max + px(24.)
-        };
-        if lines.len() != self.live_seen && at_bottom {
-            self.work_scroll.scroll_to_bottom();
+        // While the turn runs, follow the bottom as lines are added,
+        // unless the user has scrolled up to read.
+        if view.running {
+            let at_bottom = {
+                let offset = self.work_scroll.offset().y;
+                let max = self.work_scroll.max_offset().y;
+                offset <= -max + px(24.)
+            };
+            if lines.len() != self.live_seen && at_bottom {
+                self.work_scroll.scroll_to_bottom();
+            }
         }
         self.live_seen = lines.len();
+        // A mark in the words asked for this step: open its line's card
+        // and bring it into view.
+        let wanted = self.pending_card_scroll.take().and_then(|number| {
+            let index = lines
+                .iter()
+                .find(|line| line.number == Some(number))
+                .and_then(|line| line.index)?;
+            self.live_open.insert(index);
+            Some(index)
+        });
         let mut elements = Vec::new();
+        let mut scroll_to = None;
         for line in lines {
-            let open = line
-                .index
-                .is_some_and(|index| self.live_open.contains(&index));
-            elements.push(self.render_live_line(&line, pal, cx));
-            if open && let Some(index) = line.index {
-                elements.push(self.live_card(view, index, pal, cx));
+            if line.index.is_some() && line.index == wanted {
+                scroll_to = Some(elements.len());
             }
+            elements.push(self.render_live_line(&line, pal, cx));
+            let Some(index) = line.index else {
+                continue;
+            };
+            // A card waiting on the human stands in its place, whole.
+            if let Some(card) = waiting.remove(&index) {
+                elements.push(card);
+            } else if self.live_open.contains(&index) {
+                let card = self.live_card(view, index, pal, cx);
+                let flashing = line
+                    .number
+                    .is_some_and(|number| self.card_flashing(view.start, number));
+                elements.push(if flashing {
+                    div()
+                        .flex_shrink_0()
+                        .rounded(px(17.))
+                        .border_2()
+                        .border_color(pal.vermilion)
+                        .child(card)
+                        .into_any_element()
+                } else {
+                    card
+                });
+            }
+        }
+        if let Some(position) = scroll_to {
+            self.work_scroll.scroll_to_item(position);
         }
         elements
     }
