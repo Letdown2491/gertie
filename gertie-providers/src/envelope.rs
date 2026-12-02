@@ -144,6 +144,8 @@ async fn fall_back(
         };
         let (proxy, mut proxy_rx) = tokio::sync::mpsc::unbounded_channel();
         let request = request.clone();
+        let logged = scoped.endpoint.clone();
+        let mut timing = crate::log::Timing::start();
         let mut driver = AbortOnDrop(tokio::spawn(async move {
             // The proxy sender is owned here, so its drop marks the end
             // of the stream for the forwarder below.
@@ -155,6 +157,7 @@ async fn fall_back(
         // early), and errors (held for the fallback decision).
         let mut produced = false;
         while let Some(event) = proxy_rx.recv().await {
+            timing.saw(&event);
             // A sign of life passes even before content: it is how the
             // turn tells a slow reply from a stalled one (#91).
             if matches!(event, Event::Heard) {
@@ -186,6 +189,7 @@ async fn fall_back(
             .await
             .unwrap_or_else(|_| Err(Terminal::Error("stream driver failed".into())));
         if produced {
+            crate::log::record(&logged, &timing.line());
             // Committed to this endpoint; its whole stream (errors
             // after content included) already passed. One thing can
             // still be owed: a retry policy that gave up after this
