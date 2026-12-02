@@ -156,11 +156,24 @@ async fn fall_back(
         // Started (the loop ignores it), Done (which would end the turn
         // early), and errors (held for the fallback decision).
         let mut produced = false;
+        let mut writing_shown = false;
         while let Some(event) = proxy_rx.recv().await {
             timing.saw(&event);
+            // A retry after calls were shown being written (#97): the
+            // turn hears the new try start, so those rows go.
+            if matches!(event, Event::Started) && writing_shown && !produced {
+                writing_shown = false;
+                if sender.send(event).is_err() {
+                    return;
+                }
+                continue;
+            }
+            writing_shown |= matches!(event, Event::CallWriting { .. });
             // A sign of life passes even before content: it is how the
             // turn tells a slow reply from a stalled one (#91).
-            if matches!(event, Event::Heard) {
+            // A call being written (#97) is shown, not committed to: a
+            // retry or a fallback after it changes nothing.
+            if matches!(event, Event::Heard | Event::CallWriting { .. }) {
                 if sender.send(event).is_err() {
                     return;
                 }

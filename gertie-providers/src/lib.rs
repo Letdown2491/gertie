@@ -322,6 +322,50 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: String,
+    announced: Announced,
+}
+
+/// How far a call being written was last announced (#97).
+#[derive(Default)]
+pub(crate) struct Announced {
+    name_len: usize,
+    path: bool,
+    chars: usize,
+}
+
+/// Arguments grown by this much since the last announcement earn
+/// another: enough to show progress, few enough not to flood the turn.
+const WRITING_STEP: usize = 512;
+
+/// Tells the turn a call is being written (#97), when something about
+/// it changed enough to show: the name grew, the path became readable,
+/// or the arguments grew by [`WRITING_STEP`].
+pub(crate) fn announce_writing(
+    index: usize,
+    name: &str,
+    arguments: &str,
+    announced: &mut Announced,
+    sender: &envelope::Sender,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let path = gertie_core::text::partial_path(arguments);
+    let changed = name.len() != announced.name_len
+        || (path.is_some() && !announced.path)
+        || arguments.len() >= announced.chars + WRITING_STEP;
+    if !changed {
+        return;
+    }
+    announced.name_len = name.len();
+    announced.path |= path.is_some();
+    announced.chars = arguments.len();
+    let _ = sender.send(Event::CallWriting {
+        index,
+        name: name.to_string(),
+        path,
+        chars: arguments.len(),
+    });
 }
 
 impl OpenAICompatible {
@@ -620,6 +664,13 @@ fn emit_delta(
                     slot.arguments.push_str(arguments);
                 }
             }
+            announce_writing(
+                index,
+                &slot.name,
+                &slot.arguments,
+                &mut slot.announced,
+                sender,
+            );
         }
     }
     sent_text
@@ -873,6 +924,15 @@ pub(crate) mod test_support {
     /// Drains a stream to completion on the current thread. The provider's
     /// tokio tasks run on their own runtime; this only polls the receiving
     /// end, so `Pending` here means "task still producing", not deadlock.
+    /// The stream as the loop acts on it: calls being written (#97) and
+    /// the restart that drops them are for showing only.
+    pub fn drain_whole(stream: BoxStream<'static, Event>) -> Vec<Event> {
+        drain(stream)
+            .into_iter()
+            .filter(|event| !matches!(event, Event::CallWriting { .. } | Event::Started))
+            .collect()
+    }
+
     pub fn drain(mut stream: BoxStream<'static, Event>) -> Vec<Event> {
         let started = std::time::Instant::now();
         let waker = Waker::noop();
@@ -994,7 +1054,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{FakeServer, drain, user_request};
+    use super::test_support::{FakeServer, drain, drain_whole, user_request};
     use super::*;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
@@ -1389,6 +1449,20 @@ mod tests {
         assert_eq!(
             events,
             vec![
+                // Shown as it's written (#97): the name as far as it
+                // got, then whole with its path once that is readable.
+                Event::CallWriting {
+                    index: 0,
+                    name: "rea".into(),
+                    path: None,
+                    chars: 4,
+                },
+                Event::CallWriting {
+                    index: 0,
+                    name: "read_file".into(),
+                    path: Some("x".into()),
+                    chars: 12,
+                },
                 Event::ToolCall {
                     id: "call_1".into(),
                     name: "read_file".into(),
@@ -1535,7 +1609,7 @@ mod tests {
              data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
         );
         let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
-        let events = drain(provider.stream(user_request()));
+        let events = drain_whole(provider.stream(user_request()));
 
         assert_eq!(
             events,
@@ -1559,7 +1633,7 @@ mod tests {
              data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rm\"}}]}}]}\n\n",
         );
         let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
-        let events = drain(provider.stream(user_request()));
+        let events = drain_whole(provider.stream(user_request()));
 
         assert_eq!(
             events,
@@ -1605,12 +1679,69 @@ mod tests {
             ),
         ]);
         let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
-        let events = drain(provider.stream(user_request()));
+        let events = drain_whole(provider.stream(user_request()));
 
         assert_eq!(
             events,
             vec![Event::Token { delta: "ok".into() }, Event::Done],
             "the retry's reply, nothing from the dropped try"
+        );
+    }
+
+    /// #97: the dropped try's call was shown being written, so the
+    /// retry's start passes, and the turn clears the row.
+    #[test]
+    fn a_retry_after_a_call_was_shown_says_so() {
+        let server = FakeServer::sequence(vec![
+            test_support::truncated_response(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]}}]}\n\n",
+            ),
+            test_support::sse_response(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+        ]);
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+        let writing = events
+            .iter()
+            .position(|event| matches!(event, Event::CallWriting { name, .. } if name == "bash"))
+            .expect("the call was shown");
+        let restart = events
+            .iter()
+            .position(|event| matches!(event, Event::Started))
+            .expect("the retry's start passed");
+        let text = events
+            .iter()
+            .position(|event| matches!(event, Event::Token { .. }))
+            .expect("the retry answered");
+        assert!(writing < restart && restart < text, "{events:?}");
+    }
+
+    /// A long call is announced as it grows, not on every fragment.
+    #[test]
+    fn a_long_call_is_announced_in_steps() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut announced = Announced::default();
+        let mut arguments = String::from("{\"path\":\"src/a.rs\",\"content\":\"");
+        for _ in 0..400 {
+            arguments.push_str("x");
+            announce_writing(0, "write_file", &arguments, &mut announced, &sender);
+        }
+        let mut sent = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            sent.push(event);
+        }
+        assert_eq!(sent.len(), 1, "one announcement, then quiet under the step");
+        for _ in 0..1200 {
+            arguments.push_str("x");
+            announce_writing(0, "write_file", &arguments, &mut announced, &sender);
+        }
+        while let Ok(event) = receiver.try_recv() {
+            sent.push(event);
+        }
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert!(
+            matches!(&sent[0], Event::CallWriting { path: Some(path), .. } if path == "src/a.rs")
         );
     }
 

@@ -205,6 +205,26 @@ impl gertie_core::Provider for ReplayProvider {
                 }
             }
             let mut output_bytes = step.text.len();
+            // Each call is written out first, as a model writes one
+            // (#97), so the work side shows it before it runs.
+            for (index, call) in step.tool_calls.iter().enumerate() {
+                let mut announced = crate::Announced::default();
+                let mut written = 0;
+                for chunk in text_chunks(&call.arguments, 64) {
+                    written += chunk.len();
+                    crate::announce_writing(
+                        index,
+                        &call.name,
+                        &call.arguments[..written],
+                        &mut announced,
+                        &sender,
+                    );
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                crate::announce_writing(index, &call.name, "", &mut announced, &sender);
+            }
             for (index, call) in step.tool_calls.iter().enumerate() {
                 output_bytes += call.arguments.len();
                 let _ = sender.send(Event::ToolCall {

@@ -485,6 +485,8 @@ pub struct ChatView {
     /// The memory card being answered was answered with Edit (#49):
     /// set around the decision so the review record can say so.
     proposal_edit: bool,
+    /// Calls the model is still writing this round (#97).
+    pub(crate) writing: Vec<turn::Writing>,
     pending_memory_apply: std::collections::HashMap<
         String,
         (
@@ -1177,6 +1179,7 @@ impl ChatView {
             memory_rows: Vec::new(),
             memory_drift: std::collections::HashMap::new(),
             proposal_edit: false,
+            writing: Vec::new(),
             pending_memory_apply: std::collections::HashMap::new(),
             pending_mode_confirm: None,
             find: None,
@@ -1995,6 +1998,7 @@ impl ChatView {
         self.pending_rewind = None;
         self.recall = None;
         self.streaming = false;
+        self.writing.clear();
         self.streaming_assistant = None;
         self.expanded_tools.clear();
         self.expanded_runs.clear();

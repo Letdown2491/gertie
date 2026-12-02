@@ -163,6 +163,22 @@ impl ChatView {
                         let _ = this.update(cx, |this, _| this.last_event_at = Instant::now());
                         match event {
                     LoopEvent::Heard => {}
+                    LoopEvent::CallWriting {
+                        index,
+                        name,
+                        path,
+                        chars,
+                    } => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.on_call_writing(index, name, path, chars, cx)
+                        });
+                    }
+                    LoopEvent::WritingDropped => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.writing.clear();
+                            cx.notify();
+                        });
+                    }
                     LoopEvent::Delta { delta } => {
                         let _ = this.update(cx, |this, cx| this.on_delta(&delta, cx));
                     }
@@ -232,7 +248,12 @@ impl ChatView {
                         });
                     }
                     LoopEvent::Sent { request } => {
-                        let _ = this.update(cx, |this, _| this.on_sent(request));
+                        let _ = this.update(cx, |this, _| {
+                            // A new request: whatever the last round
+                            // wrote and never ran is gone (#97).
+                            this.writing.clear();
+                            this.on_sent(request)
+                        });
                     }
                     // The check's bash card and result are already in
                     // the transcript; the verdict needs no extra row.
@@ -306,6 +327,7 @@ impl ChatView {
                 }
                 this.flush_stream(cx);
                 this.streaming = false;
+                this.writing.clear();
                 this.stop_tx = None;
                 // The turn ended while the app was up: no round is
                 // left to resume (#58).
@@ -434,7 +456,52 @@ impl ChatView {
     /// has its assistant row; one that wrote none gets an empty row
     /// in the store (no transcript bubble), so its results answer an
     /// assistant on reload instead of dropping out of the history.
+    /// A call the model is still writing (#97): shown on the work side
+    /// at once, numbered as its card will be, and spoken on the seam so
+    /// a long edit doesn't read as "thinking".
+    pub(crate) fn on_call_writing(
+        &mut self,
+        index: usize,
+        name: String,
+        path: Option<String>,
+        chars: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match self.writing.iter_mut().find(|call| call.index == index) {
+            Some(call) => {
+                call.name = name;
+                call.path = path.or(call.path.take());
+                call.chars = chars;
+            }
+            None => self.writing.push(Writing {
+                index,
+                name,
+                path,
+                chars,
+                written: false,
+            }),
+        }
+        if let Some(call) = self.writing.iter().find(|call| call.index == index) {
+            self.set_activity(call.label());
+        }
+        cx.notify();
+    }
+
+    /// The call `name` started or asked to: its writing row (the
+    /// earliest of that name, calls run in the order they were written)
+    /// gives way to the real card.
+    fn settle_writing(&mut self, name: &str) {
+        if let Some(at) = self.writing.iter().position(|call| call.name == name) {
+            self.writing.remove(at);
+        }
+    }
+
     pub(crate) fn on_tools_called(&mut self, calls: Vec<ToolCall>, cx: &mut Context<Self>) {
+        // The reply is whole: what is still listed is written and
+        // waits its turn to run (#97).
+        for call in &mut self.writing {
+            call.written = true;
+        }
         // The round is on record before any of its calls run (#58).
         self.open_round = Some(gertie_core::OpenRound {
             calls,
@@ -468,6 +535,7 @@ impl ChatView {
         {
             self.before_contents.insert(call.id.clone(), content);
         }
+        self.settle_writing(&call.name);
         // The card's clock starts here: read-only tools never prompt,
         // so their whole visible life is this card.
         self.tool_starts.insert(call.id.clone(), Instant::now());
@@ -499,6 +567,7 @@ impl ChatView {
     /// and the write's before-content is captured now, the file
     /// untouched, so the review diff is the real change.
     pub(crate) fn on_tool_requested(&mut self, id: u64, call: ToolCall, cx: &mut Context<Self>) {
+        self.settle_writing(&call.name);
         // What the call's file looks like as its card is shown, kept
         // with the round: a reopen compares against it (#58). A
         // resumed card keeps the fingerprint from before the quit.
@@ -814,6 +883,9 @@ impl ChatView {
     /// there is nothing to undo; the next message starts a fresh turn.
     pub(crate) fn on_cut_off(&mut self, reason: &gertie_core::CutOff, cx: &mut Context<Self>) {
         self.flush_stream(cx);
+        // Calls the cut-off reply was writing never run (#66, #97); the
+        // note below says so, and their rows go.
+        self.writing.clear();
         self.set_activity("The reply was cut off");
         self.persist_stream_note(reason.note());
         self.list_state.reset(self.item_count());
@@ -994,5 +1066,47 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| this.snooze_fired(session_id, cx));
         })
         .detach();
+    }
+}
+
+/// A call the model is still writing (#97), as the work side shows it.
+/// Never persisted: it becomes a card when the call starts, and goes
+/// when the round or the turn ends without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Writing {
+    /// Its place among the reply's calls.
+    pub index: usize,
+    pub name: String,
+    pub path: Option<String>,
+    pub chars: usize,
+    /// The reply is complete and the call waits its turn to run.
+    pub written: bool,
+}
+
+impl Writing {
+    /// The arguments a card would read the call from: just the path.
+    pub fn arguments(&self) -> String {
+        match &self.path {
+            Some(path) => serde_json::json!({ "path": path }).to_string(),
+            None => "{}".into(),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let doing = match &self.path {
+            Some(_) => {
+                crate::tools_ui::action_label(&self.name, &self.arguments(), true).replace('`', "")
+            }
+            None => format!("A call to {}", self.name),
+        };
+        if self.written {
+            return format!("Next: {doing}");
+        }
+        let size = if self.chars >= 1000 {
+            format!("{:.1}k characters", self.chars as f64 / 1000.)
+        } else {
+            format!("{} characters", self.chars)
+        };
+        format!("Writing the call: {doing}, {size} so far")
     }
 }
