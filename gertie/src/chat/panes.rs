@@ -1910,6 +1910,17 @@ impl ChatView {
                             })),
                     )
                 })
+                .when(self.has_sent(view.start), |row| {
+                    let start = view.start;
+                    row.child(
+                        Button::new("work-sent")
+                            .label("What Gertie sent")
+                            .small()
+                            .ghost()
+                            .tooltip("The exact request, section by section, with its tokens")
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_sent(start, cx))),
+                    )
+                })
                 .when_some(
                     review_index.filter(|_| self.snapshots.is_some()),
                     |row, index| {

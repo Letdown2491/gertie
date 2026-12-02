@@ -6,6 +6,7 @@ pub mod composer;
 pub mod memory_panel;
 pub mod panes;
 pub mod pill;
+pub mod sent_view;
 pub mod shape;
 pub mod sidebar;
 pub mod status;
@@ -633,6 +634,13 @@ pub struct ChatView {
     turn_diff_open: Option<usize>,
     /// The panel's scroll list, reset on each open.
     turn_diff_list: ListState,
+    /// What each turn sent (#59), by its user message row: turns run
+    /// since the app started, plus the chat's last turn from the store.
+    sent: std::collections::HashMap<MessageId, sent_view::SentSnapshot>,
+    /// The turn whose snapshot the running turn fills.
+    sent_latest: Option<MessageId>,
+    /// The "what Gertie sent" panel, when open.
+    sent_panel: Option<sent_view::SentPanel>,
     /// Shared approval registry: leader and worker asks, one answer path.
     broker: Arc<PermissionBroker>,
     /// The front's current session, read by subagent dispatch to link
@@ -1174,6 +1182,9 @@ impl ChatView {
             turn_diff: None,
             turn_diff_open: None,
             turn_diff_list,
+            sent: std::collections::HashMap::new(),
+            sent_latest: None,
+            sent_panel: None,
             sessions,
             session_id,
             turns: Vec::new(),
@@ -1968,6 +1979,7 @@ impl ChatView {
         // Queued follow-ups are rows: they come back with the session.
         self.sync_queue();
         self.answered_from_column.clear();
+        self.load_last_sent();
         self.rebuild_status_facts(cx);
         self.sync_list(cx);
     }
@@ -6781,6 +6793,9 @@ impl Render for ChatView {
             // (opening either closes the other).
             .when_some(self.turn_diff.as_ref(), |root, panel| {
                 root.child(self.render_turn_diff(panel, cx.entity(), cx))
+            })
+            .when_some(self.sent_panel.as_ref(), |root, panel| {
+                root.child(self.render_sent(panel, cx))
             })
             // Settings: a modal over everything (the turn-diff
             // pattern), not a page wedged into a column. Last, so it

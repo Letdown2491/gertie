@@ -105,6 +105,12 @@ pub enum LoopEvent {
     CutOff {
         reason: crate::CutOff,
     },
+    /// The request a round is about to send, section by section (#59):
+    /// what the model sees, for the "what Gertie sent" view. One per
+    /// round; the Usage that follows is that request's token report.
+    Sent {
+        request: Arc<crate::sent::SentRequest>,
+    },
     /// The provider's rate limit answered every retry: the turn ends
     /// limited. The UI persists the state and offers a manual Resume,
     /// a fresh turn that continues from history without a new user
@@ -407,6 +413,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 
         // The resumed round (#58) rejoins its assistant message: a
         // reloaded history holds only the calls that got answers.
+        // Reads pruning collapsed, by call id, with their size before
+        // (#59): the sent view says what each one was.
+        let mut pruned_sizes = crate::sent::PrunedSizes::new();
         let resumed_ids: std::collections::HashSet<String> =
             resume_calls.iter().map(|call| call.id.clone()).collect();
         let mut resumed = None;
@@ -452,7 +461,27 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     }
                     // Superseded reads (#39): batched, so the cached prefix
                     // breaks once per batch, not once per re-read.
-                    let pruned = crate::prune::prune_superseded(&mut history.lock().await);
+                    let pruned = {
+                        let mut current = history.lock().await;
+                        let sizes: Vec<usize> = current
+                            .iter()
+                            .map(|message| message.content.as_ref().map_or(0, String::len))
+                            .collect();
+                        let pruned = crate::prune::prune_superseded(&mut current);
+                        // What each collapsed read was, for the "what
+                        // Gertie sent" view (#59).
+                        if pruned.is_some() {
+                            for (message, size) in current.iter().zip(sizes) {
+                                let now = message.content.as_ref().map_or(0, String::len);
+                                if now < size
+                                    && let Some(id) = &message.tool_call_id
+                                {
+                                    pruned_sizes.entry(id.clone()).or_insert(size);
+                                }
+                            }
+                        }
+                        pruned
+                    };
                     if let Some((reads, chars)) = pruned {
                         yield LoopEvent::Pruned { reads, chars };
                     }
@@ -550,6 +579,22 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         );
                     }
 
+                    let framing: Vec<crate::sent::SectionKind> = [
+                        system_prompt.as_ref().map(|_| crate::sent::SectionKind::SystemPrompt),
+                        instructions.as_ref().map(|_| crate::sent::SectionKind::Instructions),
+                        memory_index.as_ref().map(|_| crate::sent::SectionKind::MemoryIndex),
+                        repo_map_text.as_ref().map(|_| crate::sent::SectionKind::RepoMap),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    yield LoopEvent::Sent {
+                        request: Arc::new(crate::sent::SentRequest::build(
+                            &request,
+                            &framing,
+                            &pruned_sizes,
+                        )),
+                    };
                     let mut stream = provider.stream(request);
                     let mut assistant_text = String::new();
                     let mut calls: Vec<ToolCall> = Vec::new();
@@ -2477,6 +2522,58 @@ mod tests {
             None,
             "no file, no fingerprint"
         );
+    }
+
+    /// Each round shows what it sent (#59), framing in its own sections
+    /// ahead of the conversation, before the request goes out.
+    #[test]
+    fn every_round_reports_the_request_it_sends() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    Event::ToolCall {
+                        id: "r1".into(),
+                        name: "stub".into(),
+                        arguments: "{}".into(),
+                    },
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let (mut spec, broker) = turn(
+            provider,
+            registry(&[Arc::new(StubTool::new("stub", false, "fine"))]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        spec.system_prompt = Some("be useful".into());
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        let sent: Vec<&crate::sent::SentRequest> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::Sent { request } => Some(request.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 2, "one per round");
+        let kinds: Vec<crate::sent::SectionKind> = sent[1]
+            .sections
+            .iter()
+            .map(|section| section.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                crate::sent::SectionKind::Tools,
+                crate::sent::SectionKind::SystemPrompt,
+                crate::sent::SectionKind::History
+            ]
+        );
+        let history = &sent[1].sections[2].entries;
+        assert_eq!(history.len(), 3, "the question, the call, its result");
     }
 
     #[test]
