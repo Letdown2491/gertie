@@ -13,11 +13,18 @@ use gpui_kit::{
     Div, Hsla, LineCap, PathBuilder, PathStyle, Pixels, StrokeOptions, canvas, point, relative, rgb,
 };
 
-/// The header band both panes share; the face sits centered on it.
-pub(crate) const HEADER_HEIGHT: f32 = 150.;
 /// The face's disc on the seam: the face and its ring, no words (the
 /// label under it carries those).
 const FACE_DISC: f32 = 96.;
+/// The face's distance from the top of the window.
+const FACE_TOP: f32 = 11.;
+/// The status label under the face: its height, and the gap above it.
+const LABEL: f32 = 26.;
+const LABEL_GAP: f32 = 6.;
+/// The header band both panes share. Its divider runs through the
+/// middle of the status label under the face, so the face and its
+/// label straddle the line and the columns keep the height below it.
+pub(crate) const HEADER_HEIGHT: f32 = FACE_TOP + FACE_DISC + LABEL_GAP + LABEL / 2.;
 /// The face's disc when the work side is folded to its strip.
 const FACE_DISC_SMALL: f32 = 80.;
 /// How long a mark's target stays highlighted after a click.
@@ -1528,11 +1535,9 @@ impl ChatView {
         } else {
             FACE_DISC_SMALL
         };
-        // The disc and its label centered together in the header band,
-        // so the label keeps clear of the divider under it.
-        const LABEL: f32 = 26.;
-        const GAP: f32 = 6.;
-        let top = (HEADER_HEIGHT - (size + GAP + LABEL)) / 2.;
+        // The label centered on the header's divider, whatever the
+        // disc's size: the face above the line, the label across it.
+        let top = HEADER_HEIGHT - (size + LABEL_GAP + LABEL / 2.);
         // One column, centered on the seam: the disc, then the label.
         // The column is wide so the label can outgrow the disc.
         const COLUMN: f32 = 320.;
@@ -1541,7 +1546,7 @@ impl ChatView {
             .top(px(top))
             .w(px(COLUMN))
             .items_center()
-            .gap(px(GAP))
+            .gap(px(LABEL_GAP))
             .child(self.render_face(size, &seam, pal))
             .child(self.render_seam_label(&seam, pal));
         let column = match at_left {
