@@ -1090,6 +1090,23 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         result.push_str(&block);
                     }
                 }
+                // Another project's memory (#90): the file belongs to a
+                // project that keeps its own, inside the workspace or
+                // out of it. Read-only, so the path need only resolve,
+                // not be contained.
+                if let Some(memory) = memory.as_deref()
+                    && let Some(root) = workspace_root.as_deref()
+                    && !result.starts_with("error:")
+                    && let Some(target) = touched_file(&call.arguments, root)
+                    && let Some(block) = crate::memory_recall::nested_block_for(
+                        memory,
+                        root,
+                        &target,
+                        &history.lock().await,
+                    )
+                {
+                    result.push_str(&block);
+                }
 
                 if EDIT_TOOLS.contains(&call.name.as_str()) && !result.starts_with("error:") {
                     edited = true;
@@ -1596,6 +1613,20 @@ fn safe_tail_start(history: &[WireMessage], keep: usize) -> usize {
 /// Extracts the file a mutating call targets, if its arguments name one.
 /// This is the checkpoint hook's convention: `path` (or `file_path`) as a
 /// string means "snapshot this before running".
+/// The existing file a call names, resolved against the workspace but
+/// not confined to it (#90): for reading memory about it, never for
+/// writing.
+fn touched_file(arguments: &str, root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = argument_path(arguments)?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let path = match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ if path.is_absolute() => path,
+        _ => root.join(path),
+    };
+    path.canonicalize().ok().filter(|path| path.is_file())
+}
+
 fn argument_path(arguments: &str) -> Option<std::path::PathBuf> {
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
     value

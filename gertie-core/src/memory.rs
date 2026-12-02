@@ -273,6 +273,109 @@ pub fn review_stats(store: &crate::SessionStore, window: usize) -> Vec<ReviewSta
         .unwrap_or_default()
 }
 
+/// The nearest directory at or above `start` that keeps its own memory
+/// (`.gertie/memory`) (#90), searching no higher than `ceiling` when
+/// one is given.
+pub fn nearest_project(start: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+    let mut dir = Some(start);
+    while let Some(current) = dir {
+        if current.join(".gertie/memory").is_dir() {
+            return Some(current.to_path_buf());
+        }
+        if ceiling.is_some_and(|ceiling| current == ceiling) {
+            return None;
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Where an add belongs (#90): a project nested in `workspace` that
+/// keeps its own memory, when every file the entry cites lies inside
+/// it, with the evidence rewritten relative to that project. None
+/// keeps the entry in the workspace's own tier: no evidence, evidence
+/// spanning projects, or evidence in no nested project.
+pub fn nested_destination(workspace: &Path, evidence: &[String]) -> Option<(PathBuf, Vec<String>)> {
+    let mut destination: Option<PathBuf> = None;
+    let mut rewritten = Vec::new();
+    for cited in evidence {
+        let file = workspace.join(cited);
+        let project = nearest_project(file.parent()?, Some(workspace))?;
+        if project == workspace {
+            return None;
+        }
+        match &destination {
+            Some(seen) if *seen != project => return None,
+            _ => destination = Some(project.clone()),
+        }
+        let relative = file.strip_prefix(&project).ok()?;
+        rewritten.push(
+            relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+    destination.map(|project| (project, rewritten))
+}
+
+/// A proposal's ops split by destination (#90): the workspace's own,
+/// then each nested project's adds with their evidence rewritten. A
+/// batch whose supersede pairs with its one add (no `by`) stays whole
+/// in the workspace: splitting the pair would retire a fact for one
+/// that landed elsewhere.
+pub fn route_ops(workspace: &Path, ops: &[Op]) -> (Vec<Op>, Vec<(PathBuf, Vec<Op>)>) {
+    let paired = ops
+        .iter()
+        .any(|op| matches!(op, Op::Supersede { by: None, .. }));
+    let mut own = Vec::new();
+    let mut nested: Vec<(PathBuf, Vec<Op>)> = Vec::new();
+    for op in ops {
+        let routed = match op {
+            Op::Add {
+                file,
+                text,
+                source,
+                evidence,
+            } if !paired => nested_destination(workspace, evidence).map(|(project, evidence)| {
+                (
+                    project,
+                    Op::Add {
+                        file: file.clone(),
+                        text: text.clone(),
+                        source: source.clone(),
+                        evidence,
+                    },
+                )
+            }),
+            _ => None,
+        };
+        match routed {
+            Some((project, op)) => match nested.iter_mut().find(|(seen, _)| *seen == project) {
+                Some((_, ops)) => ops.push(op),
+                None => nested.push((project, vec![op])),
+            },
+            None => own.push(op.clone()),
+        }
+    }
+    (own, nested)
+}
+
+/// A project directory as the card and recall name it: relative to the
+/// workspace when inside it, `~/...` under the home directory.
+pub fn project_label(workspace: &Path, project: &Path) -> String {
+    if let Ok(relative) = project.strip_prefix(workspace) {
+        return relative.display().to_string();
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Ok(relative) = project.strip_prefix(&home)
+    {
+        return format!("~/{}", relative.display());
+    }
+    project.display().to_string()
+}
+
 /// One proposer's review record (#49).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewStats {
@@ -457,6 +560,18 @@ impl MemoryStore {
             global_root,
             store,
         }
+    }
+
+    /// Another project's memory (#90): its project tier, this store's
+    /// global tier and session store. Opening reads nothing; recall
+    /// scans its files, and an approved entry routed there applies
+    /// through it like any other.
+    pub fn for_project(&self, project_dir: &Path) -> MemoryStore {
+        MemoryStore::open(
+            project_dir.join(".gertie/memory"),
+            self.global_root.clone(),
+            self.store.clone(),
+        )
     }
 
     /// A tier's key in the shared sidecar (#89): its root on disk.
@@ -4258,5 +4373,119 @@ mod tests {
             count("SELECT count(*) FROM memory_links WHERE root IS NULL"),
             1
         );
+    }
+
+    /// #90: an add goes to the nested project all its evidence lies in,
+    /// with the evidence rewritten; anything else stays here.
+    #[test]
+    fn an_add_goes_to_the_project_its_evidence_is_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().to_path_buf();
+        for project in ["projects/a", "projects/b"] {
+            std::fs::create_dir_all(workspace.join(project).join(".gertie/memory")).unwrap();
+        }
+        std::fs::create_dir_all(workspace.join("projects/c/src")).unwrap();
+        std::fs::create_dir_all(workspace.join(".gertie/memory")).unwrap();
+        let paths = |list: &[&str]| list.iter().map(|path| path.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            nested_destination(
+                &workspace,
+                &paths(&["projects/a/src/x.rs", "projects/a/Cargo.toml"])
+            ),
+            Some((
+                workspace.join("projects/a"),
+                paths(&["src/x.rs", "Cargo.toml"])
+            ))
+        );
+        for stays in [
+            paths(&["projects/a/src/x.rs", "projects/b/src/y.rs"]),
+            paths(&["projects/c/src/z.rs"]),
+            paths(&["README.md"]),
+            Vec::new(),
+        ] {
+            assert_eq!(nested_destination(&workspace, &stays), None, "{stays:?}");
+        }
+        assert_eq!(
+            nearest_project(&workspace.join("projects/c/src"), Some(&workspace)),
+            Some(workspace.clone())
+        );
+        assert_eq!(
+            project_label(&workspace, &workspace.join("projects/a")),
+            "projects/a"
+        );
+
+        let add = |text: &str, evidence: &[&str]| Op::Add {
+            file: "gotchas.md".into(),
+            text: text.into(),
+            source: None,
+            evidence: paths(evidence),
+        };
+        let ops = vec![
+            add("a fact", &["projects/a/src/x.rs"]),
+            add("b fact", &["projects/b/src/y.rs"]),
+            add("here", &[]),
+            Op::Archive { id: "p9".into() },
+        ];
+        let (own, nested) = route_ops(&workspace, &ops);
+        assert_eq!(own.len(), 2, "the bare add and the archive stay");
+        assert_eq!(nested.len(), 2);
+        assert!(
+            matches!(&nested[0].1[0], Op::Add { evidence, .. } if evidence == &paths(&["src/x.rs"]))
+        );
+        // A supersede paired with the batch's one add keeps it here.
+        let (own, nested) = route_ops(
+            &workspace,
+            &[
+                add("a fact", &["projects/a/src/x.rs"]),
+                Op::Supersede {
+                    id: "p1".into(),
+                    by: None,
+                },
+            ],
+        );
+        assert_eq!((own.len(), nested.len()), (2, 0));
+    }
+
+    /// Applied through the project's store, a routed add lands in that
+    /// project's file with evidence its own store can check.
+    #[test]
+    fn a_routed_add_is_written_where_it_belongs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        let project = workspace.join("projects/a");
+        std::fs::create_dir_all(project.join(".gertie/memory")).unwrap();
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/x.rs"), "fn x() {}\n").unwrap();
+        std::fs::create_dir_all(workspace.join(".gertie/memory")).unwrap();
+        let store = MemoryStore::open(
+            workspace.join(".gertie/memory"),
+            tmp.path().join("global"),
+            Arc::new(crate::SessionStore::open(Path::new(":memory:")).unwrap()),
+        );
+        let (own, nested) = route_ops(
+            &workspace,
+            &[Op::Add {
+                file: "gotchas.md".into(),
+                text: "x is generated".into(),
+                source: Some("12".into()),
+                evidence: vec!["projects/a/src/x.rs".into()],
+            }],
+        );
+        assert!(own.is_empty());
+        let (dir, ops) = &nested[0];
+        store.for_project(dir).apply(ops, 600).unwrap();
+        let written = std::fs::read_to_string(project.join(".gertie/memory/gotchas.md")).unwrap();
+        assert!(
+            written.contains("x is generated [evidence: src/x.rs@"),
+            "{written}"
+        );
+        assert!(
+            store.scan().is_empty(),
+            "nothing in the workspace's own tier"
+        );
+        let theirs = store.for_project(dir);
+        assert!(theirs.scan()[0].evidence.iter().all(|cited| {
+            theirs.changed_evidence(&theirs.scan()[0]).is_empty() && cited.path == "src/x.rs"
+        }));
     }
 }

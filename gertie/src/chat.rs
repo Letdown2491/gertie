@@ -3367,14 +3367,26 @@ impl ChatView {
         let Some(store) = self.memory_store.clone().filter(|_| self.memory_enabled) else {
             return;
         };
-        let text = gertie_core::memory::procedure_text(check, commands, files);
-        let known = store.scan().into_iter().find(|entry| {
+        // A nested project's procedure lives in that project (#90):
+        // the repeat is looked for, and voted, where it was saved.
+        let routed = store
+            .workspace_root()
+            .and_then(|workspace| gertie_core::memory::nested_destination(&workspace, files));
+        let text = match &routed {
+            Some((_, relative)) => gertie_core::memory::procedure_text(check, commands, relative),
+            None => gertie_core::memory::procedure_text(check, commands, files),
+        };
+        let home = match &routed {
+            Some((project, _)) => Arc::new(store.for_project(project)),
+            None => store.clone(),
+        };
+        let known = home.scan().into_iter().find(|entry| {
             entry.valid_until.is_none()
                 && entry.origin() == gertie_core::memory::Origin::Verified
                 && entry.text == text
         });
         if let Some(entry) = known {
-            let _ = store.vote(&entry.id, true);
+            let _ = home.vote(&entry.id, true);
             return;
         }
         let digest_hash = format!("verified-{:x}", sha2::Sha256::digest(text.as_bytes()));
@@ -3410,6 +3422,29 @@ impl ChatView {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) {
+        // Where each add will land (#90), the same routing approval
+        // applies, so the card never promises one place and writes
+        // another.
+        let workspace = store.workspace_root();
+        let paired = proposal
+            .ops
+            .iter()
+            .any(|op| matches!(op, gertie_core::Op::Supersede { by: None, .. }));
+        let destination = |evidence: &[String]| -> String {
+            match workspace.as_deref() {
+                Some(workspace) if !paired => {
+                    gertie_core::memory::nested_destination(workspace, evidence)
+                        .map(|(project, _)| {
+                            format!(
+                                " → {}/.gertie/memory",
+                                gertie_core::memory::project_label(workspace, &project)
+                            )
+                        })
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
+            }
+        };
         let summary = proposal
             .ops
             .iter()
@@ -3432,8 +3467,9 @@ impl ChatView {
                         format!("{kind} {file} :: {text}")
                     } else {
                         format!(
-                            "{kind} {file} :: {text} (evidence: {})",
-                            evidence.join(", ")
+                            "{kind} {file} :: {text} (evidence: {}){}",
+                            evidence.join(", "),
+                            destination(evidence)
                         )
                     }
                 }
@@ -4950,6 +4986,36 @@ impl ChatView {
                                 if proposal.flagged {
                                     gertie_core::memory::mark_web(&mut ops);
                                 }
+                                // Each entry to the project it's about
+                                // (#90): the card named the destination.
+                                let (ops, nested) = match store.workspace_root() {
+                                    Some(workspace) => {
+                                        gertie_core::memory::route_ops(&workspace, &ops)
+                                    }
+                                    None => (ops, Vec::new()),
+                                };
+                                let mut elsewhere = Vec::new();
+                                for (project, project_ops) in nested {
+                                    let label = store
+                                        .workspace_root()
+                                        .map(|workspace| {
+                                            gertie_core::memory::project_label(&workspace, &project)
+                                        })
+                                        .unwrap_or_else(|| project.display().to_string());
+                                    elsewhere.push(
+                                        match store
+                                            .for_project(&project)
+                                            .apply(&project_ops, budget)
+                                        {
+                                            Ok(report) => {
+                                                format!("{} saved to {label}", report.applied.len())
+                                            }
+                                            Err(error) => {
+                                                format!("saving to {label} failed ({error})")
+                                            }
+                                        },
+                                    );
+                                }
                                 let report = store.apply(&ops, budget);
                                 let _ =
                                     store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
@@ -4973,6 +5039,11 @@ impl ChatView {
                                     .unwrap_or_else(|error| {
                                         format!("memory: apply failed ({error})")
                                     });
+                                let applied = if elsewhere.is_empty() {
+                                    applied
+                                } else {
+                                    format!("{applied}; {}", elsewhere.join("; "))
+                                };
                                 self.push_notice(applied, cx);
                                 self.refresh_memory_index(cx);
                                 self.settle_proposal_row(index, crate::chat::panes::PROPOSAL_KEPT);
