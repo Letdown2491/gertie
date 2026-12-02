@@ -171,6 +171,10 @@ pub struct MemoryHit {
 /// content carries (#45): `[source: 41, web; added: ...]`.
 pub const WEB_SOURCE: &str = "web";
 
+/// The source mark of a verified procedure (#47): built from what the
+/// harness observed, the files a turn edited and the check that passed.
+pub const VERIFIED_SOURCE: &str = "verified";
+
 /// Where an entry came from (#45), read from its `[source: ...]` mark.
 /// A label informs; it never changes ranking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +188,8 @@ pub enum Origin {
     /// Extraction from a session that read web content: a lead to
     /// verify, not a fact to act on.
     Web,
+    /// A procedure the harness observed passing (#47).
+    Verified,
 }
 
 impl Origin {
@@ -200,6 +206,8 @@ impl Origin {
             Origin::Web
         } else if parts.contains(&CORRECTION_SOURCE) {
             Origin::Correction
+        } else if parts.contains(&VERIFIED_SOURCE) {
+            Origin::Verified
         } else if parts.iter().any(|part| *part != "hand") {
             Origin::Extracted
         } else {
@@ -214,6 +222,7 @@ impl Origin {
             Origin::Correction => "your correction",
             Origin::Extracted => "extracted from a session",
             Origin::Web => "extracted from a session that read web content: verify before acting",
+            Origin::Verified => "a check gertie saw pass",
         }
     }
 
@@ -225,6 +234,7 @@ impl Origin {
             Origin::Correction => " [from: correction]",
             Origin::Extracted => " [from: extracted]",
             Origin::Web => " [from: web, verify]",
+            Origin::Verified => " [from: verified]",
         }
     }
 }
@@ -232,6 +242,51 @@ impl Origin {
 impl MemoryEntry {
     pub fn origin(&self) -> Origin {
         Origin::of(self.source_session.as_deref())
+    }
+}
+
+/// A verified procedure's entry text (#47), from what the harness saw:
+/// the area the edits share, the model's verifying commands, the check.
+pub fn procedure_text(check: &str, commands: &[String], files: &[String]) -> String {
+    let area = common_area(files);
+    let mut passed: Vec<String> = commands
+        .iter()
+        .filter(|command| command.as_str() != check)
+        .take(3)
+        .map(|command| format!("`{command}`"))
+        .collect();
+    passed.push(format!("the project check `{check}`"));
+    let text = format!("after edits to {area}, {} passed", passed.join(" and "));
+    crate::text::prefix_chars(&text, 400).to_string()
+}
+
+/// What a set of edited files has in common: the file itself, the
+/// directory they share (`gertie/src/chat/`), or the files named.
+fn common_area(files: &[String]) -> String {
+    match files {
+        [] => "the workspace".into(),
+        [only] => only.clone(),
+        _ => {
+            let parts: Vec<Vec<&str>> =
+                files.iter().map(|file| file.split('/').collect()).collect();
+            let mut shared = Vec::new();
+            for (index, part) in parts[0].iter().enumerate() {
+                // The last segment is a file name, never a shared dir.
+                if parts
+                    .iter()
+                    .all(|other| index + 1 < other.len() && other[index] == *part)
+                {
+                    shared.push(*part);
+                } else {
+                    break;
+                }
+            }
+            if shared.is_empty() {
+                files.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+            } else {
+                format!("{}/", shared.join("/"))
+            }
+        }
     }
 }
 
@@ -3804,5 +3859,31 @@ mod tests {
             "{index}"
         );
         assert!(lint_tier(&root, Tier::Project, None).is_empty());
+    }
+
+    /// #47: a procedure's text names the shared area, the commands and
+    /// the check; its origin reads as verified.
+    #[test]
+    fn a_verified_procedure_reads_from_what_was_observed() {
+        let files = |list: &[&str]| list.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            procedure_text(
+                "./scripts/build.sh test",
+                &["cargo test -p gertie --test chat_input".into()],
+                &files(&["gertie/src/chat/turn.rs", "gertie/src/chat/panes.rs"]),
+            ),
+            "after edits to gertie/src/chat/, `cargo test -p gertie --test chat_input` and the \
+             project check `./scripts/build.sh test` passed"
+        );
+        assert_eq!(
+            procedure_text("make check", &["make check".into()], &files(&["src/a.rs"])),
+            "after edits to src/a.rs, the project check `make check` passed"
+        );
+        assert_eq!(
+            procedure_text("make check", &[], &files(&["README.md", "src/a.rs"])),
+            "after edits to README.md, src/a.rs, the project check `make check` passed"
+        );
+        assert_eq!(Origin::of(Some(VERIFIED_SOURCE)), Origin::Verified);
+        assert_eq!(Origin::of(Some("verified, web")), Origin::Web);
     }
 }

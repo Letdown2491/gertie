@@ -232,6 +232,15 @@ impl ChatView {
                     }
                     // The check's bash card and result are already in
                     // the transcript; the verdict needs no extra row.
+                    LoopEvent::Procedure {
+                        check,
+                        commands,
+                        files,
+                    } => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.on_procedure(&check, &commands, &files, cx)
+                        });
+                    }
                     LoopEvent::Checked { passed } => {
                         let _ = this.update(cx, |this, cx| {
                             this.turn_checked = Some(passed);

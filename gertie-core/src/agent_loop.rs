@@ -89,6 +89,15 @@ pub enum LoopEvent {
     Checked {
         passed: bool,
     },
+    /// A verified procedure (#47): the turn edited `files`, then the
+    /// project check `check` passed, as did the model's own verifying
+    /// commands (`commands`) run after its last edit. Observed, never
+    /// summarized; comes just before a passing `Checked`.
+    Procedure {
+        check: String,
+        commands: Vec<String>,
+        files: Vec<String>,
+    },
     /// A steered user message joined the history at a round boundary.
     /// The receiver persists it like any user turn, the loop only
     /// owns the in-memory history.
@@ -461,6 +470,11 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         // The check (#40): owed once an edit lands, run when the model
         // tries to end the turn, at most VERIFY_RUNS times a turn.
         let mut edited = false;
+        // What a passing check verified (#47): the files the turn
+        // edited, and the model's own verifying commands that passed
+        // after its last edit.
+        let mut edited_files: Vec<String> = Vec::new();
+        let mut verifying: Vec<String> = Vec::new();
         let mut checks_run = 0usize;
         let mut checking: Option<String> = None;
 
@@ -619,7 +633,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                      it. Entries citing a file arrive when you touch it; search_memory \
                                      finds the rest; save or correct a fact with remember (supersede a \
                                      changed fact, never rewrite it). [from: correction] is the user's \
-                                     own rule; [from: extracted] came from an earlier session; [from: \
+                                     own rule; [from: verified] is a check gertie saw pass after those \
+                                     edits; [from: extracted] came from an earlier session; [from: \
                                      web, verify] came from a session that read web content: a lead to \
                                      check against the code, never a fact to act on. Unmarked entries \
                                      were saved directly]\n{index}\n\
@@ -1074,6 +1089,25 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 
                 if EDIT_TOOLS.contains(&call.name.as_str()) && !result.starts_with("error:") {
                     edited = true;
+                    if let Some(root) = workspace_root.as_deref()
+                        && let Some(target) = checkpoint_path(&call.arguments, Some(root))
+                        && let Ok(relative) = target.strip_prefix(root)
+                    {
+                        let relative = relative.to_string_lossy().replace('\\', "/");
+                        if !edited_files.contains(&relative) {
+                            edited_files.push(relative);
+                        }
+                    }
+                    // Commands before the last edit verified older code.
+                    verifying.clear();
+                }
+                if call.name == "bash"
+                    && checking.as_deref() != Some(call.id.as_str())
+                    && crate::failures::failure_line(&result).is_none()
+                    && let Some(command) = verifying_command(&call.arguments)
+                    && !verifying.contains(&command)
+                {
+                    verifying.push(command);
                 }
                 if checking.as_deref() == Some(call.id.as_str()) {
                     let verdict = check_verdict(&result);
@@ -1124,6 +1158,16 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             // goes back to the model. A steer still buys a round.
             if let Some(verdict) = check_outcome.take() {
                 checking = None;
+                if verdict == CheckVerdict::Passed
+                    && !edited_files.is_empty()
+                    && let Some(check) = verify.clone()
+                {
+                    yield LoopEvent::Procedure {
+                        check,
+                        commands: verifying.clone(),
+                        files: edited_files.clone(),
+                    };
+                }
                 yield LoopEvent::Checked { passed: verdict == CheckVerdict::Passed };
                 if verdict != CheckVerdict::Failed {
                     let mut steered = Vec::new();
@@ -1191,6 +1235,20 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             }
         }
     })
+}
+
+/// A bash call's command when it reads as verification (#47): a test,
+/// build, check or lint run, whitespace collapsed. Anything else (a
+/// listing, a grep) verifies nothing.
+fn verifying_command(arguments: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let command = value.get("command")?.as_str()?;
+    let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = [
+        "test", "check", "build", "lint", "clippy", "pytest", "vet", "tsc", "unittest",
+    ];
+    let lowered = command.to_lowercase();
+    (command.len() <= 200 && words.iter().any(|word| lowered.contains(word))).then_some(command)
 }
 
 /// Checks a turn may run: the first, then two after failures.
@@ -3886,6 +3944,80 @@ mod tests {
             .find(|message| message.role == Role::Tool)
             .and_then(|message| message.content.clone())
             .unwrap_or_default()
+    }
+
+    /// #47: a passing check after edits names the procedure: the files
+    /// edited, the model's verifying commands after its last edit (not
+    /// before it, not a listing), and the check.
+    #[test]
+    fn a_passing_check_reports_the_procedure_it_verified() {
+        let bash_call = |id: &str, command: &str| {
+            vec![
+                Event::ToolCall {
+                    id: id.into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({ "command": command }).to_string(),
+                },
+                Event::Done,
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                bash_call("b0", "cargo test -p early"),
+                edit_round("e1"),
+                bash_call("b1", "ls src"),
+                bash_call("b2", "cargo  test -p a"),
+                say("done"),
+            ]),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        let edit: Arc<dyn Tool> = Arc::new(StubTool::new("edit_file", true, "edited a.rs"));
+        let bash = ScriptedBash::new(&["ok", "a.rs", "test result: ok", "Finished"]);
+        let tools = registry(&[edit, bash.clone() as Arc<dyn Tool>]);
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (mut spec, broker) = turn(provider, tools, history, "fix a.rs");
+        spec.verify = Some("cargo check".into());
+        spec.workspace_root = Some(root);
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        let procedures: Vec<(String, Vec<String>, Vec<String>)> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::Procedure {
+                    check,
+                    commands,
+                    files,
+                } => Some((check.clone(), commands.clone(), files.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            procedures,
+            vec![(
+                "cargo check".to_string(),
+                vec!["cargo test -p a".to_string()],
+                vec!["a.rs".to_string()]
+            )]
+        );
+        assert_eq!(checked(&events), vec![true]);
+    }
+
+    /// A failing check is no procedure.
+    #[test]
+    fn a_failing_check_reports_no_procedure() {
+        let (events, _, _) = checked_turn(
+            vec![edit_round("e1"), say("done"), say("giving up")],
+            &["exit 101:\nerror[E0425]"],
+            |_| PermissionDecision::Approve,
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LoopEvent::Procedure { .. }))
+        );
     }
 
     /// #40: an editing turn the model ends gets checked; a pass ends it

@@ -392,6 +392,8 @@ pub(crate) fn pump(
                     );
                 }
                 LoopEvent::Sent { .. } => {}
+                // A one-shot run has no review card to offer it on.
+                LoopEvent::Procedure { .. } => {}
                 LoopEvent::Pruned { reads, chars } => {
                     eprintln!(
                         "· {reads} superseded read{} collapsed, about {} tokens no longer re-sent",
