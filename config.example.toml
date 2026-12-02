@@ -142,6 +142,15 @@ api_key_env = "MY_API_KEY"
 
 # default_endpoint = "mine"   # defaults to the first listed endpoint
 
+# A cheap, fast scout model for reading work: the built-in explore and
+# librarian workers and memory extraction run on it, and its reports
+# say so, so the leader checks what they cite. Decisions, edits and the
+# answer you see stay on your chosen model. A [[agents]] entry named
+# explore or librarian replaces the built-in, scout and all. Absent =
+# everything on the leader's endpoint.
+#[routing]
+#scout_endpoint = "cheap"
+
 # Long-term memory (M6). The store is markdown files (.gertie/memory/
 # in this repo, plus a global tier in the data dir); the tools
 # (memory, search_memory) are always available. Extraction turns
@@ -154,7 +163,7 @@ api_key_env = "MY_API_KEY"
 ## The frozen index's token budget (roughly, chars/4).
 #index_budget = 600
 ## Endpoint name for the session-end extraction call. Absent = the
-## session's own endpoint.
+## scout's, if [routing] names one, else the session's own endpoint.
 #extract_endpoint = "ppq"
 ## Consolidate (merge duplicates, archive counter-dead entries,
 ## rebuild the index) at most this often, riding the startup sweep.
