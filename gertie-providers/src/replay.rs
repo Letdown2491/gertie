@@ -245,6 +245,7 @@ mod tests {
 
     fn replay_endpoint(model: &str, base_url: &str) -> Endpoint {
         Endpoint {
+            stall_timeout: None,
             name: "replay".into(),
             base_url: base_url.into(),
             model: model.into(),

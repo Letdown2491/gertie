@@ -1678,6 +1678,7 @@ mod tests {
     fn agent_pins_resolve_or_warn() {
         let mut config = crate::config::Config::default();
         config.endpoints.push(crate::config::EndpointConfig {
+            stall_timeout_secs: None,
             name: "anthropic".into(),
             base_url: "https://api.anthropic.com".into(),
             model: "claude-opus-4-6".into(),
@@ -1714,6 +1715,7 @@ mod tests {
         });
 
         let leader = gertie_providers::Endpoint {
+            stall_timeout: None,
             name: "ppq".into(),
             base_url: "https://api.ppq.ai/v1".into(),
             model: "glm-5.3-flash".into(),
@@ -1764,6 +1766,7 @@ mod tests {
     #[test]
     fn a_scout_takes_the_reading_workers_and_nothing_else() {
         let leader = gertie_providers::Endpoint {
+            stall_timeout: None,
             name: "main".into(),
             base_url: "https://api.example/v1".into(),
             model: "big".into(),

@@ -305,6 +305,7 @@ pub(crate) fn pump(
 
         match stream.as_mut().poll_next(&mut cx) {
             Poll::Ready(Some(event)) => match event {
+                LoopEvent::Heard => {}
                 LoopEvent::Delta { delta } => {
                     use std::io::Write as _;
                     print!("{delta}");

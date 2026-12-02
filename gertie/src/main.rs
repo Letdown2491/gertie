@@ -1,5 +1,10 @@
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Stalls, retries and failures go to a small log (#91), so a turn
+    // that went quiet can be explained afterwards.
+    if let Some(dir) = gertie::config::Config::data_dir() {
+        gertie_providers::log::set_path(dir.join("providers.log"));
+    }
     match gertie::cli::parse(&arguments) {
         Ok(gertie::cli::Command::Help) => println!("{}", gertie::cli::usage()),
         Ok(gertie::cli::Command::Version) => println!("gertie {}", gertie::cli::VERSION),

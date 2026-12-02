@@ -60,6 +60,25 @@ pub struct Endpoint {
     /// silently ignores. The tools that make images name their files
     /// in the text, so the model still knows where they are.
     pub vision: bool,
+    /// The longest silence a reply may keep (#91): no headers, or no
+    /// bytes between two reads, for this long is a stalled reply. None
+    /// is [`STALL_TIMEOUT`].
+    pub stall_timeout: Option<Duration>,
+}
+
+/// The default stall limit (#91). Long enough for a model that thinks
+/// silently before its first token, short enough that a dead stream
+/// fails in minutes, not after three five-minute waits.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How often a reply that is still arriving says so (#91).
+pub(crate) const HEARD_EVERY: Duration = Duration::from_secs(5);
+
+impl Endpoint {
+    /// The stall limit in force.
+    pub fn stall_limit(&self) -> Duration {
+        self.stall_timeout.unwrap_or(STALL_TIMEOUT)
+    }
 }
 
 // Debug is hand-rolled for one reason: the key. A struct that carries
@@ -76,6 +95,7 @@ impl std::fmt::Debug for Endpoint {
             .field("context_window", &self.context_window)
             .field("wire", &self.wire)
             .field("vision", &self.vision)
+            .field("stall_timeout", &self.stall_timeout)
             .finish()
     }
 }
@@ -88,6 +108,7 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 pub mod anthropic;
 pub mod discover;
 mod envelope;
+pub mod log;
 mod overflow;
 pub mod replay;
 
@@ -258,6 +279,18 @@ pub(crate) enum Outcome {
     /// Never retried as is and never sent to a fallback: the loop
     /// shrinks the history and asks again.
     Overflow { message: String, limit: Option<u64> },
+    /// Nothing arrived for the endpoint's stall limit (#91): retried
+    /// once, a second stall ends the attempt.
+    Stalled(String),
+}
+
+/// What a stall says, for the turn's error and the provider log.
+pub(crate) fn stalled(endpoint: &Endpoint) -> Outcome {
+    Outcome::Stalled(format!(
+        "no reply from {} for {}s",
+        endpoint.name,
+        endpoint.stall_limit().as_secs()
+    ))
 }
 
 /// Why the retry policy gave up. The distinction is the UI's: an error
@@ -350,9 +383,11 @@ impl RequestScoped {
             request = request.bearer_auth(key);
         }
 
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => return Outcome::Transient(format!("connection failed: {error}")),
+        let response = match tokio::time::timeout(self.endpoint.stall_limit(), request.send()).await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => return Outcome::Transient(format!("connection failed: {error}")),
+            Err(_) => return stalled(&self.endpoint),
         };
 
         let status = response.status();
@@ -380,7 +415,7 @@ impl RequestScoped {
             return client_error(status, &detail);
         }
 
-        parse_sse(response.bytes_stream(), sender).await
+        parse_sse(response.bytes_stream(), sender, &self.endpoint).await
     }
 }
 
@@ -397,6 +432,7 @@ impl RequestScoped {
 async fn parse_sse(
     stream: impl futures_core::Stream<Item = Result<bytes::Bytes, reqwest::Error>>,
     sender: &envelope::Sender,
+    endpoint: &Endpoint,
 ) -> Outcome {
     let mut stream = std::pin::pin!(stream);
     let mut lines = envelope::SseLines::default();
@@ -404,7 +440,17 @@ async fn parse_sse(
     let mut finish: Option<String> = None;
     let mut produced = false;
     let mut transport_error: Option<String> = None;
-    while let Some(chunk) = stream.next().await {
+    let mut heard = std::time::Instant::now();
+    loop {
+        // A silence past the stall limit is a dead stream (#91).
+        let Ok(chunk) = tokio::time::timeout(endpoint.stall_limit(), stream.next()).await else {
+            return stalled(endpoint);
+        };
+        let Some(chunk) = chunk else { break };
+        if heard.elapsed() >= HEARD_EVERY {
+            heard = std::time::Instant::now();
+            let _ = sender.send(Event::Heard);
+        }
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {
@@ -906,6 +952,7 @@ pub(crate) mod test_support {
 
         pub fn endpoint(&self, wire: Wire) -> Endpoint {
             Endpoint {
+                stall_timeout: None,
                 name: "fake".into(),
                 base_url: format!("http://{}", self.address),
                 model: "fake-model".into(),
@@ -952,9 +999,105 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
 
+    /// A server that accepts every connection, sends `head` (nothing,
+    /// or headers and a first event), then goes silent while holding
+    /// the socket open. Returns its address and a connection counter.
+    fn silent_server(
+        head: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr").to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buffer = [0u8; 8192];
+                    let _ = socket.read(&mut buffer);
+                    let _ = socket.write_all(head.as_bytes());
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                });
+            }
+        });
+        (address, accepted)
+    }
+
+    fn stalling_endpoint(address: &str, wire: Wire) -> Endpoint {
+        Endpoint {
+            name: "fake".into(),
+            base_url: format!("http://{address}"),
+            model: "fake-model".into(),
+            api_key: Some("fake-key".into()),
+            context_window: None,
+            vision: true,
+            wire,
+            stall_timeout: Some(Duration::from_millis(300)),
+        }
+    }
+
+    /// #91: a server that never answers is a stall, not a five-minute
+    /// wait; it's retried once, and the second stall ends the stream
+    /// with an error that names the endpoint.
+    #[test]
+    fn a_silent_endpoint_stalls_and_is_tried_once_more() {
+        for wire in [Wire::OpenAI, Wire::Anthropic] {
+            let (address, accepted) = silent_server("");
+            let provider =
+                AnyProvider::with_endpoints(vec![stalling_endpoint(&address, wire.clone())])
+                    .unwrap();
+            let started = std::time::Instant::now();
+            let events = drain(gertie_core::Provider::stream(&provider, user_request()));
+            let Some(Event::Error { message }) = events.last() else {
+                panic!("{wire:?}: ends in an error: {events:?}");
+            };
+            assert!(
+                message.contains("no reply from fake") && message.contains("twice"),
+                "{wire:?}: {message}"
+            );
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "{wire:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{wire:?}: no long wait"
+            );
+        }
+    }
+
+    /// A reply that starts and then goes silent is a stall too.
+    #[test]
+    fn a_reply_that_goes_silent_mid_stream_stalls() {
+        let (address, accepted) = silent_server(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+             data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}]}\n\n",
+        );
+        let provider =
+            AnyProvider::with_endpoints(vec![stalling_endpoint(&address, Wire::OpenAI)]).unwrap();
+        let events = drain(gertie_core::Provider::stream(&provider, user_request()));
+        assert!(
+            events.iter().any(|event| matches!(event, Event::Error { message } if message.contains("no reply from fake"))),
+            "{events:?}"
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// An endpoint's own limit wins; without one, three minutes.
+    #[test]
+    fn the_stall_limit_defaults_to_three_minutes() {
+        let mut endpoint = stalling_endpoint("127.0.0.1:1", Wire::OpenAI);
+        assert_eq!(endpoint.stall_limit(), Duration::from_millis(300));
+        endpoint.stall_timeout = None;
+        assert_eq!(endpoint.stall_limit(), Duration::from_secs(180));
+    }
+
     #[test]
     fn the_debug_of_an_endpoint_never_carries_the_key() {
         let endpoint = Endpoint {
+            stall_timeout: None,
             name: "the leak test".into(),
             base_url: "https://api.example.test".into(),
             model: "model-x".into(),
@@ -1061,6 +1204,7 @@ mod tests {
             ..Request::default()
         };
         let mut endpoint = Endpoint {
+            stall_timeout: None,
             name: "blind".into(),
             base_url: "http://x".into(),
             model: "text-only".into(),
@@ -1206,6 +1350,7 @@ mod tests {
             }
         });
         let endpoint = Endpoint {
+            stall_timeout: None,
             name: "fake".into(),
             base_url: format!("http://{address}"),
             model: "fake-model".into(),
@@ -1631,6 +1776,7 @@ mod tests {
     #[test]
     fn a_detected_window_counts_and_a_set_one_wins() {
         let endpoint = |model: &str, window: Option<u64>| Endpoint {
+            stall_timeout: None,
             name: "local".into(),
             base_url: "http://127.0.0.1:65001/v1".into(),
             model: model.into(),

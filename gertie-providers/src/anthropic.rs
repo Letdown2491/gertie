@@ -226,10 +226,14 @@ impl Anthropic {
         }
         request = request.header("anthropic-version", ANTHROPIC_VERSION);
 
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => return Outcome::Transient(format!("connection failed: {error}")),
-        };
+        let response =
+            match tokio::time::timeout(scoped.endpoint.stall_limit(), request.send()).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    return Outcome::Transient(format!("connection failed: {error}"));
+                }
+                Err(_) => return crate::stalled(&scoped.endpoint),
+            };
 
         let status = response.status();
         if status.as_u16() == 401 || status.as_u16() == 403 {
@@ -257,7 +261,7 @@ impl Anthropic {
             return crate::client_error(status, &detail);
         }
 
-        parse_sse(response.bytes_stream(), sender).await
+        parse_sse(response.bytes_stream(), sender, &scoped.endpoint).await
     }
 }
 
@@ -279,6 +283,7 @@ impl gertie_core::Provider for Anthropic {
 async fn parse_sse(
     stream: impl futures_core::Stream<Item = Result<bytes::Bytes, reqwest::Error>>,
     sender: &envelope::Sender,
+    endpoint: &crate::Endpoint,
 ) -> Outcome {
     let mut stream = std::pin::pin!(stream);
     let mut lines = envelope::SseLines::default();
@@ -290,9 +295,19 @@ async fn parse_sse(
     let mut stop_reason: Option<String> = None;
     let mut produced = false;
     let mut transport_error: Option<String> = None;
+    let mut heard = std::time::Instant::now();
     let mut input_tokens: Option<u64> = None;
     let mut cache_read: Option<u64> = None;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        // A silence past the stall limit is a dead stream (#91).
+        let Ok(chunk) = tokio::time::timeout(endpoint.stall_limit(), stream.next()).await else {
+            return crate::stalled(endpoint);
+        };
+        let Some(chunk) = chunk else { break };
+        if heard.elapsed() >= crate::HEARD_EVERY {
+            heard = std::time::Instant::now();
+            let _ = sender.send(Event::Heard);
+        }
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(error) => {

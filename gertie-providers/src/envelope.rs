@@ -34,7 +34,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest silence between two reads of a live response. Generous:
 /// a reasoning model can think a long while before its first token,
 /// but a stream silent this long is stalled, not thinking.
-const READ_TIMEOUT: Duration = Duration::from_secs(300);
+///
+/// Each endpoint's own stall limit (#91) fires first; this backstop
+/// only bounds an endpoint configured past it.
+const READ_TIMEOUT: Duration = Duration::from_secs(900);
 /// A single SSE line longer than this is not an event, it is a broken
 /// (or hostile) server: the buffer must not grow without bound.
 const MAX_SSE_LINE: usize = 16 * 1024 * 1024;
@@ -152,6 +155,14 @@ async fn fall_back(
         // early), and errors (held for the fallback decision).
         let mut produced = false;
         while let Some(event) = proxy_rx.recv().await {
+            // A sign of life passes even before content: it is how the
+            // turn tells a slow reply from a stalled one (#91).
+            if matches!(event, Event::Heard) {
+                if sender.send(event).is_err() {
+                    return;
+                }
+                continue;
+            }
             match &event {
                 Event::Token { .. }
                 | Event::ToolCall { .. }
@@ -241,19 +252,38 @@ async fn with_retries(
     attempt: Attempt,
 ) -> Result<(), Terminal> {
     let mut tries = 0;
+    let mut stalls = 0;
     loop {
         tries += 1;
         let _ = sender.send(Event::Started);
         let (message, limited) = match attempt(scoped, request, sender).await {
             Outcome::Done => return Ok(()),
-            Outcome::Fatal(message) => return Err(Terminal::Error(message)),
+            Outcome::Fatal(message) => {
+                crate::log::record(&scoped.endpoint, &format!("failed: {message}"));
+                return Err(Terminal::Error(message));
+            }
             Outcome::Transient(message) => (message, false),
             Outcome::Limited(message) => (message, true),
+            // One more try after a stall; a second is the endpoint
+            // being down, not a blip, and the turn hears so in minutes
+            // rather than after every retry's full wait (#91).
+            Outcome::Stalled(message) => {
+                stalls += 1;
+                crate::log::record(&scoped.endpoint, &format!("stalled: {message}"));
+                if stalls >= 2 {
+                    return Err(Terminal::Error(format!("{message}, twice")));
+                }
+                (message, false)
+            }
             // Asking again unchanged can only overflow again.
             Outcome::Overflow { message, limit } => {
                 return Err(Terminal::Overflow { message, limit });
             }
         };
+        crate::log::record(
+            &scoped.endpoint,
+            &format!("attempt {tries} of {}: {message}", crate::MAX_ATTEMPTS),
+        );
         if tries >= crate::MAX_ATTEMPTS {
             let message = format!("{message} (after {tries} attempts)");
             return Err(if limited {

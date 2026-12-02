@@ -80,6 +80,7 @@ impl ChatView {
             workspace_state: self.workspace_state_source(),
         });
         self.streaming = true;
+        self.last_event_at = Instant::now();
         self.streaming_assistant = None;
         // A new turn: no verdict yet, and the work side follows it.
         self.turn_checked = None;
@@ -158,7 +159,10 @@ impl ChatView {
                 tokio::select! {
                     event = stream.next() => {
                         let Some(event) = event else { break };
+                        // Anything from the turn is a sign of life (#91).
+                        let _ = this.update(cx, |this, _| this.last_event_at = Instant::now());
                         match event {
+                    LoopEvent::Heard => {}
                     LoopEvent::Delta { delta } => {
                         let _ = this.update(cx, |this, cx| this.on_delta(&delta, cx));
                     }

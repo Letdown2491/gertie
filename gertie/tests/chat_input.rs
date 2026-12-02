@@ -601,6 +601,89 @@ fn a_memory_proposal_is_a_seal_kept_or_let_go() {
     );
 }
 
+/// #91: a minute with nothing from the model, no tool running and
+/// nothing waiting on the user, and the seam says "no reply" instead
+/// of "thinking"; the next sign of life puts it back.
+#[test]
+fn a_silent_reply_reads_as_no_reply_until_the_model_speaks() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    let words = "word ".repeat(400);
+    std::fs::write(
+        scenarios.path().join("slow.toml"),
+        format!("[[steps]]\ntext = '{words}'\n"),
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "slow".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+        stall_timeout: None,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        None,
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios];
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+    pump(&mut fixture, 3);
+    let verb = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .seam_verb_for_test()
+        })
+    };
+    assert_ne!(verb(&mut fixture), "no reply", "a fresh turn is not silent");
+    fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        view.update(cx, |chat, _| {
+            chat.age_status_clocks_for_test(std::time::Duration::from_secs(90))
+        });
+    });
+    assert!(
+        fixture.cx.update(|cx| fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .streaming_state_for_test()),
+        "still streaming the slow reply"
+    );
+    assert_eq!(verb(&mut fixture), "no reply");
+    // The next delta is a sign of life. It comes from the replay's own
+    // thread, so the wait is in real time, not passes.
+    let mut cleared = false;
+    for _ in 0..3000 {
+        pump(&mut fixture, 1);
+        if verb(&mut fixture) != "no reply" {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(cleared, "the next delta clears the silence");
+}
+
 #[test]
 fn the_gauge_names_the_compaction_before_it_happens() {
     let mut fixture = fixture();
@@ -1373,6 +1456,7 @@ fn accept_edits_runs_the_checkpointed_edit_without_asking() {
     let snapshots =
         Arc::new(gertie_core::SnapshotStore::open(snapshots_dir.path()).expect("snapshot store"));
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -2827,6 +2911,7 @@ fn a_worker_ask_bubbles_into_the_transcript_and_the_answer_reaches_the_worker() 
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "worker".into(),
@@ -2982,6 +3067,7 @@ fn the_quiet_gauge_holds_its_tongue_while_an_approval_waits() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "worker".into(),
@@ -3365,6 +3451,7 @@ fn a_rate_limited_turn_offers_resume_and_resuming_clears_it() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "worker".into(),
@@ -3470,6 +3557,7 @@ fn snoozing_a_limited_session_resumes_it_when_the_timer_fires() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "worker".into(),
@@ -3566,6 +3654,7 @@ fn canceling_the_snooze_leaves_the_session_limited_and_quiet() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "worker".into(),
@@ -3828,6 +3917,7 @@ fn a_queued_followup_is_a_row_that_drafts_drains_and_survives() {
     .expect("scenario file");
     let workspace = tempfile::tempdir().expect("workspace dir");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "held".into(),
@@ -4221,6 +4311,7 @@ fn revert_files_too_restores_the_checkpointed_content() {
     let snapshots =
         Arc::new(gertie_core::SnapshotStore::open(snapshots_dir.path()).expect("snapshot store"));
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -4300,6 +4391,7 @@ fn the_guard_refuses_a_file_restore_while_another_tab_streams() {
     let snapshots =
         Arc::new(gertie_core::SnapshotStore::open(snapshots_dir.path()).expect("snapshot store"));
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -4419,6 +4511,7 @@ fn a_workspace_switch_moves_the_tools_and_the_ledger_restores_where_it_ran() {
     let snapshots =
         Arc::new(gertie_core::SnapshotStore::open(snapshots_dir.path()).expect("snapshot store"));
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -4603,6 +4696,7 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
     .expect("scenario file");
     let workspace = tempfile::tempdir().expect("workspace dir");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -4678,6 +4772,7 @@ fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
     .expect("scenario file");
     let workspace = tempfile::tempdir().expect("workspace dir");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -4786,6 +4881,7 @@ fn a_pending_mutation_names_what_it_waits_on() {
     .expect("scenario file");
     let workspace = tempfile::tempdir().expect("workspace dir");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "edits".into(),
@@ -4866,6 +4962,7 @@ fn narration_stays_out_of_the_status_line() {
     let workspace = tempfile::tempdir().expect("workspace dir");
     std::fs::write(workspace.path().join("scratch.txt"), "x").expect("scratch file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "narrated".into(),
@@ -4929,6 +5026,7 @@ fn the_ask_card_names_the_question_in_the_status() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "asks".into(),
@@ -5010,6 +5108,7 @@ fn stop_ends_a_running_turn_and_closes_its_open_card() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "asks".into(),
@@ -5652,6 +5751,7 @@ fn replay_provider(scenario: &str) -> (Arc<gertie_providers::AnyProvider>, tempf
     let scenarios = tempfile::tempdir().expect("scenario dir");
     std::fs::write(scenarios.path().join("status.toml"), scenario).expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "status".into(),
@@ -6002,6 +6102,7 @@ fn an_image_sent_mid_turn_queues_and_rides_with_its_message() {
     )
     .expect("scenario file");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "worker".into(),
@@ -6142,6 +6243,7 @@ fn held_turn_fixture() -> Fixture {
     .expect("scenario file");
     let workspace = tempfile::tempdir().expect("workspace dir");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "held".into(),
@@ -6443,6 +6545,7 @@ fn an_image_read_file_opens_survives_a_reload() {
     std::fs::write(workspace.path().join("logo.png"), png).expect("image");
     let attachments = tempfile::tempdir().expect("attachments dir");
     let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
         name: "replay".into(),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: "look".into(),
