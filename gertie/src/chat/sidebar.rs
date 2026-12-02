@@ -18,14 +18,123 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The rail (#54), the window's default edge: Gertie's mark, one
-    /// circle per project (the current one filled, a ring while one of
-    /// its chats runs, a vermilion dot when one needs you), and the
-    /// utilities at the foot. Any circle opens the full sidebar, where
-    /// the chats, renames and moves live.
+    /// The rail (#54, #105), the window's default edge: Gertie's mark,
+    /// then the live chats (the one you're in, and any running, needing
+    /// you or finished unseen, from every project), then one circle per
+    /// project in its colour, and the utilities at the foot. A live chat
+    /// opens on a click; a project opens its chat list.
     fn render_sidebar_rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = crate::ink::palette(cx);
         let current_project = self.project_id();
+
+        // The live chats: the current one first, then the ones that
+        // need you, then running, then finished unseen.
+        let mut live: Vec<(&gertie_core::SessionSummary, Live)> = self
+            .sessions
+            .iter()
+            .filter_map(|summary| {
+                let active = self.session_id == Some(summary.id);
+                let mark = self.session_marks.get(&summary.id).copied();
+                let asking = self.open_asks.iter().any(|ask| ask.session == summary.id);
+                let state = if mark == Some(SessionMark::Limited)
+                    || asking
+                    || (active && self.waiting_on_human())
+                {
+                    Live::NeedsYou
+                } else if mark == Some(SessionMark::Running) || (active && self.streaming) {
+                    Live::Running
+                } else if mark == Some(SessionMark::Unseen) {
+                    Live::Unseen
+                } else if active {
+                    Live::Quiet
+                } else {
+                    return None;
+                };
+                Some((summary, state))
+            })
+            .collect();
+        live.sort_by_key(|(summary, state)| (self.session_id != Some(summary.id), *state));
+        live.truncate(LIVE_SHOWN);
+        let live_marks = live.into_iter().map(|(summary, state)| {
+            let session_id = summary.id;
+            let stored_root = summary.workspace_root.clone();
+            let active = self.session_id == Some(session_id);
+            let project = self
+                .projects
+                .iter()
+                .find(|project| Some(project.id) == summary.project_id)
+                .map(|project| project.name.clone())
+                .unwrap_or_else(|| "Other".to_string());
+            let tip = format!("{} · {project}{}", summary.title, state.words());
+            div()
+                .id(SharedString::from(format!("rail-live-{}", session_id.0)))
+                .test_support()
+                .relative()
+                .size(px(LIVE_SIZE))
+                .flex_shrink_0()
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(pal.text)
+                .bg(project_tint(summary.project_id, pal))
+                .map(|chat| {
+                    if active {
+                        chat.border_2()
+                            .border_color(pal.text)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    } else {
+                        chat.border_1()
+                            .border_color(pal.control)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .hover(|style| style.border_color(pal.text))
+                    }
+                })
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.rail_popover = None;
+                    if this.session_id != Some(session_id) {
+                        this.open_chat(session_id, stored_root.clone(), window, cx);
+                    }
+                }))
+                .child(initials(&summary.title, false))
+                .when(state == Live::Running, |chat| {
+                    // The breathing ring: this chat runs.
+                    let ring = div()
+                        .absolute()
+                        .top(px(-5.))
+                        .left(px(-5.))
+                        .size(px(LIVE_SIZE + 10.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(pal.text.opacity(0.7));
+                    chat.child(crate::chat::panes::pulsing(
+                        ring,
+                        SharedString::from(format!("rail-breath-{}", session_id.0)),
+                        2400,
+                    ))
+                })
+                .when(matches!(state, Live::NeedsYou | Live::Unseen), |chat| {
+                    chat.child(
+                        div()
+                            .absolute()
+                            .top(px(-3.))
+                            .right(px(-3.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(pal.rail)
+                            .bg(if state == Live::NeedsYou {
+                                pal.vermilion
+                            } else {
+                                pal.text_muted
+                            }),
+                    )
+                })
+        });
+
         let mut groups: Vec<(Option<i64>, String)> = self
             .projects
             .iter()
@@ -33,68 +142,49 @@ impl ChatView {
             .collect();
         groups.push((None, "Other".to_string()));
         let circles = groups.into_iter().filter_map(|(project, name)| {
-            let sessions: Vec<&gertie_core::SessionSummary> = self
+            let count = self
                 .sessions
                 .iter()
                 .filter(|summary| summary.project_id == project)
-                .collect();
-            if sessions.is_empty() && project.is_none() {
+                .count();
+            if count == 0 && project.is_none() {
                 return None;
             }
-            let mark_of = |wanted: SessionMark| {
-                sessions
-                    .iter()
-                    .any(|summary| self.session_marks.get(&summary.id) == Some(&wanted))
-            };
             let current = current_project == project;
-            let running = mark_of(SessionMark::Running) || (current && self.streaming);
-            let asking = self
-                .open_asks
-                .iter()
-                .any(|ask| sessions.iter().any(|summary| summary.id == ask.session));
-            let needs_you = mark_of(SessionMark::Limited)
-                || asking
-                || (current && (self.waiting_on_human() || !self.project_asks.is_empty()));
-            let unseen = mark_of(SessionMark::Unseen);
-            let letters: String = name
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .take(2)
-                .collect::<String>()
-                .to_lowercase();
-            let count = sessions.len();
-            let tip = format!(
-                "{name} · {count} chat{}{}",
-                if count == 1 { "" } else { "s" },
-                if needs_you {
-                    " · needs you"
-                } else if running {
-                    " · running"
-                } else {
-                    ""
-                }
-            );
+            let tip = format!("{name} · {count} chat{}", if count == 1 { "" } else { "s" });
             let id = SharedString::from(format!("rail-project-{}", project.unwrap_or(0)));
             Some(
                 div()
                     .id(id)
                     .test_support()
-                    .relative()
-                    .size(px(44.))
+                    .size(px(PROJECT_SIZE))
+                    .flex_shrink_0()
                     .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .text_size(px(12.))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .when(current, |circle| circle.bg(pal.text).text_color(pal.paper))
-                    .when(!current, |circle| {
-                        circle
+                    .text_color(pal.text)
+                    .map(|circle| match (project, current) {
+                        (None, _) => circle
+                            .border_1()
+                            .border_dashed()
+                            .border_color(pal.text_muted)
+                            .text_color(pal.text_muted)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .hover(|style| style.border_color(pal.text).text_color(pal.text)),
+                        (Some(_), true) => circle
+                            .bg(project_tint(project, pal))
+                            .border_2()
+                            .border_color(pal.text)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                        (Some(_), false) => circle
+                            .bg(project_tint(project, pal))
                             .border_1()
                             .border_color(pal.control)
-                            .text_color(pal.text_muted)
-                            .hover(|style| style.border_color(pal.text).text_color(pal.text))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .hover(|style| style.border_color(pal.text)),
                     })
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(
@@ -107,40 +197,7 @@ impl ChatView {
                             cx.notify();
                         }),
                     )
-                    .child(letters)
-                    .when(running, |circle| {
-                        // The breathing ring: a chat in this project runs.
-                        let ring = div()
-                            .absolute()
-                            .top(px(-4.))
-                            .left(px(-4.))
-                            .size(px(52.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(pal.text.opacity(0.7));
-                        circle.child(crate::chat::panes::pulsing(
-                            ring,
-                            SharedString::from(format!("rail-breath-{}", project.unwrap_or(0))),
-                            2400,
-                        ))
-                    })
-                    .when(needs_you || unseen, |circle| {
-                        circle.child(
-                            div()
-                                .absolute()
-                                .top(px(1.))
-                                .right(px(1.))
-                                .size(px(10.))
-                                .rounded_full()
-                                .border_2()
-                                .border_color(pal.rail)
-                                .bg(if needs_you {
-                                    pal.vermilion
-                                } else {
-                                    pal.text_muted
-                                }),
-                        )
-                    }),
+                    .child(initials(&name, true)),
             )
         });
         v_flex()
@@ -154,7 +211,7 @@ impl ChatView {
             .bg(pal.rail)
             .pt_4()
             .pb_4()
-            .gap_3p5()
+            .gap_2()
             .key_context("Sidebar")
             .track_focus(&self.sidebar_focus)
             .child(
@@ -165,39 +222,34 @@ impl ChatView {
                         Tooltip::new("Gertie · open the sidebar").build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                    .child(logo(36.))
+                    .child(logo(32.))
                     .test_support(),
             )
-            .child(div().h(px(6.)))
             .child(
                 v_flex()
                     .id("rail-projects")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .items_center()
-                    .gap_3p5()
-                    .pt_1()
+                    .gap(px(10.))
+                    .pt_3()
+                    .pb_2()
                     .overflow_y_scroll()
+                    .children(live_marks)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(24.))
+                            .h(px(1.))
+                            .my_1()
+                            .bg(pal.control),
+                    )
                     .children(circles),
             )
             .child(
-                div()
-                    .id("rail-new-chat")
-                    .size(px(44.))
-                    .rounded_full()
-                    .border_1()
-                    .border_dashed()
-                    .border_color(pal.text_muted)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(pal.text_muted)
-                    .hover(|style| style.text_color(pal.text).border_color(pal.text))
-                    .tooltip(|window, cx| Tooltip::new("New chat").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx)))
-                    .child(Icon::new(IconName::Plus).with_size(px(16.)))
-                    .test_support(),
+                rail_icon("rail-new-chat", IconName::Plus, "New chat", cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
             )
             .when(self.shell_ask.is_some(), |rail| {
                 rail.child(
@@ -1046,7 +1098,76 @@ pub(crate) fn age_words(secs: u64) -> String {
 }
 
 /// The rail's width (#54).
-pub(crate) const RAIL_WIDTH: f32 = 72.;
+pub(crate) const RAIL_WIDTH: f32 = 56.;
+/// A live chat's square on the rail, and a project's circle.
+const LIVE_SIZE: f32 = 34.;
+const PROJECT_SIZE: f32 = 36.;
+/// The most live chats the rail shows; the sidebar has the rest.
+const LIVE_SHOWN: usize = 8;
+
+/// A live chat's state on the rail (#105), in the order they stack.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Live {
+    NeedsYou,
+    Running,
+    Unseen,
+    /// The chat you're in, with nothing going on.
+    Quiet,
+}
+
+impl Live {
+    fn words(self) -> &'static str {
+        match self {
+            Live::NeedsYou => " · needs you",
+            Live::Running => " · running",
+            Live::Unseen => " · finished while you were away",
+            Live::Quiet => "",
+        }
+    }
+}
+
+/// Two letters for a mark on the rail (#105). A project's name in parts
+/// ("gertie-try") takes each part's first letter, "GT"; one word takes
+/// its first two, "Ge". A chat's title always takes its first word's.
+pub(crate) fn initials(name: &str, by_parts: bool) -> String {
+    let parts: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(first) = parts.first() else {
+        return "·".to_string();
+    };
+    if by_parts && let Some(second) = parts.get(1) {
+        return [first, second]
+            .iter()
+            .filter_map(|part| part.chars().next())
+            .flat_map(char::to_uppercase)
+            .collect();
+    }
+    let mut chars = first.chars();
+    chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(chars.next().into_iter().flat_map(char::to_lowercase))
+        .collect()
+}
+
+/// A project's colour on the rail (#105): a muted tint, the same for
+/// the project every time, readable under the text in either theme.
+/// "Other" has none.
+pub(crate) fn project_tint(project: Option<i64>, pal: crate::ink::Palette) -> gpui_kit::Hsla {
+    const HUES: [f32; 8] = [0.11, 0.58, 0.25, 0.95, 0.48, 0.75, 0.04, 0.16];
+    match project {
+        Some(id) => gpui_kit::hsla(
+            HUES[id.rem_euclid(HUES.len() as i64) as usize],
+            0.42,
+            0.56,
+            0.32,
+        ),
+        None => pal.rail,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1057,5 +1178,19 @@ mod tests {
         assert_eq!(super::age_words(7_200), "2h");
         assert_eq!(super::age_words(3 * 86_400), "3d");
         assert_eq!(super::age_words(30 * 86_400), "4w");
+    }
+}
+
+#[cfg(test)]
+mod rail_tests {
+    /// #105: a project in parts takes each part's letter, one word its
+    /// first two; a chat takes its first word's.
+    #[test]
+    fn marks_on_the_rail_have_two_letters() {
+        assert_eq!(super::initials("gertie-try", true), "GT");
+        assert_eq!(super::initials("gertie", true), "Ge");
+        assert_eq!(super::initials("Step numbers as footnotes", false), "St");
+        assert_eq!(super::initials("x", false), "X");
+        assert_eq!(super::initials("--", true), "·");
     }
 }

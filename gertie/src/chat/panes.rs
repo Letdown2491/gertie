@@ -25,6 +25,14 @@ const LABEL_GAP: f32 = 6.;
 /// middle of the status label under the face, so the face and its
 /// label straddle the line and the columns keep the height below it.
 pub(crate) const HEADER_HEIGHT: f32 = FACE_TOP + FACE_DISC + LABEL_GAP + LABEL / 2.;
+/// The header scrolled up into the conversation (#105): one row, the
+/// small face centred on it, no label.
+const SLIM_HEADER: f32 = 56.;
+const SLIM_FACE: f32 = 40.;
+/// How far from the bottom the header slims, and how close it must come
+/// back to grow again: apart, so the height it hands over can't flip it.
+const SLIM_AFTER: f32 = 160.;
+const FULL_WITHIN: f32 = 8.;
 /// The face's disc when the work side is folded to its strip.
 const FACE_DISC_SMALL: f32 = 80.;
 /// How long a mark's target stays highlighted after a click.
@@ -1455,7 +1463,13 @@ impl ChatView {
             .size(px(size))
             .rounded_full()
             .bg(pal.disc)
-            .border_4()
+            .map(|disc| {
+                if size < 60. {
+                    disc.border_2()
+                } else {
+                    disc.border_4()
+                }
+            })
             .border_color(pal.ink)
             .shadow_lg()
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -1530,14 +1544,20 @@ impl ChatView {
     pub(crate) fn render_seam(&self, at_left: Option<f32>, cx: &Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
         let seam = self.seam_state();
-        let size = if at_left.is_some() {
+        let size = if self.header_slim {
+            SLIM_FACE
+        } else if at_left.is_some() {
             FACE_DISC
         } else {
             FACE_DISC_SMALL
         };
         // The label centered on the header's divider, whatever the
         // disc's size: the face above the line, the label across it.
-        let top = HEADER_HEIGHT - (size + LABEL_GAP + LABEL / 2.);
+        let top = if self.header_slim {
+            (SLIM_HEADER - size) / 2.
+        } else {
+            HEADER_HEIGHT - (size + LABEL_GAP + LABEL / 2.)
+        };
         // One column, centered on the seam: the disc, then the label.
         // The column is wide so the label can outgrow the disc.
         const COLUMN: f32 = 320.;
@@ -1548,12 +1568,94 @@ impl ChatView {
             .items_center()
             .gap(px(LABEL_GAP))
             .child(self.render_face(size, &seam, pal))
-            .child(self.render_seam_label(&seam, pal));
+            .when(!self.header_slim, |column| {
+                column.child(self.render_seam_label(&seam, pal))
+            });
         let column = match at_left {
             Some(left) => column.left(px(left - COLUMN / 2.)),
             None => column.right(px(STRIP_WIDTH - COLUMN / 2.)),
         };
         div().absolute().inset_0().child(column).into_any_element()
+    }
+
+    /// The header band's height now: full, or slim while scrolled up
+    /// into the conversation (#105).
+    pub(crate) fn header_height(&self) -> f32 {
+        if self.header_slim {
+            SLIM_HEADER
+        } else {
+            HEADER_HEIGHT
+        }
+    }
+
+    /// Slims the header once the transcript is scrolled well up from
+    /// the bottom, and grows it again back at the bottom (#105).
+    pub(crate) fn update_header_slim(&mut self) {
+        let max: f32 = self.list_state.max_offset_for_scrollbar().y.into();
+        let offset: f32 = self.list_state.scroll_px_offset_for_scrollbar().y.into();
+        if self.turns.is_empty() || max <= 0. {
+            self.header_slim = false;
+            return;
+        }
+        let from_end = max + offset;
+        if self.header_slim && from_end < FULL_WITHIN {
+            self.header_slim = false;
+        } else if !self.header_slim && from_end > SLIM_AFTER {
+            self.header_slim = true;
+        }
+    }
+
+    /// Scrolls the conversation to its first row, as reading back does.
+    pub fn scroll_transcript_to_top_for_test(&mut self) {
+        self.list_state.scroll_to(gpui_kit::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+    }
+
+    /// Whether the header is its slim row (#105).
+    pub fn header_slim_for_test(&self) -> bool {
+        self.header_slim
+    }
+
+    /// "Back to now": scrolled up with the slim header, a way down to
+    /// the latest, where the full header returns (#105).
+    pub(crate) fn render_back_to_now(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.header_slim {
+            return None;
+        }
+        let pal = ink::palette(cx);
+        Some(
+            h_flex()
+                .absolute()
+                .bottom(px(16.))
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(
+                    div()
+                        .id("back-to-now")
+                        .test_support()
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_full()
+                        .bg(pal.paper_raised)
+                        .border_1()
+                        .border_color(pal.control)
+                        .shadow_md()
+                        .cursor_pointer()
+                        .font_family(ink::SANS)
+                        .text_size(px(12.5))
+                        .text_color(pal.text)
+                        .hover(|style| style.border_color(pal.text))
+                        .child("Back to now ↓")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.list_state.scroll_to_end();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The words pane's header: where this is, what it is called, and
@@ -1569,7 +1671,7 @@ impl ChatView {
             .min_w_0()
             .truncate()
             .font_family(ink::SERIF)
-            .text_size(px(26.))
+            .text_size(px(if self.header_slim { 18. } else { 26. }))
             .line_height(relative(1.2))
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(pal.text)
@@ -1637,6 +1739,31 @@ impl ChatView {
                 .truncate()
                 .child(text)
         };
+        if self.header_slim {
+            // Scrolled up (#105): the title and the Now line, one row.
+            return h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(SLIM_HEADER))
+                .items_center()
+                .gap_2()
+                .pl(px(48.))
+                .pr(px(SLIM_FACE / 2. + 24.))
+                .border_b_1()
+                .border_color(pal.line)
+                .child(title.flex_shrink_0().max_w(relative(0.6)))
+                .children(now.filter(|now| !now.is_empty()).map(|now| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(ink::SANS)
+                        .text_size(px(13.))
+                        .text_color(pal.text_muted)
+                        .child(format!("· {now}"))
+                }))
+                .into_any_element();
+        }
         let sentence = v_flex()
             .w_full()
             .min_w_0()
@@ -1716,6 +1843,7 @@ impl ChatView {
     ) -> AnyElement {
         let pal = ink::palette(cx);
         let (sentence, changed, read) = self.turn_summary(view.start, view.end, &view.shape);
+        let slim_sentence = sentence.clone();
         let header_line = if view.running {
             div()
                 .font_family(ink::SERIF)
@@ -1745,36 +1873,75 @@ impl ChatView {
         };
         let counts = format!("{} changed · {} read", changed, read);
         let learned = self.learned_line(view.start, view.end, pal, cx);
-        let header = v_flex()
-            .flex_shrink_0()
-            .h(px(HEADER_HEIGHT))
-            .justify_center()
-            .gap_3()
-            .pl(px(FACE_DISC / 2. + 28.))
-            .pr(px(36.))
-            .border_b_1()
-            .border_color(pal.ink_line)
-            .child(
-                h_flex()
-                    .items_end()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(header_line))
-                    .when(view.running, |row| {
-                        row.child(
+        let header = if self.header_slim {
+            // Scrolled up (#105): the now line, or what the turn left
+            // behind, and the counts, one row.
+            h_flex()
+                .flex_shrink_0()
+                .h(px(SLIM_HEADER))
+                .items_center()
+                .gap_3()
+                .pl(px(SLIM_FACE / 2. + 28.))
+                .pr(px(36.))
+                .border_b_1()
+                .border_color(pal.ink_line)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(if view.running {
+                            self.render_now_line(&view, pal)
+                        } else {
                             div()
-                                .font_family(ink::SANS)
-                                .text_size(px(12.))
-                                .text_color(pal.ink_muted)
-                                .child(counts.clone()),
-                        )
-                    })
-                    .children(learned),
-            )
-            // The list names every file, so the header carries no chips
-            // (#101): the now line while running, nothing more when done.
-            .when(view.running, |header| {
-                header.child(self.render_now_line(&view, pal))
-            });
+                                .truncate()
+                                .font_family(ink::SERIF)
+                                .text_size(px(15.))
+                                .text_color(pal.ink_text)
+                                .child(slim_sentence)
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(ink::SANS)
+                        .text_size(px(12.))
+                        .text_color(pal.ink_muted)
+                        .child(counts.clone()),
+                )
+        } else {
+            v_flex()
+                .flex_shrink_0()
+                .h(px(HEADER_HEIGHT))
+                .justify_center()
+                .gap_3()
+                .pl(px(FACE_DISC / 2. + 28.))
+                .pr(px(36.))
+                .border_b_1()
+                .border_color(pal.ink_line)
+                .child(
+                    h_flex()
+                        .items_end()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(header_line))
+                        .when(view.running, |row| {
+                            row.child(
+                                div()
+                                    .font_family(ink::SANS)
+                                    .text_size(px(12.))
+                                    .text_color(pal.ink_muted)
+                                    .child(counts.clone()),
+                            )
+                        })
+                        .children(learned),
+                )
+                // The list names every file, so the header carries no chips
+                // (#101): the now line while running, nothing more when done.
+                .when(view.running, |header| {
+                    header.child(self.render_now_line(&view, pal))
+                })
+        };
 
         // Cards waiting on the human (#101): drawn whole, their diff and
         // buttons edged in vermilion, each in its own line's place.
@@ -2493,7 +2660,7 @@ impl ChatView {
             .h_full()
             .bg(pal.ink)
             .items_center()
-            .pt(px(HEADER_HEIGHT - 10.))
+            .pt(px(self.header_height() - 10.))
             .gap_3()
             .child(
                 div()
