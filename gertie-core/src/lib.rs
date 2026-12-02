@@ -1813,14 +1813,15 @@ pub enum Event {
     /// streams keep-alives) never looks like a stalled one.
     Heard,
     /// A tool call the model is still writing (#97): its place among
-    /// the reply's calls, its name so far, the path once the arguments
-    /// name one, and how long the arguments are so far. Sent as it
+    /// the reply's calls, its name so far, its detail (the path, the
+    /// command, the search) once the arguments name one, as key and
+    /// value, and how long the arguments are so far. Sent as it
     /// grows, throttled. For showing only: the finished call arrives as
     /// [`Event::ToolCall`], and a reply cut off first never runs it.
     CallWriting {
         index: usize,
         name: String,
-        path: Option<String>,
+        detail: Option<(String, String)>,
         chars: usize,
     },
     /// The stream failed. Retries are the provider layer's job; by the time

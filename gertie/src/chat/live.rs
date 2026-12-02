@@ -200,8 +200,7 @@ impl ChatView {
                 if call.name == "read_file" {
                     group.reads += 1;
                     group.files.push(
-                        call.path
-                            .as_deref()
+                        call.path()
                             .map(gertie_core::strip_invisible)
                             .unwrap_or_else(|| "a file".into()),
                     );
@@ -504,10 +503,7 @@ impl ChatView {
 
 /// What a call being written will do, before it has run.
 fn writing_doing(call: &Writing) -> String {
-    match &call.path {
-        Some(_) => step_label(&call.name, &call.arguments(), true),
-        None => format!("A call to {}", call.name),
-    }
+    call.doing()
 }
 
 /// A step in words: present tense until it's done. The line's ending

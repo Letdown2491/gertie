@@ -587,9 +587,7 @@ impl ChatView {
                     arguments: call.arguments(),
                 };
                 let kind = self.kind_of_call(&probe);
-                let number = kind
-                    .numbered()
-                    .then(|| numbering.next(kind, call.path.as_deref()));
+                let number = kind.numbered().then(|| numbering.next(kind, call.path()));
                 (call.clone(), number)
             })
             .collect()
