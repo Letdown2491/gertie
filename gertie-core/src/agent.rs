@@ -641,6 +641,12 @@ impl AgentTool {
                         failure = Some(message);
                         break;
                     }
+                    // A worker whose reply was cut off has no finished
+                    // report to hand back: the leader hears why.
+                    LoopEvent::CutOff { reason } => {
+                        failure = Some(reason.describe());
+                        break;
+                    }
                     // The budget pause ends the worker's turn the way a
                     // rate limit would: stop, report what landed. The
                     // leader's tool result carries the story; a worker

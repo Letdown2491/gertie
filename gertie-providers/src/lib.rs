@@ -291,6 +291,14 @@ impl RequestScoped {
 
 /// SSE parse: line-oriented `data:` events; `[DONE]` closes; usage arrives
 /// on a final chunk when the server supports include_usage.
+///
+/// How the reply ended decides what the loop may do with it (#66):
+/// `[DONE]`, or a final `finish_reason` and then a clean close (some
+/// servers skip `[DONE]`), is a whole reply, unless that reason says
+/// the output limit or a filter stopped it. A transport error, or a
+/// close with neither signal, is a drop: tool calls still being
+/// assembled are thrown away, and a drop before anything usable
+/// arrived is retried like a failed connection.
 async fn parse_sse(
     stream: impl futures_core::Stream<Item = Result<bytes::Bytes, reqwest::Error>>,
     sender: &envelope::Sender,
@@ -298,9 +306,16 @@ async fn parse_sse(
     let mut stream = std::pin::pin!(stream);
     let mut lines = envelope::SseLines::default();
     let mut tool_calls: Vec<PartialToolCall> = Vec::new();
+    let mut finish: Option<String> = None;
+    let mut produced = false;
+    let mut transport_error: Option<String> = None;
     while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            break; // transport died mid-stream; what landed still stands
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                transport_error = Some(error.to_string());
+                break;
+            }
         };
         if let Err(message) = lines.push(&chunk) {
             let _ = sender.send(Event::Error { message });
@@ -312,9 +327,7 @@ async fn parse_sse(
             };
             let payload = payload.trim();
             if payload == "[DONE]" {
-                flush_tool_calls(&tool_calls, sender);
-                let _ = sender.send(Event::Done);
-                return Outcome::Done;
+                return finish_reply(finish.as_deref(), &tool_calls, sender);
             }
             let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
                 continue;
@@ -325,7 +338,13 @@ async fn parse_sse(
                 });
                 return Outcome::Done;
             }
-            emit_delta(&value, &mut tool_calls, sender);
+            produced |= emit_delta(&value, &mut tool_calls, sender);
+            if let Some(reason) = value
+                .pointer("/choices/0/finish_reason")
+                .and_then(|reason| reason.as_str())
+            {
+                finish = Some(reason.to_string());
+            }
             if let Some(usage) = value.get("usage")
                 && let (Some(input), Some(output)) = (
                     usage.get("prompt_tokens").and_then(count),
@@ -347,30 +366,75 @@ async fn parse_sse(
             }
         }
     }
-    // Server closed without [DONE]: flush whatever accumulated.
-    flush_tool_calls(&tool_calls, sender);
+    // A finish reason comes on the reply's last chunk, after every
+    // piece of text and every tool-call fragment: once it arrived, the
+    // reply is whole, whether the server then skipped [DONE] or the
+    // connection dropped on the trailing usage chunk. Anything else is
+    // a drop.
+    if finish.is_some() {
+        return finish_reply(finish.as_deref(), &tool_calls, sender);
+    }
+    let why = transport_error.unwrap_or_else(|| "the stream closed early".into());
+    if !produced {
+        // Nothing usable reached the caller: a retry, then the
+        // fallback endpoints, can still answer in full.
+        return Outcome::Transient(format!(
+            "the reply was cut off before any of it arrived: {why}"
+        ));
+    }
+    let _ = sender.send(Event::CutOff {
+        reason: gertie_core::CutOff::Interrupted,
+    });
     let _ = sender.send(Event::Done);
     Outcome::Done
 }
 
+/// The reply ended with its end signal: its tool calls go out whole,
+/// unless the finish reason says it was stopped short, in which case
+/// they are dropped and the cut-off is named.
+fn finish_reply(
+    finish: Option<&str>,
+    tool_calls: &[PartialToolCall],
+    sender: &envelope::Sender,
+) -> Outcome {
+    let cut_off = match finish {
+        Some("length") => Some(gertie_core::CutOff::OutputLimit),
+        Some("content_filter") => Some(gertie_core::CutOff::Other("content filter".into())),
+        _ => None,
+    };
+    match cut_off {
+        Some(reason) => {
+            let _ = sender.send(Event::CutOff { reason });
+        }
+        None => flush_tool_calls(tool_calls, sender),
+    }
+    let _ = sender.send(Event::Done);
+    Outcome::Done
+}
+
+/// Sends one chunk's text and reasoning, and collects its tool-call
+/// pieces. True when it sent reply text: the part of a reply a retry
+/// can't take back once the caller has seen it.
 fn emit_delta(
     value: &serde_json::Value,
     tool_calls: &mut Vec<PartialToolCall>,
     sender: &envelope::Sender,
-) {
+) -> bool {
     let Some(delta) = value
         .get("choices")
         .and_then(|choices| choices.get(0))
         .and_then(|choice| choice.get("delta"))
     else {
-        return;
+        return false;
     };
+    let mut sent_text = false;
     if let Some(content) = delta.get("content").and_then(|content| content.as_str())
         && !content.is_empty()
     {
         let _ = sender.send(Event::Token {
             delta: content.to_string(),
         });
+        sent_text = true;
     }
     // A reasoning model's thinking rides its own field(s): GLM and
     // deepseek style APIs use `reasoning_content`, some relays send
@@ -409,6 +473,7 @@ fn emit_delta(
             }
         }
     }
+    sent_text
 }
 
 fn flush_tool_calls(tool_calls: &[PartialToolCall], sender: &envelope::Sender) {
@@ -710,6 +775,32 @@ pub(crate) mod test_support {
             Self { address }
         }
 
+        /// Sends the SSE body, then closes the connection while its
+        /// content-length still promises more: the client sees a
+        /// transport error mid-body, the way a dropped connection looks.
+        pub fn truncated(body: &str) -> Self {
+            Self::sequence(vec![truncated_response(body)])
+        }
+
+        /// Answers each connection with the next raw response in
+        /// turn, so a test can script what a retry gets. Connections
+        /// past the end are refused.
+        pub fn sequence(responses: Vec<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("addr").to_string();
+            std::thread::spawn(move || {
+                for response in responses {
+                    let Ok((mut socket, _)) = listener.accept() else {
+                        return;
+                    };
+                    let mut buffer = [0u8; 8192];
+                    let _ = Read::read(&mut socket, &mut buffer);
+                    let _ = socket.write_all(response.as_bytes());
+                }
+            });
+            Self { address }
+        }
+
         pub fn endpoint(&self, wire: Wire) -> Endpoint {
             Endpoint {
                 name: "fake".into(),
@@ -721,6 +812,25 @@ pub(crate) mod test_support {
                 wire,
             }
         }
+    }
+
+    /// A whole 200 response carrying `body` as an event stream.
+    pub fn sse_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A 200 response that promises more bytes than it sends: the
+    /// connection closes mid-body.
+    pub fn truncated_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len() + 4096
+        )
     }
 
     pub fn user_request() -> Request {
@@ -1136,5 +1246,206 @@ mod tests {
                 .any(|event| matches!(event, Event::Error { message }
                     if message.contains("overloaded mid-stream")))
         );
+    }
+
+    // How a reply ends decides what may run (#66).
+
+    /// Text, then a tool call, then the output limit: the text stands,
+    /// the call never reaches the loop, and the cut-off is named.
+    #[test]
+    fn a_reply_stopped_by_the_output_limit_is_cut_off_and_runs_nothing() {
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Writing it\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::Token {
+            delta: "Writing it".into()
+        }));
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::OutputLimit
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCall { .. })),
+            "no call from a cut-off reply: {events:?}"
+        );
+        assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    /// Some servers end with a finish reason and a clean close, no
+    /// [DONE]: that is a whole reply, and its calls go out.
+    #[test]
+    fn a_finish_reason_then_a_clean_close_is_a_whole_reply() {
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(
+            events,
+            vec![
+                Event::ToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+                Event::Done,
+            ]
+        );
+    }
+
+    /// Text, a call still being assembled, then the server closes with
+    /// neither a finish reason nor [DONE]: cut off, nothing runs.
+    #[test]
+    fn an_early_close_after_text_is_cut_off() {
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Let me\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rm\"}}]}}]}\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(
+            events,
+            vec![
+                Event::Token {
+                    delta: "Let me".into()
+                },
+                Event::CutOff {
+                    reason: gertie_core::CutOff::Interrupted
+                },
+                Event::Done,
+            ]
+        );
+    }
+
+    /// The connection drops mid-body after some text: cut off.
+    #[test]
+    fn a_dropped_connection_after_text_is_cut_off() {
+        let server =
+            FakeServer::truncated("data: {\"choices\":[{\"delta\":{\"content\":\"Half a\"}}]}\n\n");
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::Token {
+            delta: "Half a".into()
+        }));
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::Interrupted
+        }));
+        assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    /// A drop before any text arrived is retried: the half-built call
+    /// from the first try never runs, the retry answers in full.
+    #[test]
+    fn a_drop_before_any_text_is_retried() {
+        let server = FakeServer::sequence(vec![
+            test_support::truncated_response(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]}}]}\n\n",
+            ),
+            test_support::sse_response(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+        ]);
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(
+            events,
+            vec![Event::Token { delta: "ok".into() }, Event::Done],
+            "the retry's reply, nothing from the dropped try"
+        );
+    }
+
+    /// An endpoint that only ever drops before any text: the next
+    /// endpoint answers. An empty reply is never taken as a success.
+    #[test]
+    fn a_drop_before_any_text_falls_back_to_the_next_endpoint() {
+        let dropping = FakeServer::start("");
+        let good = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::with_endpoints(vec![
+            dropping.endpoint(Wire::OpenAI),
+            good.endpoint(Wire::OpenAI),
+        ])
+        .unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(
+            events,
+            vec![Event::Token { delta: "hi".into() }, Event::Done]
+        );
+    }
+
+    /// An endpoint that thinks, then drops on every try: the stream
+    /// ends in an error, never in a silent Done the loop would take as
+    /// a finished, empty reply.
+    #[test]
+    fn thinking_then_dropping_on_every_try_ends_in_an_error() {
+        let thinking = test_support::sse_response(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+        );
+        let server = FakeServer::sequence(vec![thinking; MAX_ATTEMPTS as usize]);
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(
+            matches!(events.last(), Some(Event::Error { message })
+                if message.contains("cut off before any of it arrived")),
+            "{events:?}"
+        );
+        assert!(!events.contains(&Event::Done));
+    }
+
+    /// A reasoning model that spends its whole output limit thinking
+    /// (the empty-extraction shape): an answer cut off by its limit,
+    /// not a failure to retry.
+    #[test]
+    fn an_output_limit_spent_on_thinking_is_a_cut_off() {
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(
+            events,
+            vec![
+                Event::Reasoning {
+                    delta: "hmm".into()
+                },
+                Event::CutOff {
+                    reason: gertie_core::CutOff::OutputLimit
+                },
+                Event::Done,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_content_filter_is_a_named_cut_off() {
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Sure\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::Other("content filter".into())
+        }));
     }
 }

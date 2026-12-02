@@ -1572,6 +1572,38 @@ impl SessionStore {
     }
 }
 
+/// Why a reply ended before it was complete (#66). Each adapter maps its
+/// own wire's stop signals here, so vendor names never leave it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CutOff {
+    /// The model used up its output tokens mid-reply.
+    OutputLimit,
+    /// The connection dropped, or the stream closed without the wire's
+    /// end signal.
+    Interrupted,
+    /// The provider stopped the reply for another reason, named here
+    /// (a content filter, a refusal).
+    Other(String),
+}
+
+impl CutOff {
+    /// What happened, in one plain sentence. The chat shows it after
+    /// `[cut off]`, the same mark the history keeps, so the model reads
+    /// on the next turn that its last reply never finished.
+    pub fn describe(&self) -> String {
+        match self {
+            CutOff::OutputLimit => "The model hit its output limit.".into(),
+            CutOff::Interrupted => "The connection to the model dropped.".into(),
+            CutOff::Other(why) => format!("The provider stopped the reply ({why})."),
+        }
+    }
+
+    /// The line a cut-off reply ends with, in the chat and in history.
+    pub fn note(&self) -> String {
+        format!("[cut off] {}", self.describe())
+    }
+}
+
 /// A single event on a provider's response stream. This enum is gertie's
 /// stable internal contract: every provider adapts its wire format to it,
 /// and neither the agent loop nor the UI ever sees vendor-shaped deltas.
@@ -1581,15 +1613,7 @@ pub enum Event {
     Started,
     /// The next piece of assistant text. Providers coalesce to whatever
     /// granularity arrives over the wire; the loop may re-coalesce.
-    Token {
-        delta: String,
-    },
-    /// A reasoning model's thinking, streamed under its own field
-    /// (`reasoning_content` on the OpenAI-compatible wire, `reasoning` on
-    /// some relays). Never model output: the transcript and the agent
-    /// loop ignore it, but it counts as live production (an endpoint
-    /// that is thinking is up), and a consumer that reads only text
-    /// sees nothing rather than thinking.
+    Token { delta: String },
     /// A tool call the model wants executed. Deltas are normalized inside
     /// the provider layer, so this arrives whole, with arguments parsed.
     ToolCall {
@@ -1607,23 +1631,30 @@ pub enum Event {
         output_tokens: u64,
         cached_input_tokens: u64,
     },
-    /// The stream finished normally.
+    /// The reply ended before it was complete (#66): the model hit its
+    /// output limit, the connection dropped, or the provider stopped it.
+    /// Sent once, just before `Done`. Text already streamed stands, but
+    /// no tool call from this response may run: the set of calls, or
+    /// their arguments, may be missing a part.
+    CutOff { reason: CutOff },
+    /// The stream ended. A `CutOff` just before it says the reply is
+    /// incomplete; without one, the reply is whole.
     Done,
-    Reasoning {
-        delta: String,
-    },
+    /// A reasoning model's thinking, streamed under its own field
+    /// (`reasoning_content` on the OpenAI-compatible wire, `reasoning` on
+    /// some relays). Never model output: the transcript and the agent
+    /// loop ignore it, but it counts as live production (an endpoint
+    /// that is thinking is up), and a consumer that reads only text
+    /// sees nothing rather than thinking.
+    Reasoning { delta: String },
     /// The stream failed. Retries are the provider layer's job; by the time
     /// an `Error` surfaces, the policy in DESIGN.md has been exhausted.
-    Error {
-        message: String,
-    },
+    Error { message: String },
     /// The provider's usage/rate limit answered every retry. Not an
     /// error to report and forget: the turn ends *limited*, the state
     /// is persisted, and the UI offers a manual Resume: the ask is
     /// "wait, then continue", not "something broke".
-    Limited {
-        message: String,
-    },
+    Limited { message: String },
 }
 
 #[cfg(test)]

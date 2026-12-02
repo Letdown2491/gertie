@@ -1228,19 +1228,26 @@ impl ChatView {
                 detail: clock_words,
             };
         }
-        // Done: happy, unless the turn's checks failed or it errored.
-        // The same verdict the work header states, so they agree.
+        // Done: happy, unless the turn's checks failed, it errored, or
+        // its reply was cut off (#66). The same verdict the work header
+        // states, so they agree.
         let failed_check = self.check_verdict(&shape) == Some(false);
-        let errored = self.turns[start..end].iter().rev().any(|turn| {
-            matches!(turn, Turn::Message { role: Role::Assistant, text, .. } if text.contains("[error]"))
-        });
-        let sad = failed_check || errored;
+        let ended_on = |mark: &str| {
+            self.turns[start..end].iter().rev().any(|turn| {
+                matches!(turn, Turn::Message { role: Role::Assistant, text, .. } if text.contains(mark))
+            })
+        };
+        let errored = ended_on("[error]");
+        let cut_off = ended_on("[cut off]");
+        let sad = failed_check || errored || cut_off;
         SeamState {
             mood: if sad { Mood::Sad } else { Mood::Happy },
             fill: 1.,
             live: false,
             verb: if errored {
                 "stopped"
+            } else if cut_off {
+                "cut off"
             } else if failed_check {
                 "check failed"
             } else {
@@ -1556,6 +1563,7 @@ impl ChatView {
         } else {
             let done = match self.seam_state().verb {
                 "stopped" => "Stopped short.",
+                "cut off" => "Cut off before the reply finished.",
                 "check failed" => "Done, but the check failed.",
                 _ => "Done.",
             };

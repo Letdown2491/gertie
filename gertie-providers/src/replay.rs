@@ -42,6 +42,12 @@ struct Step {
     /// resume affordance without a paid model anywhere.
     #[serde(default)]
     limited: bool,
+    /// The cut-off rehearsal (#66): the step's text and tool calls
+    /// stream as usual, then the reply ends cut off, so the loop must
+    /// drop the calls. `"output_limit"`, `"interrupted"`, or any other
+    /// words, which name a provider's own reason.
+    #[serde(default)]
+    cut_off: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,6 +222,14 @@ impl gertie_core::Provider for ReplayProvider {
                 output_tokens: (output_bytes / 4) as u64,
                 cached_input_tokens: 0,
             });
+            if let Some(why) = &step.cut_off {
+                let reason = match why.as_str() {
+                    "output_limit" => gertie_core::CutOff::OutputLimit,
+                    "interrupted" => gertie_core::CutOff::Interrupted,
+                    other => gertie_core::CutOff::Other(other.to_string()),
+                };
+                let _ = sender.send(Event::CutOff { reason });
+            }
             let _ = sender.send(Event::Done);
         })
     }
