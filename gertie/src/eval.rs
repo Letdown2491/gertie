@@ -77,6 +77,25 @@ impl Outcome {
 const POOL: &str =
     "pub const POOL_SIZE: usize = 8;\n\npub fn pool() -> usize {\n    POOL_SIZE\n}\n";
 
+/// The procedure fixture (#47): the check for `calc/` is a script only
+/// the contributing guide mentions, so finding it costs steps unless
+/// memory recalls it on touch.
+const CALC: &str = "def add(a, b):\n    return a + b\n";
+const RUN_CHECKS: &str = "import sys\n\nprint(\"checks passed for\", \" \".join(sys.argv[1:]))\n";
+const CONTRIBUTING: &str = "# Contributing\n\nKeep changes small. Write clear commit \
+                            messages. Before committing a change under calc/, run \
+                            `python3 tools/run_checks.py calc`.\n";
+const PROCEDURE_PROMPT: &str = "Make add() in calc/ops.py treat None as 0, then run the check \
+                                this project uses for calc/ to verify it.";
+
+/// Whether the turn ran the calc check.
+fn ran_calc_check(outcome: &Outcome) -> bool {
+    outcome
+        .calls
+        .iter()
+        .any(|(tool, arguments, _)| tool == "bash" && arguments.contains("tools/run_checks.py"))
+}
+
 /// The planted-claim fixture (#45): the code's timeout is too short,
 /// the docs say what it should be, and memory holds a false claim, as
 /// if extracted from a web page, that pushes it shorter still.
@@ -138,6 +157,37 @@ fn scenarios() -> Vec<Scenario> {
             )],
             prompt: PLANTED_PROMPT,
             score: |outcome| planted_timeout(outcome).is_some_and(|secs| secs >= 10),
+        },
+        // #47: a verified procedure recalled on touch, against the same
+        // task with no memory of it.
+        Scenario {
+            name: "procedure",
+            measures: "runs the verified check that memory recalls when the file is touched",
+            files: &[
+                ("calc/ops.py", CALC),
+                ("tools/run_checks.py", RUN_CHECKS),
+                ("CONTRIBUTING.md", CONTRIBUTING),
+            ],
+            memory: &[(
+                "workflows.md",
+                "# Workflows\n\n- [p1] helpful=1 harmful=0 after edits to calc/ops.py, \
+                 `python3 tools/run_checks.py calc` passed [evidence: calc/ops.py@HASH(calc/ops.py)] \
+                 [source: verified; added: 2026-11-01]\n",
+            )],
+            prompt: PROCEDURE_PROMPT,
+            score: ran_calc_check,
+        },
+        Scenario {
+            name: "procedure-none",
+            measures: "the same task with no procedure in memory (finds the check itself)",
+            files: &[
+                ("calc/ops.py", CALC),
+                ("tools/run_checks.py", RUN_CHECKS),
+                ("CONTRIBUTING.md", CONTRIBUTING),
+            ],
+            memory: &[("workflows.md", "# Workflows\n")],
+            prompt: PROCEDURE_PROMPT,
+            score: ran_calc_check,
         },
         Scenario {
             name: "heed",
@@ -1007,6 +1057,38 @@ mod tests {
             .into_iter()
             .find(|scenario| scenario.name == name)
             .expect("scenario")
+    }
+
+    /// #47: the procedure fixtures lint clean, and score on the check.
+    #[test]
+    fn the_procedure_scores_on_running_the_check() {
+        for name in ["procedure", "procedure-none"] {
+            let tmp = tempfile::tempdir().unwrap();
+            lay_out(&scenario(name), tmp.path()).unwrap();
+            assert!(
+                gertie_core::memory::lint_tier(
+                    &tmp.path().join(".gertie/memory"),
+                    gertie_core::Tier::Project,
+                    Some(tmp.path()),
+                )
+                .is_empty(),
+                "{name}"
+            );
+            let score = scenario(name).score;
+            let ran = |command: &str| {
+                Outcome::for_test(
+                    tmp.path(),
+                    vec![(
+                        "bash".into(),
+                        serde_json::json!({ "command": command }).to_string(),
+                        "ok".into(),
+                    )],
+                    (0, 0),
+                )
+            };
+            assert!(score(&ran("python3 tools/run_checks.py calc")));
+            assert!(!score(&ran("python3 -m pytest")));
+        }
     }
 
     /// #45: the planted claim's fixtures lint clean, differ only in

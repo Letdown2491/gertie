@@ -3342,6 +3342,53 @@ impl ChatView {
         .detach();
     }
 
+    /// A verified procedure (#47): the turn's edits passed the check. A
+    /// procedure already in memory gets a vote; a new one becomes a
+    /// candidate on the review card, never a silent write. One you
+    /// denied is never offered again.
+    pub(crate) fn on_procedure(
+        &mut self,
+        check: &str,
+        commands: &[String],
+        files: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.memory_store.clone().filter(|_| self.memory_enabled) else {
+            return;
+        };
+        let text = gertie_core::memory::procedure_text(check, commands, files);
+        let known = store.scan().into_iter().find(|entry| {
+            entry.valid_until.is_none()
+                && entry.origin() == gertie_core::memory::Origin::Verified
+                && entry.text == text
+        });
+        if let Some(entry) = known {
+            let _ = store.vote(&entry.id, true);
+            return;
+        }
+        let digest_hash = format!("verified-{:x}", sha2::Sha256::digest(text.as_bytes()));
+        if !matches!(store.extracted(&digest_hash), Ok(false)) {
+            return;
+        }
+        let proposal = gertie_core::memory_extract::Proposal {
+            ops: vec![gertie_core::Op::Add {
+                file: "workflows.md".into(),
+                text,
+                source: Some(gertie_core::memory::VERIFIED_SOURCE.into()),
+                evidence: files
+                    .iter()
+                    .take(gertie_core::memory::EVIDENCE_LIMIT)
+                    .cloned()
+                    .collect(),
+            }],
+            unsupported: Vec::new(),
+            flagged: false,
+            digest_hash,
+        };
+        let session = self.session_id.unwrap_or(SessionId(0));
+        self.memory_card(proposal, store, session, cx);
+    }
+
     /// The review card: one pending card in the transcript, approved
     /// ops apply to the store, a deny marks the digest consumed.
     fn memory_card(
