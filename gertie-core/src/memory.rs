@@ -459,6 +459,16 @@ impl MemoryStore {
         }
     }
 
+    /// A tier's key in the shared sidecar (#89): its root on disk.
+    fn root_key(&self, tier: Tier) -> String {
+        self.root(tier).display().to_string()
+    }
+
+    /// This store's two keys, project then global.
+    fn root_keys(&self) -> [String; 2] {
+        [self.root_key(Tier::Project), self.root_key(Tier::Global)]
+    }
+
     /// The tier root on disk (the tools resolve paths against it) and
     /// today's date (entries stamp themselves). Small surface, the
     /// alternative was duplicating date logic outside the store.
@@ -959,6 +969,7 @@ impl MemoryStore {
     /// rows, and a rebuild can never disagree with the record.
     pub fn sync(&self) -> rusqlite::Result<()> {
         self.migrate_sidecar_links()?;
+        let roots = self.root_keys();
         self.store.with_connection(|connection| {
             let on_disk: Vec<(Tier, PathBuf, String, Vec<MemoryEntry>)> =
                 [Tier::Project, Tier::Global]
@@ -984,51 +995,52 @@ impl MemoryStore {
                     })
                     .collect();
 
-            let mut known: BTreeMap<String, String> = BTreeMap::new();
+            // Only this store's two roots: another workspace's files are
+            // its own business, never "gone" from here (#89).
+            let mut known: BTreeMap<String, (String, String)> = BTreeMap::new();
             {
-                let mut statement = connection.prepare("SELECT path, hash FROM memory_files")?;
-                let rows = statement.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                let mut statement = connection
+                    .prepare("SELECT path, hash, root FROM memory_files WHERE root IN (?1, ?2)")?;
+                let rows = statement.query_map(rusqlite::params![roots[0], roots[1]], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?;
                 for row in rows {
-                    let (path, hash) = row?;
-                    known.insert(path, hash);
+                    let (path, hash, root) = row?;
+                    known.insert(path, (hash, root));
                 }
             }
 
-            for known_path in known.keys() {
+            for (known_path, (_, known_root)) in &known {
                 let still_there = on_disk
                     .iter()
                     .any(|(_, path, _, _)| path.display().to_string() == *known_path);
                 if still_there {
                     continue;
                 }
-                // The tier comes from the stored rows themselves, not
-                // a guess from the path: a tempdir test root (or any
-                // global root without the XDG marker in its path) made
-                // the guess say project while the rows say global, the
-                // delete matched nothing, and the rename's re-insert
-                // fired UNIQUE. file_name is unique per tier root, so
-                // tier='global' OR tier='project' is exact.
+                // The root comes from the stored row, so the delete is
+                // exact: file_name is unique per tier root.
                 let file = file_name(Path::new(known_path));
                 connection.execute(
-                    "DELETE FROM memories_fts WHERE id IN
-                         (SELECT id FROM memories WHERE file = ?1
-                          AND tier IN ('global', 'project'))",
-                    rusqlite::params![file],
+                    "DELETE FROM memories_fts WHERE root = ?1 AND id IN
+                         (SELECT id FROM memories WHERE root = ?1 AND file = ?2)",
+                    rusqlite::params![known_root, file],
                 )?;
                 connection.execute(
-                    "DELETE FROM memories WHERE file = ?1
-                          AND tier IN ('global', 'project')",
-                    rusqlite::params![file],
+                    "DELETE FROM memories WHERE root = ?1 AND file = ?2",
+                    rusqlite::params![known_root, file],
                 )?;
                 connection.execute("DELETE FROM memory_files WHERE path = ?1", [known_path])?;
             }
             for (tier, path, hash, entries) in &on_disk {
                 let path_string = path.display().to_string();
+                let root = self.root_key(*tier);
                 if known
                     .get(&path_string)
-                    .map(|seen| seen == hash)
+                    .map(|(seen, _)| seen == hash)
                     .unwrap_or(false)
                 {
                     continue;
@@ -1037,13 +1049,13 @@ impl MemoryStore {
                 // tables' rows for a changed file, stale index rows for
                 // superseded ids must not outlive the rewrite.
                 connection.execute(
-                    "DELETE FROM memories_fts WHERE id IN
-                         (SELECT id FROM memories WHERE tier = ?1 AND file = ?2)",
-                    rusqlite::params![tier.name(), file_name(path)],
+                    "DELETE FROM memories_fts WHERE root = ?1 AND id IN
+                         (SELECT id FROM memories WHERE root = ?1 AND file = ?2)",
+                    rusqlite::params![root, file_name(path)],
                 )?;
                 connection.execute(
-                    "DELETE FROM memories WHERE tier = ?1 AND file = ?2",
-                    rusqlite::params![tier.name(), file_name(path)],
+                    "DELETE FROM memories WHERE root = ?1 AND file = ?2",
+                    rusqlite::params![root, file_name(path)],
                 )?;
                 // Same id twice in one file (a hand edit): the last
                 // line wins, the insert must not crash on it.
@@ -1056,8 +1068,8 @@ impl MemoryStore {
                 for entry in unique {
                     connection.execute(
                         "INSERT INTO memories (id, tier, file, content, helpful, harmful,
-                            source_session, added_at, valid_until, superseded_by)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            source_session, added_at, valid_until, superseded_by, root)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         rusqlite::params![
                             entry.id,
                             tier.name(),
@@ -1069,31 +1081,36 @@ impl MemoryStore {
                             entry.added_at,
                             entry.valid_until,
                             entry.superseded_by,
+                            root,
                         ],
                     )?;
                     connection.execute(
-                        "INSERT INTO memories_fts(id, content, tier) VALUES (?1, ?2, ?3)",
-                        rusqlite::params![entry.id, entry.text, tier.name()],
+                        "INSERT INTO memories_fts(id, content, tier, root) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![entry.id, entry.text, tier.name(), root],
                     )?;
                 }
                 connection.execute(
-                    "INSERT INTO memory_files (path, hash) VALUES (?1, ?2)
-                     ON CONFLICT(path) DO UPDATE SET hash = excluded.hash",
-                    rusqlite::params![path_string, hash],
+                    "INSERT INTO memory_files (path, hash, root) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, root = excluded.root",
+                    rusqlite::params![path_string, hash, root],
                 )?;
             }
 
             // Rows whose file left the disk: gone from every table, the
             // index must not recall what no longer exists.
 
-            connection.execute("DELETE FROM memory_links", [])?;
-            for (_, _, _, entries) in &on_disk {
+            connection.execute(
+                "DELETE FROM memory_links WHERE root IN (?1, ?2)",
+                rusqlite::params![roots[0], roots[1]],
+            )?;
+            for (tier, _, _, entries) in &on_disk {
+                let root = self.root_key(*tier);
                 for entry in entries {
                     for link in &entry.links {
                         connection.execute(
-                            "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation)
-                             VALUES (?1, ?2, ?3)",
-                            rusqlite::params![entry.id, link.to, link.relation],
+                            "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, root)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![entry.id, link.to, link.relation, root],
                         )?;
                     }
                 }
@@ -1170,14 +1187,19 @@ impl MemoryStore {
         let Some(query) = fts_query(&sanitize_untrusted(query, 256)) else {
             return Ok(Vec::new());
         };
+        let roots = self.root_keys();
         self.store
             .with_connection(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT memories.id, memories.tier, memories.file, memories.content,
-                        memories.added_at, memories.superseded_by, memories.source_session
+                        memories.added_at, memories.superseded_by, memories.source_session,
+                        memories.root
                  FROM memories_fts
-                 JOIN memories ON memories.id = memories_fts.id
+                 JOIN memories ON memories.root = memories_fts.root
+                     AND memories.id = memories_fts.id
                  WHERE memories_fts MATCH ?1
+                   -- This store's two tiers only (#89).
+                   AND memories.root IN (?3, ?4)
                    -- Superseded entries still match, with a pointer to
                    -- their successor: stale knowledge retrieved with an
                    -- address beats stale knowledge retrieved bare, and
@@ -1186,34 +1208,42 @@ impl MemoryStore {
                  ORDER BY rank
                  LIMIT ?2",
                 )?;
-                let rows = statement.query_map(rusqlite::params![query, limit as i64], |row| {
-                    Ok(MemoryHit {
-                        id: row.get(0)?,
-                        tier: Tier::from_name(&row.get::<_, String>(1)?),
-                        file: row.get(2)?,
-                        text: row.get(3)?,
-                        added_at: row.get(4)?,
-                        superseded_by: row.get(5)?,
-                        links: Vec::new(),
-                        evidence_changed: Vec::new(),
-                        recheck: Vec::new(),
-                        origin: Origin::of(row.get::<_, Option<String>>(6)?.as_deref()),
-                    })
-                })?;
-                let mut hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+                let rows = statement.query_map(
+                    rusqlite::params![query, limit as i64, roots[0], roots[1]],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(7)?,
+                            MemoryHit {
+                                id: row.get(0)?,
+                                tier: Tier::from_name(&row.get::<_, String>(1)?),
+                                file: row.get(2)?,
+                                text: row.get(3)?,
+                                added_at: row.get(4)?,
+                                superseded_by: row.get(5)?,
+                                links: Vec::new(),
+                                evidence_changed: Vec::new(),
+                                recheck: Vec::new(),
+                                origin: Origin::of(row.get::<_, Option<String>>(6)?.as_deref()),
+                            },
+                        ))
+                    },
+                )?;
+                let rooted = rows.collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut links = connection.prepare(
-                    "SELECT relation, to_id FROM memory_links WHERE from_id = ?1
+                    "SELECT relation, to_id FROM memory_links WHERE root = ?1 AND from_id = ?2
                  ORDER BY rowid",
                 )?;
-                for hit in &mut hits {
+                let mut hits = Vec::new();
+                for (root, mut hit) in rooted {
                     hit.links = links
-                        .query_map([&hit.id], |row| {
+                        .query_map(rusqlite::params![root, hit.id], |row| {
                             Ok(Link {
                                 relation: row.get(0)?,
                                 to: row.get(1)?,
                             })
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
+                    hits.push(hit);
                 }
                 Ok(hits)
             })
@@ -1235,30 +1265,32 @@ impl MemoryStore {
     /// Entries current as of a date (the bi-temporal read): the ids and
     /// lines stay in the files, only the validity moves.
     pub fn valid_entries(&self, as_of: &str) -> rusqlite::Result<Vec<MemoryEntry>> {
+        let roots = self.root_keys();
         self.store.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT id, tier, file, content, helpful, harmful, source_session, added_at,
                         valid_until, superseded_by
                  FROM memories
-                 WHERE valid_until IS NULL OR valid_until > ?1
+                 WHERE (valid_until IS NULL OR valid_until > ?1) AND root IN (?2, ?3)
                  ORDER BY id",
             )?;
-            let rows = statement.query_map([as_of], |row| {
-                Ok(MemoryEntry {
-                    id: row.get(0)?,
-                    file: row.get(2)?,
-                    text: row.get(3)?,
-                    helpful: row.get(4)?,
-                    harmful: row.get(5)?,
-                    source_session: row.get(6)?,
-                    added_at: row.get(7)?,
-                    valid_until: row.get(8)?,
-                    superseded_by: row.get(9)?,
-                    links: Vec::new(),
-                    evidence: Vec::new(),
-                    recheck: Vec::new(),
-                })
-            })?;
+            let rows =
+                statement.query_map(rusqlite::params![as_of, roots[0], roots[1]], |row| {
+                    Ok(MemoryEntry {
+                        id: row.get(0)?,
+                        file: row.get(2)?,
+                        text: row.get(3)?,
+                        helpful: row.get(4)?,
+                        harmful: row.get(5)?,
+                        source_session: row.get(6)?,
+                        added_at: row.get(7)?,
+                        valid_until: row.get(8)?,
+                        superseded_by: row.get(9)?,
+                        links: Vec::new(),
+                        evidence: Vec::new(),
+                        recheck: Vec::new(),
+                    })
+                })?;
             rows.collect()
         })
     }
@@ -1605,8 +1637,9 @@ impl MemoryStore {
                     if done > 0 {
                         return Ok(None);
                     }
-                    let mut statement =
-                        connection.prepare("SELECT from_id, to_id, relation FROM memory_links")?;
+                    let mut statement = connection.prepare(
+                        "SELECT from_id, to_id, relation FROM memory_links WHERE root IS NULL",
+                    )?;
                     let rows = statement
                         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1620,6 +1653,10 @@ impl MemoryStore {
             let _ = self.link_entries(&from, &to, &relation);
         }
         self.store.with_connection(|connection| {
+            // Moved or refused, the unrooted rows are done (#89): the
+            // files carry the links now, and each sync rebuilds its
+            // own roots' rows from them.
+            connection.execute("DELETE FROM memory_links WHERE root IS NULL", [])?;
             connection.execute(
                 "INSERT OR IGNORE INTO memory_migrations (name) VALUES ('links_to_files')",
                 [],
@@ -2530,9 +2567,28 @@ fn first_words(text: &str) -> String {
 /// the sync pass maintains `memories_fts` directly, memory writes are
 /// batch rewrites, not per-message appends.
 pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
+    // Rows keyed by tier root (#89): before, every workspace's rows
+    // shared one table keyed by id alone, so a sync in one project
+    // deleted another's and a search could return them. The sidecar is
+    // a cache of the files: an old table is dropped and the next sync
+    // rebuilds it.
+    let old_layout = connection
+        .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'id'")?
+        .exists([])?
+        && !connection
+            .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'root'")?
+            .exists([])?;
+    if old_layout {
+        connection.execute_batch(
+            "DROP TABLE memories;
+             DROP TABLE IF EXISTS memories_fts;
+             DELETE FROM memory_files;",
+        )?;
+    }
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS memories (
-             id TEXT PRIMARY KEY,
+             root TEXT NOT NULL,
+             id TEXT NOT NULL,
              tier TEXT NOT NULL,
              file TEXT NOT NULL,
              content TEXT NOT NULL,
@@ -2542,10 +2598,11 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
              added_at TEXT,
              valid_until TEXT,
              retrieved_at TEXT,
-             superseded_by TEXT
+             superseded_by TEXT,
+             PRIMARY KEY (root, id)
          );
          CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts
-             USING fts5(content, id UNINDEXED, tier UNINDEXED);
+             USING fts5(content, id UNINDEXED, tier UNINDEXED, root UNINDEXED);
          CREATE TABLE IF NOT EXISTS memory_files (
              path TEXT PRIMARY KEY,
              hash TEXT NOT NULL
@@ -2581,6 +2638,16 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     )?;
     // Columns added after a table first shipped: CREATE TABLE IF NOT
     // EXISTS leaves an existing table as it was.
+    for table in ["memory_files", "memory_links"] {
+        let has_root = connection
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'root'"
+            ))?
+            .exists([])?;
+        if !has_root {
+            connection.execute(&format!("ALTER TABLE {table} ADD COLUMN root TEXT"), [])?;
+        }
+    }
     let has_superseded_by = connection
         .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'superseded_by'")?
         .exists([])?;
@@ -3390,8 +3457,10 @@ mod tests {
             .with_connection(|connection| {
                 connection.execute_batch(
                     "DELETE FROM memory_migrations;
-                     INSERT INTO memory_links VALUES ('p2', 'p1', 'solves');
-                     INSERT INTO memory_links VALUES ('p2', 'p404', 'solves');",
+                     INSERT INTO memory_links (from_id, to_id, relation)
+                         VALUES ('p2', 'p1', 'solves');
+                     INSERT INTO memory_links (from_id, to_id, relation)
+                         VALUES ('p2', 'p404', 'solves');",
                 )
             })
             .unwrap();
@@ -4082,6 +4151,112 @@ mod tests {
         assert_eq!(
             review_kind(&Op::Archive { id: "p1".into() }, false),
             ("archive", "extracted")
+        );
+    }
+
+    /// #89: two projects over one session store each see their own
+    /// entries and the shared global tier, ids may repeat across them,
+    /// and one's sync never removes the other's rows.
+    #[test]
+    fn projects_sharing_a_session_store_keep_their_own_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = Arc::new(crate::SessionStore::open(&tmp.path().join("s.db")).unwrap());
+        let global = tmp.path().join("global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            global.join("prefs.md"),
+            "# Prefs\n\n- [g1] helpful=0 harmful=0 the user likes short answers about widgets [source: hand; added: 2026-11-01]\n",
+        )
+        .unwrap();
+        let project = |name: &str, text: &str| {
+            let root = tmp.path().join(name).join(".gertie/memory");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("gotchas.md"),
+                format!("# Gotchas\n\n- [p1] helpful=0 harmful=0 {text} [source: hand; added: 2026-11-01]\n"),
+            )
+            .unwrap();
+            MemoryStore::open(root, global.clone(), sessions.clone())
+        };
+        let alpha = project("alpha", "alpha widgets build with make");
+        let beta = project("beta", "beta widgets build with cargo");
+        alpha.sync().unwrap();
+        beta.sync().unwrap();
+        // Alpha synced first; beta's sync must not have removed it.
+        let texts = |store: &MemoryStore| {
+            let mut texts: Vec<String> = store
+                .search("widgets", 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.text)
+                .collect();
+            texts.sort();
+            texts
+        };
+        assert_eq!(
+            texts(&alpha),
+            vec![
+                "alpha widgets build with make",
+                "the user likes short answers about widgets"
+            ]
+        );
+        assert_eq!(
+            texts(&beta),
+            vec![
+                "beta widgets build with cargo",
+                "the user likes short answers about widgets"
+            ]
+        );
+        // A change in one project leaves the other as it was.
+        std::fs::remove_file(tmp.path().join("beta/.gertie/memory/gotchas.md")).unwrap();
+        beta.sync().unwrap();
+        alpha.sync().unwrap();
+        assert_eq!(texts(&alpha).len(), 2);
+        assert_eq!(
+            texts(&beta),
+            vec!["the user likes short answers about widgets"]
+        );
+        assert_eq!(
+            alpha.valid_entries("2026-12-01").unwrap().len(),
+            2,
+            "valid_entries reads only alpha's and the global rows"
+        );
+    }
+
+    /// A sidecar from before #89 (rows keyed by id alone) is dropped
+    /// and rebuilt from the files on the next sync.
+    #[test]
+    fn an_unrooted_sidecar_is_rebuilt() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE memories (id TEXT PRIMARY KEY, tier TEXT NOT NULL,
+                     file TEXT NOT NULL, content TEXT NOT NULL, helpful INTEGER NOT NULL DEFAULT 0,
+                     harmful INTEGER NOT NULL DEFAULT 0, source_session TEXT, added_at TEXT,
+                     valid_until TEXT, retrieved_at TEXT, superseded_by TEXT);
+                 CREATE VIRTUAL TABLE memories_fts USING fts5(content, id UNINDEXED, tier UNINDEXED);
+                 CREATE TABLE memory_files (path TEXT PRIMARY KEY, hash TEXT NOT NULL);
+                 CREATE TABLE memory_links (from_id TEXT NOT NULL, to_id TEXT NOT NULL,
+                     relation TEXT NOT NULL, PRIMARY KEY (from_id, to_id, relation));
+                 INSERT INTO memories (id, tier, file, content) VALUES ('p1', 'project', 'a.md', 'x');
+                 INSERT INTO memory_files (path, hash) VALUES ('/elsewhere/a.md', 'h');
+                 INSERT INTO memory_links VALUES ('p1', 'p2', 'relates_to');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        // Twice is a no-op.
+        migrate(&connection).unwrap();
+        let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM memories"), 0);
+        assert_eq!(count("SELECT count(*) FROM memory_files"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM pragma_table_info('memories') WHERE name = 'root'"),
+            1
+        );
+        // Old links stay for the one-time move into the files.
+        assert_eq!(
+            count("SELECT count(*) FROM memory_links WHERE root IS NULL"),
+            1
         );
     }
 }
