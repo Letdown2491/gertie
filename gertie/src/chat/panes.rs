@@ -120,6 +120,43 @@ pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div
     }
 }
 
+/// How many step numbers a paragraph's margin shows before the rest
+/// fold into a "+N" chip (#64). A short paragraph has room for about
+/// three; more ran down past it and over the next paragraph's.
+pub(crate) const MARKS_SHOWN: usize = 3;
+
+/// Splits a paragraph's marks into the ones its margin shows and the
+/// ones its "+N" chip lists.
+pub(crate) fn split_marks<T>(mut marks: Vec<T>) -> (Vec<T>, Vec<T>) {
+    let rest = marks.split_off(MARKS_SHOWN.min(marks.len()));
+    (marks, rest)
+}
+
+/// The "+N" chip under a paragraph's shown marks: the same circle as a
+/// mark, filled while one of the hidden steps is running.
+pub(crate) fn more_marks(hidden: usize, live: bool, pal: Palette) -> Div {
+    let base = div()
+        .flex_shrink_0()
+        .h(px(20.))
+        .min_w(px(20.))
+        .px(px(4.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(ink::SANS)
+        .text_size(px(10.))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child(format!("+{hidden}"));
+    if live {
+        base.bg(pal.seal).text_color(pal.seal_text)
+    } else {
+        base.border_1()
+            .border_color(pal.text_muted)
+            .text_color(pal.text_muted)
+    }
+}
+
 /// The +/- density bar: blue blocks added, vermilion-light removed.
 pub(crate) fn density_bar(adds: usize, removes: usize, pal: Palette) -> Div {
     let (add_blocks, remove_blocks) = shape::density(adds, removes);
@@ -2686,5 +2723,20 @@ mod tests {
         assert!((x - 50.).abs() < 0.01 && (y - 9.).abs() < 0.01);
         let (x, _) = ring_head(100., 0.25);
         assert!((x - 91.).abs() < 0.01, "a quarter is three o'clock");
+    }
+
+    /// A paragraph that announced many steps shows three numbers and a
+    /// "+N" chip for the rest, so its column can't run over the next
+    /// paragraph's (#64). Four don't fit beside a two-line paragraph,
+    /// so even one extra folds.
+    #[test]
+    fn a_paragraph_shows_three_marks_then_folds_the_rest() {
+        assert_eq!(split_marks(vec![1, 2, 3]), (vec![1, 2, 3], vec![]));
+        assert_eq!(split_marks(vec![1, 2, 3, 4]), (vec![1, 2, 3], vec![4]));
+        assert_eq!(
+            split_marks(vec![1, 2, 3, 4, 5, 6, 7]),
+            (vec![1, 2, 3], vec![4, 5, 6, 7])
+        );
+        assert_eq!(split_marks(Vec::<usize>::new()), (vec![], vec![]));
     }
 }

@@ -136,13 +136,31 @@ impl ChatView {
                     let pal = crate::ink::palette(cx);
                     let (start, end) = self.span_around(index);
                     let shape = self.shape_of(start, end);
-                    let links: Vec<AnyElement> = marks
-                        .into_iter()
-                        .filter_map(|(number, live)| {
-                            let call = shape.group(number).first()?.index;
-                            Some(self.mark_link(number, live, false, call, "words", cx))
-                        })
-                        .collect();
+                    let (shown, hidden) = super::panes::split_marks(marks);
+                    let hidden_live = hidden.iter().any(|(_, live)| *live);
+                    let link = |(number, live): (usize, bool)| {
+                        let call = shape.group(number).first()?.index;
+                        Some(self.mark_link(number, live, false, call, "words", cx))
+                    };
+                    let mut links: Vec<AnyElement> = shown.into_iter().filter_map(link).collect();
+                    // The rest fold into a "+N" chip (#64): hovering it
+                    // lists them, each still a link to its card.
+                    let rest: Vec<AnyElement> = hidden.into_iter().filter_map(link).collect();
+                    if !rest.is_empty() {
+                        let count = rest.len();
+                        links.push(
+                            gpui_kit::component::hover_card::HoverCard::new(SharedString::from(
+                                format!("more-marks-{index}"),
+                            ))
+                            .anchor(gpui_kit::Anchor::TopLeft)
+                            .open_delay(std::time::Duration::from_millis(150))
+                            .trigger(
+                                super::panes::more_marks(count, hidden_live, pal).cursor_pointer(),
+                            )
+                            .child(h_flex().gap_1().p_1().children(rest))
+                            .into_any_element(),
+                        );
+                    }
                     // The marks hang in the left margin beside the
                     // paragraph's first line: no line of their own.
                     div()
