@@ -12,6 +12,19 @@ use super::turn::Writing;
 use super::*;
 use crate::ink::{self, Palette};
 
+/// One turn in the session's log (#98): its question, the checkpoint,
+/// and its steps.
+pub(crate) struct LogTurn {
+    /// The question's row in the transcript.
+    pub question: usize,
+    /// The question's first line.
+    pub text: String,
+    /// A saved question, so a place the workspace can return to.
+    pub checkpoint: bool,
+    pub view: WorkView,
+    pub lines: Vec<LiveLine>,
+}
+
 /// How a line ends: the only part of it that changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ending {
@@ -248,11 +261,39 @@ impl ChatView {
         }
     }
 
-    /// The work side's list as words, running or done (#101).
+    /// The work side's list for the latest turn as words, running or
+    /// done (#101).
     pub fn work_lines_for_test(&self) -> Vec<String> {
         self.work_view()
             .map(|view| self.live_lines(&view).iter().map(LiveLine::text).collect())
             .unwrap_or_default()
+    }
+
+    /// The log's questions, by their rows (#98).
+    pub fn log_questions_for_test(&self) -> Vec<usize> {
+        self.work_view()
+            .map(|view| {
+                self.session_log(&view)
+                    .iter()
+                    .map(|turn| turn.question)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The session's log as words (#98): "§ question" for a separator,
+    /// then its turn's lines.
+    pub fn session_log_for_test(&self) -> Vec<String> {
+        let Some(view) = self.work_view() else {
+            return Vec::new();
+        };
+        self.session_log(&view)
+            .iter()
+            .flat_map(|turn| {
+                std::iter::once(format!("§ {}", turn.text))
+                    .chain(turn.lines.iter().map(LiveLine::text))
+            })
+            .collect()
     }
 
     /// The now line's words: the one thing happening, by precedence.
@@ -321,73 +362,247 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// The list, and a card under any line the user opened.
-    pub(crate) fn render_live_lines(
+    /// The session's turns as the log shows them (#98): each question
+    /// a checkpoint, its turn's steps under it, oldest first. The live
+    /// turn is `live`'s span, the only one with calls being written.
+    pub(crate) fn session_log(&self, live: &WorkView) -> Vec<LogTurn> {
+        let questions: Vec<usize> = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, turn)| {
+                matches!(
+                    turn,
+                    Turn::Message {
+                        role: Role::User,
+                        ..
+                    }
+                )
+                .then_some(index)
+            })
+            .collect();
+        questions
+            .iter()
+            .enumerate()
+            .map(|(at, &question)| {
+                let start = question + 1;
+                let end = questions.get(at + 1).copied().unwrap_or(self.turns.len());
+                let running = live.running && live.start == start;
+                let view = WorkView {
+                    start,
+                    end,
+                    shape: if running {
+                        live.shape.clone()
+                    } else {
+                        self.shape_of(start, end)
+                    },
+                    running,
+                };
+                let (text, checkpoint) = match &self.turns[question] {
+                    Turn::Message { text, db_id, .. } => (
+                        text.lines().next().unwrap_or_default().to_string(),
+                        db_id.is_some(),
+                    ),
+                    _ => (String::new(), false),
+                };
+                LogTurn {
+                    question,
+                    text,
+                    checkpoint,
+                    lines: self.live_lines(&view),
+                    view,
+                }
+            })
+            .collect()
+    }
+
+    /// A checkpoint dot was clicked (#98): the log opens and scrolls to
+    /// its separator. Returning is the separator's own button.
+    pub fn find_checkpoint(&mut self, question: usize, cx: &mut Context<Self>) {
+        self.scroll_to_checkpoint = Some(question);
+        self.work_open = true;
+        cx.notify();
+    }
+
+    /// The whole log: a separator per question, the lines under it, a
+    /// card waiting on the human in its own line's place, and an opened
+    /// card under its line.
+    pub(crate) fn render_session_log(
         &mut self,
-        view: &WorkView,
+        live: &WorkView,
         mut waiting: std::collections::HashMap<usize, AnyElement>,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let lines = self.live_lines(view);
-        // While the turn runs, follow the bottom as lines are added,
+        let log = self.session_log(live);
+        let total: usize = log.iter().map(|turn| turn.lines.len() + 1).sum();
+        // While a turn runs, follow the bottom as lines are added,
         // unless the user has scrolled up to read.
-        if view.running {
+        if live.running {
             let at_bottom = {
                 let offset = self.work_scroll.offset().y;
                 let max = self.work_scroll.max_offset().y;
                 offset <= -max + px(24.)
             };
-            if lines.len() != self.live_seen && at_bottom {
+            if total != self.live_seen && at_bottom {
                 self.work_scroll.scroll_to_bottom();
             }
         }
-        self.live_seen = lines.len();
-        // A mark in the words asked for this step: open its line's card
-        // and bring it into view.
-        let wanted = self.pending_card_scroll.take().and_then(|number| {
-            let index = lines
-                .iter()
-                .find(|line| line.number == Some(number))
-                .and_then(|line| line.index)?;
-            self.live_open.insert(index);
-            Some(index)
-        });
+        self.live_seen = total;
+        // A mark in the words asked for a step: open its card.
+        let wanted_call = self.scroll_to_call.take();
+        if let Some(call) = wanted_call {
+            self.live_open.insert(call);
+        }
+        let wanted_question = self.scroll_to_checkpoint.take();
+        let latest = log.last().map(|turn| turn.question);
         let mut elements = Vec::new();
         let mut scroll_to = None;
-        for line in lines {
-            if line.index.is_some() && line.index == wanted {
+        for turn in log {
+            if Some(turn.question) == wanted_question {
                 scroll_to = Some(elements.len());
             }
-            elements.push(self.render_live_line(&line, pal, cx));
-            let Some(index) = line.index else {
-                continue;
-            };
-            // A card waiting on the human stands in its place, whole.
-            if let Some(card) = waiting.remove(&index) {
-                elements.push(card);
-            } else if self.live_open.contains(&index) {
-                let card = self.live_card(view, index, pal, cx);
-                let flashing = line
-                    .number
-                    .is_some_and(|number| self.card_flashing(view.start, number));
-                elements.push(if flashing {
-                    div()
-                        .flex_shrink_0()
-                        .rounded(px(17.))
-                        .border_2()
-                        .border_color(pal.vermilion)
-                        .child(card)
-                        .into_any_element()
-                } else {
-                    card
-                });
+            elements.push(self.render_separator(&turn, Some(turn.question) == latest, pal, cx));
+            for line in &turn.lines {
+                if line.index.is_some() && line.index == wanted_call {
+                    scroll_to = Some(elements.len());
+                }
+                elements.push(self.render_live_line(line, pal, cx));
+                let Some(index) = line.index else {
+                    continue;
+                };
+                // A card waiting on the human stands in its place, whole.
+                if let Some(card) = waiting.remove(&index) {
+                    elements.push(card);
+                } else if self.live_open.contains(&index) {
+                    let card = self.live_card(&turn.view, index, pal, cx);
+                    let flashing = line
+                        .number
+                        .is_some_and(|number| self.card_flashing(turn.view.start, number));
+                    elements.push(if flashing {
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(17.))
+                            .border_2()
+                            .border_color(pal.vermilion)
+                            .child(card)
+                            .into_any_element()
+                    } else {
+                        card
+                    });
+                }
             }
         }
         if let Some(position) = scroll_to {
             self.work_scroll.scroll_to_item(position);
         }
         elements
+    }
+
+    /// A question's separator: its first line, the turn in a sentence,
+    /// and for an earlier turn its diff and what was sent; "Return to
+    /// here" on any saved question, through the rewind's confirm.
+    fn render_separator(
+        &self,
+        turn: &LogTurn,
+        latest: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let question = turn.question;
+        let start = turn.view.start;
+        let summary = (!turn.view.running)
+            .then(|| self.turn_summary(start, turn.view.end, &turn.view.shape).0);
+        let review = turn
+            .view
+            .shape
+            .work()
+            .last()
+            .map(|item| item.index)
+            .filter(|_| !latest && self.snapshots.is_some());
+        let sent = !latest && self.has_sent(start);
+        v_flex()
+            .id(SharedString::from(format!("log-question-{question}")))
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .pt_3()
+            .pb_1()
+            .border_t_1()
+            .border_color(pal.ink_line)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(ink::SERIF)
+                            .text_size(px(15.))
+                            .text_color(pal.ink_text)
+                            .child(display_text(&turn.text)),
+                    )
+                    .when(turn.checkpoint && !self.streaming, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("return-{question}")))
+                                .label("Return to here")
+                                .xsmall()
+                                .ghost()
+                                .tooltip("Put the workspace back to before this message")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.begin_rewind(question, cx)
+                                })),
+                        )
+                    }),
+            )
+            .when(summary.is_some() || sent || review.is_some(), |column| {
+                column.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .children(summary.map(|summary| {
+                            div()
+                                .font_family(ink::SANS)
+                                .text_size(px(12.))
+                                .text_color(pal.ink_muted)
+                                .child(summary)
+                        }))
+                        .when(sent, |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!("sent-{question}")))
+                                    .label("What Gertie sent")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.open_sent(start, cx)
+                                        }),
+                                    ),
+                            )
+                        })
+                        .when_some(review, |row, index| {
+                            row.child(
+                                Button::new(SharedString::from(format!("review-{question}")))
+                                    .label("Review the diff")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_turn_diff(index, window, cx)
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_live_line(&self, line: &LiveLine, pal: Palette, cx: &Context<Self>) -> AnyElement {
