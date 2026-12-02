@@ -49,6 +49,9 @@ struct PartialToolUse {
     id: String,
     name: String,
     arguments: String,
+    /// Its place among the reply's calls, not its content block (#97).
+    position: usize,
+    announced: crate::Announced,
 }
 
 /// The canonical conversation in Anthropic's shape: system text pulled
@@ -288,6 +291,7 @@ async fn parse_sse(
     let mut stream = std::pin::pin!(stream);
     let mut lines = envelope::SseLines::default();
     let mut partials: Vec<(usize, PartialToolUse)> = Vec::new();
+    let mut calls_started = 0usize;
     // Whole tool calls wait here until message_stop proves the reply
     // complete (#66): a reply cut off after one call finished but
     // before the next did must run neither.
@@ -346,6 +350,8 @@ async fn parse_sse(
                         .unwrap_or(0) as usize;
                     let block = value.pointer("/content_block").cloned().unwrap_or_default();
                     if block.get("type").and_then(|kind| kind.as_str()) == Some("tool_use") {
+                        let position = calls_started;
+                        calls_started += 1;
                         partials.push((
                             index,
                             PartialToolUse {
@@ -360,8 +366,19 @@ async fn parse_sse(
                                     .unwrap_or_default()
                                     .into(),
                                 arguments: String::new(),
+                                position,
+                                announced: crate::Announced::default(),
                             },
                         ));
+                        if let Some((_, partial)) = partials.last_mut() {
+                            crate::announce_writing(
+                                partial.position,
+                                &partial.name,
+                                &partial.arguments,
+                                &mut partial.announced,
+                                sender,
+                            );
+                        }
                     }
                 }
                 Some("content_block_delta") => {
@@ -384,6 +401,14 @@ async fn parse_sse(
                                     partials.iter_mut().find(|(block, _)| *block == index)
                             {
                                 partial.1.arguments.push_str(fragment);
+                                let partial = &mut partial.1;
+                                crate::announce_writing(
+                                    partial.position,
+                                    &partial.name,
+                                    &partial.arguments,
+                                    &mut partial.announced,
+                                    sender,
+                                );
                             }
                         }
                         _ => {}
@@ -581,6 +606,18 @@ mod tests {
             // The call waits for message_stop, which proves the reply
             // whole (#66), so it lands after the usage.
             vec![
+                Event::CallWriting {
+                    index: 0,
+                    name: "read_file".into(),
+                    path: None,
+                    chars: 0,
+                },
+                Event::CallWriting {
+                    index: 0,
+                    name: "read_file".into(),
+                    path: Some("x".into()),
+                    chars: 12,
+                },
                 Event::Usage {
                     input_tokens: 10,
                     output_tokens: 7,

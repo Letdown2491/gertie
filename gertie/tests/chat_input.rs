@@ -706,6 +706,88 @@ fn a_silent_reply_reads_as_no_reply_until_the_model_speaks() {
     assert!(cleared, "the next delta clears the silence");
 }
 
+/// #97: a call shows on the work side while the model is still writing
+/// it, numbered as its card will be, and hands over to that card.
+#[test]
+fn a_call_shows_on_the_work_side_while_it_is_written() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    let content = "line of the new file\n".repeat(150);
+    std::fs::write(
+        scenarios.path().join("writes.toml"),
+        format!(
+            "[[steps]]\ntext = ''\n\n[[steps.tool_calls]]\nname = \"write_file\"\n\
+             arguments = '{{\"path\": \"notes.md\", \"content\": \"{}\"}}'\n\n\
+             [[steps]]\ntext = 'done'\n",
+            content.replace('\n', "\\\\n")
+        ),
+    )
+    .expect("scenario file");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "writes".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios, workspace];
+    fixture.act(|window, cx| {
+        window.input("write the notes", cx);
+        window.press("enter", cx);
+    });
+    let read = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            let view = fixture.view.upgrade().expect("view alive");
+            let chat = view.read(cx);
+            (chat.writing_for_test(), chat.work_numbers_for_test())
+        })
+    };
+    // The replay writes the call out on its own thread, paced in real
+    // time: wait for the row, then for the card.
+    let mut seen = None;
+    let mut carded = None;
+    for _ in 0..4000 {
+        pump(&mut fixture, 1);
+        let (writing, numbers) = read(&mut fixture);
+        if seen.is_none()
+            && let Some(row) = writing.first()
+        {
+            seen = Some(row.clone());
+        }
+        if !numbers.is_empty() {
+            carded = Some((writing, numbers));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (label, number) = seen.expect("the call showed while it was written");
+    assert!(
+        label.contains("notes.md") && label.contains("so far"),
+        "{label}"
+    );
+    assert_eq!(number, Some(1));
+    let (writing, numbers) = carded.expect("the call became a card");
+    assert!(writing.is_empty(), "the row gave way: {writing:?}");
+    assert_eq!(numbers, vec![1], "the card kept the row's number");
+}
+
 #[test]
 fn the_gauge_names_the_compaction_before_it_happens() {
     let mut fixture = fixture();

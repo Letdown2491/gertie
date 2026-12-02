@@ -65,6 +65,20 @@ pub enum LoopEvent {
     ToolCallStarted {
         call: ToolCall,
     },
+    /// A call the model is still writing (#97), passed on from the
+    /// provider so the work side shows it before it runs. The finished
+    /// call follows as [`LoopEvent::ToolCallStarted`] or
+    /// [`LoopEvent::ToolCallRequested`], in the same order; a reply cut
+    /// off first never runs it.
+    CallWriting {
+        index: usize,
+        name: String,
+        path: Option<String>,
+        chars: usize,
+    },
+    /// The reply restarted after calls were shown being written (a
+    /// retry, #97): those calls will never come.
+    WritingDropped,
     Usage {
         input_tokens: u64,
         output_tokens: u64,
@@ -696,7 +710,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 
                     while let Some(event) = stream.next().await {
                         match event {
-                            crate::Event::Started => {}
+                            // Only a retry after calls were shown being
+                            // written gets this far (#97): they're gone.
+                            crate::Event::Started => yield LoopEvent::WritingDropped,
                             crate::Event::Token { delta } => {
                                 assistant_text.push_str(&delta);
                                 yield LoopEvent::Delta { delta };
@@ -706,6 +722,19 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // up and producing.
                             crate::Event::Reasoning { .. } => {}
                             crate::Event::Heard => yield LoopEvent::Heard,
+                            crate::Event::CallWriting {
+                                index,
+                                name,
+                                path,
+                                chars,
+                            } => {
+                                yield LoopEvent::CallWriting {
+                                    index,
+                                    name,
+                                    path,
+                                    chars,
+                                }
+                            }
                             crate::Event::ToolCall { id, name, arguments } => {
                                 calls.push(ToolCall { id, name, arguments });
                             }

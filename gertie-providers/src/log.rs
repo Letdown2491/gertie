@@ -78,7 +78,7 @@ impl Timing {
                 let (from, _) = self.reasoning.unwrap_or((now, now));
                 self.reasoning = Some((from, now));
             }
-            Event::Token { .. } | Event::ToolCall { .. } => {
+            Event::Token { .. } | Event::ToolCall { .. } | Event::CallWriting { .. } => {
                 self.answer.get_or_insert(now);
             }
             Event::Usage {

@@ -533,6 +533,13 @@ impl ChatView {
     }
 
     pub(crate) fn shape_of(&self, start: usize, end: usize) -> Shape {
+        self.numbered_shape(start, end).0
+    }
+
+    /// The span's shape, and the numbering as it stands after it: the
+    /// next call's number comes from it, so a call still being written
+    /// (#97) carries the number its card will have.
+    fn numbered_shape(&self, start: usize, end: usize) -> (Shape, shape::Numbering) {
         // A call waiting on the human is work whatever its kind (a
         // fetch's permission, a worker's question): it needs a card
         // and a mark, or the decision has nowhere to live.
@@ -557,7 +564,95 @@ impl ChatView {
                 _ => None,
             })
             .collect();
-        Shape { items }
+        (Shape { items }, numbering)
+    }
+
+    /// The live turn's calls still being written (#97), each with the
+    /// number its card will carry (None for looking, which has chips,
+    /// not cards).
+    fn writing_numbers(&self, view: &WorkView) -> Vec<(super::turn::Writing, Option<usize>)> {
+        if !view.running {
+            return Vec::new();
+        }
+        let (_, mut numbering) = self.numbered_shape(view.start, view.end);
+        self.writing
+            .iter()
+            .map(|call| {
+                let probe = ToolCall {
+                    id: String::new(),
+                    name: call.name.clone(),
+                    arguments: call.arguments(),
+                };
+                let kind = self.kind_of_call(&probe);
+                let number = kind
+                    .numbered()
+                    .then(|| numbering.next(kind, call.path.as_deref()));
+                (call.clone(), number)
+            })
+            .collect()
+    }
+
+    /// A call being written, as a card: its mark live, what it will do,
+    /// how far along the writing is. Not clickable: there is nothing to
+    /// open yet.
+    fn render_writing_card(
+        &self,
+        call: &super::turn::Writing,
+        number: Option<usize>,
+        pal: Palette,
+    ) -> AnyElement {
+        v_flex()
+            .id(SharedString::from(format!("writing-{}", call.index)))
+            .test_support()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(pal.ink_line)
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .children(number.map(|number| {
+                        pulsing(
+                            mark(number, true, true, pal),
+                            SharedString::from(format!("writing-blink-{}", call.index)),
+                            1100,
+                        )
+                    }))
+                    .child(
+                        div()
+                            .font_family(ink::SANS)
+                            .text_size(px(13.))
+                            .text_color(pal.ink_muted)
+                            .child(call.label()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The live turn with nothing running, waiting or being written:
+    /// the model is thinking, and the work side says so rather than
+    /// sitting blank (#97).
+    fn render_thinking_line(&self, pal: Palette) -> AnyElement {
+        div()
+            .id("work-thinking")
+            .test_support()
+            .flex_shrink_0()
+            .font_family(ink::SERIF)
+            .text_size(px(15.))
+            .text_color(pal.ink_muted)
+            .child(pulsing(
+                div().child(if self.streaming_assistant.is_some() {
+                    "The model is writing its reply…"
+                } else {
+                    "The model is thinking about the next step…"
+                }),
+                SharedString::from("work-thinking-blink"),
+                1600,
+            ))
+            .into_any_element()
     }
 
     /// The paragraph a call's mark sits on: the last assistant paragraph
@@ -1328,6 +1423,32 @@ impl ChatView {
             .unwrap_or_default()
     }
 
+    /// The work side's rows for calls still being written (#97): each
+    /// label with the number its card will carry.
+    pub fn writing_for_test(&self) -> Vec<(String, Option<usize>)> {
+        self.work_view()
+            .map(|view| {
+                self.writing_numbers(&view)
+                    .into_iter()
+                    .map(|(call, number)| (call.label(), number))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The live turn's cards by number, pending ones included.
+    pub fn work_numbers_for_test(&self) -> Vec<usize> {
+        self.work_view()
+            .map(|view| {
+                view.shape
+                    .items
+                    .iter()
+                    .filter_map(|item| item.number)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn seam_verb_for_test(&self) -> &'static str {
         self.seam_state().verb
     }
@@ -1898,6 +2019,53 @@ impl ChatView {
             card_numbers.push(number);
             cards.push(card);
         }
+        // Calls still being written (#97) are the newest work: above
+        // every card but one waiting on the human. With nothing live at
+        // all, the model is thinking, and the side says so.
+        let pending_cards = view
+            .shape
+            .items
+            .iter()
+            .filter(|item| {
+                item.number.is_some()
+                    && matches!(
+                        self.turns.get(item.index),
+                        Some(Turn::Tool {
+                            status: ToolStatus::Pending(_),
+                            ..
+                        })
+                    )
+            })
+            .count()
+            .min(cards.len());
+        let writing = self.writing_numbers(&view);
+        let live_tool = view.running
+            && self.turns[view.start..view.end].iter().any(|turn| {
+                matches!(
+                    turn,
+                    Turn::Tool {
+                        status: ToolStatus::Running | ToolStatus::Pending(_),
+                        ..
+                    }
+                )
+            });
+        let mut front: Vec<AnyElement> = writing
+            .iter()
+            .rev()
+            .map(|(call, number)| self.render_writing_card(call, *number, pal))
+            .collect();
+        if view.running && writing.is_empty() && !live_tool {
+            front.push(self.render_thinking_line(pal));
+        }
+        let front_len = front.len();
+        cards.splice(pending_cards..pending_cards, front);
+        let card_numbers: Vec<usize> = card_numbers
+            .iter()
+            .take(pending_cards)
+            .copied()
+            .chain(std::iter::repeat_n(0, front_len))
+            .chain(card_numbers.iter().skip(pending_cards).copied())
+            .collect();
         // A words mark asked for this card: scroll it into view.
         if let Some(number) = self.pending_card_scroll.take()
             && let Some(position) = card_numbers.iter().position(|seen| *seen == number)
