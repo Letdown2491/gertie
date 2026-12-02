@@ -31,6 +31,10 @@ USAGE:
     gertie eval state                score each model on workspace questions,
                                      with the workspace state and without
                                      (live calls); --endpoint NAME as above
+    gertie eval agents               check each built-in agent's report keeps
+                                     its output contract, with the contracts
+                                     and without (live calls); --endpoint
+                                     NAME as above
 
 OPTIONS:
     --config <PATH>    config file (default: the standard config dir)
@@ -84,6 +88,12 @@ pub enum Command {
     /// `gertie eval nav` (#41): finding code with the repo map and
     /// without, per model.
     EvalNav {
+        config: Option<PathBuf>,
+        endpoints: Vec<String>,
+    },
+    /// `gertie eval agents` (#53): each built-in agent's report shape,
+    /// with output contracts and before them, per model.
+    EvalAgents {
         config: Option<PathBuf>,
         endpoints: Vec<String>,
     },
@@ -185,6 +195,15 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 }
                 Ok(Command::EvalNav { config, endpoints })
             }
+            [suite] if suite == "agents" => {
+                if !settings.is_empty() {
+                    return Err(UsageError(
+                        "eval agents varies the contracts itself; --set belongs to eval memory"
+                            .into(),
+                    ));
+                }
+                Ok(Command::EvalAgents { config, endpoints })
+            }
             [suite] if suite == "state" => {
                 if !settings.is_empty() {
                     return Err(UsageError(
@@ -196,12 +215,13 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 Ok(Command::EvalState { config, endpoints })
             }
             [] => Err(UsageError(
-                "eval needs a suite: `gertie eval memory`, `gertie eval nav` or `gertie eval \
-                 state`"
+                "eval needs a suite: `gertie eval memory`, `gertie eval nav`, `gertie eval \
+                 state` or `gertie eval agents`"
                     .into(),
             )),
             [other, ..] => Err(UsageError(format!(
-                "unknown eval suite: {other} (the suites are `memory`, `nav` and `state`)"
+                "unknown eval suite: {other} (the suites are `memory`, `nav`, `state` and \
+                 `agents`)"
             ))),
         };
     }
@@ -427,6 +447,13 @@ mod tests {
             }
         );
         assert!(parse_arguments(&["eval", "nav", "--set", "repo_map=false"]).is_err());
+        assert_eq!(
+            parse_arguments(&["eval", "agents", "--endpoint", "a"]).unwrap(),
+            Command::EvalAgents {
+                config: None,
+                endpoints: vec!["a".into()]
+            }
+        );
         assert_eq!(
             parse_arguments(&["eval", "state"]).unwrap(),
             Command::EvalState {

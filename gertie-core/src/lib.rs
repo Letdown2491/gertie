@@ -24,7 +24,10 @@ pub mod testing;
 pub mod text;
 pub mod tool;
 
-pub use agent::{AgentTool, AgentType, builtin_agent_types, sanitize_untrusted, worker_registry};
+pub use agent::{
+    AgentTool, AgentType, builtin_agent_types, contract_for, contract_gaps, sanitize_untrusted,
+    uncontracted_agent_types, worker_registry,
+};
 pub use agent_loop::{
     DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LoopEvent, PermissionDecision, SharedHistory,
     ToolRegistry, TurnSpec, WorkspaceStateSource, close_unanswered_calls, run_turn,
