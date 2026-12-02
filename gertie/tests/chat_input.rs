@@ -582,6 +582,23 @@ fn a_memory_proposal_is_a_seal_kept_or_let_go() {
             .any(|text| text.contains("cheese")),
         "let it go writes nothing"
     );
+
+    // Both verdicts are recorded against the proposer (#49).
+    let stats = fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        view.read(cx)
+            .memory_store_for_test()
+            .map(|store| store.review_stats(50))
+            .unwrap_or_default()
+    });
+    assert_eq!(
+        stats,
+        vec![gertie_core::memory::ReviewStats {
+            proposer: "test".into(),
+            approved: 1,
+            reviewed: 2,
+        }]
+    );
 }
 
 #[test]

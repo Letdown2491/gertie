@@ -245,6 +245,83 @@ impl MemoryEntry {
     }
 }
 
+/// Acceptance per proposer over each one's last `window` reviewed ops
+/// (#49), read straight from the session store: `gertie doctor` has no
+/// memory store open. Empty before any review.
+pub fn review_stats(store: &crate::SessionStore, window: usize) -> Vec<ReviewStats> {
+    store
+        .with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT proposer, \
+                            SUM(verdict = 'approved'), COUNT(*) FROM ( \
+                         SELECT proposer, verdict, ROW_NUMBER() OVER ( \
+                             PARTITION BY proposer ORDER BY id DESC) AS n \
+                         FROM memory_reviews) \
+                     WHERE n <= ?1 GROUP BY proposer ORDER BY COUNT(*) DESC, proposer",
+            )?;
+            let rows = statement
+                .query_map([window as i64], |row| {
+                    Ok(ReviewStats {
+                        proposer: row.get(0)?,
+                        approved: row.get::<_, i64>(1)? as usize,
+                        reviewed: row.get::<_, i64>(2)? as usize,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, rusqlite::Error>(rows)
+        })
+        .unwrap_or_default()
+}
+
+/// One proposer's review record (#49).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewStats {
+    pub proposer: String,
+    pub approved: usize,
+    pub reviewed: usize,
+}
+
+impl ReviewStats {
+    /// The share approved, 0 to 100.
+    pub fn percent(&self) -> usize {
+        (self.approved * 100)
+            .checked_div(self.reviewed)
+            .unwrap_or(0)
+    }
+
+    /// Whether this proposer is rejected more often than not, once
+    /// there are enough reviews to say.
+    pub fn mostly_rejected(&self) -> bool {
+        self.reviewed >= REVIEWS_TO_JUDGE && self.approved * 2 < self.reviewed
+    }
+}
+
+/// Reviews before a proposer's acceptance means anything.
+pub const REVIEWS_TO_JUDGE: usize = 10;
+
+/// An op's kind and origin, as the review record names them.
+fn review_kind(op: &Op, flagged: bool) -> (&'static str, &'static str) {
+    let kind = match op {
+        Op::Add { .. } => "add",
+        Op::Update { .. } => "update",
+        Op::Supersede { .. } => "supersede",
+        Op::Archive { .. } => "archive",
+        Op::Merge { .. } => "merge",
+        Op::Link { .. } => "link",
+    };
+    let origin = match op {
+        _ if flagged => "web",
+        Op::Add { source, .. } => match Origin::of(source.as_deref()) {
+            Origin::Correction => "correction",
+            Origin::Verified => "verified",
+            Origin::Web => "web",
+            _ => "extracted",
+        },
+        _ => "extracted",
+    };
+    (kind, origin)
+}
+
 /// A verified procedure's entry text (#47), from what the harness saw:
 /// the area the edits share, the model's verifying commands, the check.
 pub fn procedure_text(check: &str, commands: &[String], files: &[String]) -> String {
@@ -1042,6 +1119,39 @@ impl MemoryStore {
             )?;
             Ok(())
         })
+    }
+
+    /// Records the human's verdict on every op of a reviewed card (#49):
+    /// who proposed it, the op's kind and origin, approved or not.
+    pub fn record_review(
+        &self,
+        proposer: &str,
+        ops: &[Op],
+        flagged: bool,
+        approved: bool,
+    ) -> rusqlite::Result<()> {
+        self.store.with_connection(|connection| {
+            for op in ops {
+                let (kind, origin) = review_kind(op, flagged);
+                connection.execute(
+                    "INSERT INTO memory_reviews (proposer, op, origin, verdict) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        proposer,
+                        kind,
+                        origin,
+                        if approved { "approved" } else { "rejected" }
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Acceptance per proposer over each one's last `window` reviewed
+    /// ops (#49), most reviewed first.
+    pub fn review_stats(&self, window: usize) -> Vec<ReviewStats> {
+        review_stats(&self.store, window)
     }
 
     /// Whether this digest already went through extraction.
@@ -2456,6 +2566,17 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
              digest_hash TEXT PRIMARY KEY,
              session_id INTEGER,
              extracted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+         );
+         -- Review verdicts (#49): every op a card offered, who proposed
+         -- it and what the human said, so a model's proposals can be
+         -- judged over time.
+         CREATE TABLE IF NOT EXISTS memory_reviews (
+             id INTEGER PRIMARY KEY,
+             proposer TEXT NOT NULL,
+             op TEXT NOT NULL,
+             origin TEXT NOT NULL,
+             verdict TEXT NOT NULL,
+             reviewed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
          );",
     )?;
     // Columns added after a table first shipped: CREATE TABLE IF NOT
@@ -3885,5 +4006,82 @@ mod tests {
         );
         assert_eq!(Origin::of(Some(VERIFIED_SOURCE)), Origin::Verified);
         assert_eq!(Origin::of(Some("verified, web")), Origin::Web);
+    }
+
+    /// #49: every reviewed op is a row against its proposer; the stats
+    /// count each proposer's last N, survive a reopen of the session
+    /// store, and judge only with enough reviews.
+    #[test]
+    fn review_verdicts_are_kept_per_proposer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.db");
+        let open = || {
+            MemoryStore::open(
+                tmp.path().join("p"),
+                tmp.path().join("g"),
+                Arc::new(crate::SessionStore::open(&db).unwrap()),
+            )
+        };
+        let add = |source: Option<&str>| Op::Add {
+            file: "gotchas.md".into(),
+            text: "x".into(),
+            source: source.map(str::to_string),
+            evidence: Vec::new(),
+        };
+        {
+            let store = open();
+            assert!(store.review_stats(50).is_empty());
+            // A card of two ops, approved: two rows.
+            store
+                .record_review(
+                    "ppq/cheap",
+                    &[add(None), Op::Archive { id: "p1".into() }],
+                    false,
+                    true,
+                )
+                .unwrap();
+            for _ in 0..10 {
+                store
+                    .record_review("ppq/cheap", &[add(None)], false, false)
+                    .unwrap();
+            }
+            store
+                .record_review("gertie", &[add(Some(VERIFIED_SOURCE))], false, true)
+                .unwrap();
+        }
+        let store = open();
+        let stats = store.review_stats(50);
+        assert_eq!(
+            stats,
+            vec![
+                ReviewStats {
+                    proposer: "ppq/cheap".into(),
+                    approved: 2,
+                    reviewed: 12
+                },
+                ReviewStats {
+                    proposer: "gertie".into(),
+                    approved: 1,
+                    reviewed: 1
+                },
+            ]
+        );
+        assert!(stats[0].mostly_rejected() && stats[0].percent() == 16);
+        assert!(!stats[1].mostly_rejected(), "one review says nothing");
+        // The window keeps the latest: the last 5 are all rejections.
+        assert_eq!(store.review_stats(5)[0].approved, 0);
+        // Doctor reads the same through the session store alone.
+        let session = crate::SessionStore::open(&db).unwrap();
+        assert_eq!(review_stats(&session, 50), stats);
+        // Kinds and origins as recorded.
+        assert_eq!(
+            review_kind(&add(Some(CORRECTION_SOURCE)), false),
+            ("add", "correction")
+        );
+        assert_eq!(review_kind(&add(None), true), ("add", "web"));
+        assert_eq!(
+            review_kind(&Op::Archive { id: "p1".into() }, false),
+            ("archive", "extracted")
+        );
     }
 }

@@ -1744,6 +1744,7 @@ impl ChatView {
         let proposal = gertie_core::memory_extract::Proposal {
             ops,
             unsupported: Vec::new(),
+            proposer: "test".into(),
             flagged: false,
             digest_hash: format!("test-{}", self.turns.len()),
         };
@@ -3216,6 +3217,8 @@ impl ChatView {
         let Some(provider) = self.memory_extract_provider.clone() else {
             return;
         };
+        // The verdicts on its proposals are recorded against it (#49).
+        let proposer = provider.label().unwrap_or_else(|| "unknown".into());
         // Debounce: one run per hour per session, the compaction path
         // can fire repeatedly in a long session.
         if let Some(last) = self.last_memory_extract.get(&session_id.0)
@@ -3295,6 +3298,7 @@ impl ChatView {
                         Ok(Some(gertie_core::memory_extract::Proposal {
                             ops,
                             unsupported,
+                            proposer: proposer.clone(),
                             flagged,
                             digest_hash: digest_hash.clone(),
                         }))
@@ -3382,6 +3386,7 @@ impl ChatView {
                     .collect(),
             }],
             unsupported: Vec::new(),
+            proposer: "gertie".into(),
             flagged: false,
             digest_hash,
         };
@@ -4922,6 +4927,13 @@ impl ChatView {
                         self.pending_memory_apply.remove(&call.id)
                     {
                         let digest_hash = proposal.digest_hash.clone();
+                        // Every verdict judges the proposer (#49).
+                        let _ = store.record_review(
+                            &proposal.proposer,
+                            &proposal.ops,
+                            proposal.flagged,
+                            matches!(decision, PermissionDecision::Approve),
+                        );
                         match decision {
                             PermissionDecision::Approve => {
                                 let budget = 600;
