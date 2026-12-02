@@ -98,6 +98,9 @@ pub enum LoopEvent {
         commands: Vec<String>,
         files: Vec<String>,
     },
+    /// The model's reply is still arriving (#91): bytes came, though
+    /// nothing to show yet. A few seconds apart at most.
+    Heard,
     /// A steered user message joined the history at a round boundary.
     /// The receiver persists it like any user turn, the loop only
     /// owns the in-memory history.
@@ -702,6 +705,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // ignores it, but its arrival proves the endpoint is
                             // up and producing.
                             crate::Event::Reasoning { .. } => {}
+                            crate::Event::Heard => yield LoopEvent::Heard,
                             crate::Event::ToolCall { id, name, arguments } => {
                                 calls.push(ToolCall { id, name, arguments });
                             }

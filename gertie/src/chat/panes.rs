@@ -1197,6 +1197,18 @@ impl ChatView {
                         } => Some(item.kind),
                         _ => None,
                     });
+            // Nothing from the model for a minute and no tool running:
+            // say so, with whose reply and how long (#91).
+            let quiet = self.last_event_at.elapsed();
+            if running_kind.is_none() && quiet >= crate::chat::NO_REPLY_AFTER {
+                return SeamState {
+                    mood: Mood::Concerned,
+                    fill: stage.fill().max(0.04),
+                    live: true,
+                    verb: "no reply",
+                    detail: format!("{}, {}", self.endpoint_label, clock(quiet)),
+                };
+            }
             let mood = match running_kind.map(Kind::stage).unwrap_or(stage) {
                 Stage::None => Mood::Thinking,
                 Stage::Understand => Mood::Curious,

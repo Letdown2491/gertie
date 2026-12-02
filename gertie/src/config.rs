@@ -449,6 +449,12 @@ pub struct EndpointConfig {
     /// workspace_state=false` measures the difference.
     #[serde(default)]
     pub workspace_state: Option<bool>,
+    /// How long a reply may stay silent before it counts as stalled
+    /// (#91): no headers, or no bytes between two reads. Absent: 180.
+    /// Raise it for a model that thinks a long while without streaming
+    /// anything; a stalled reply is retried once, then reported.
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u64>,
 }
 
 /// `~` or `~/…` at the start of an endpoint's base_url expands to the
@@ -498,6 +504,10 @@ impl EndpointConfig {
             api_key,
             context_window: self.context_window,
             vision: self.vision.unwrap_or(true),
+            stall_timeout: self
+                .stall_timeout_secs
+                .filter(|secs| *secs > 0)
+                .map(std::time::Duration::from_secs),
             wire: self
                 .wire
                 .as_deref()
@@ -1530,6 +1540,7 @@ mod tests {
 
     fn endpoint(name: &str, model: &str) -> EndpointConfig {
         EndpointConfig {
+            stall_timeout_secs: None,
             name: name.into(),
             base_url: format!("https://{name}.example.com/v1"),
             model: model.into(),
@@ -1546,6 +1557,30 @@ mod tests {
 
     /// Explicit Inherit parses as a value-state, not an absence,
     /// and a typo'd marker is an error, never a silent stand-down.
+    /// #91: an endpoint's stall limit comes from `stall_timeout_secs`;
+    /// absent or 0 leaves the provider's default.
+    #[test]
+    fn an_endpoint_names_its_stall_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[[endpoints]]\nname = \"slow\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
+             stall_timeout_secs = 600\n\n\
+             [[endpoints]]\nname = \"plain\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\n\
+             [[endpoints]]\nname = \"zero\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
+             stall_timeout_secs = 0\n",
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        let limits: Vec<u64> = config
+            .endpoints
+            .iter()
+            .map(|endpoint| endpoint.resolve().stall_limit().as_secs())
+            .collect();
+        assert_eq!(limits, vec![600, 180, 180]);
+    }
+
     #[test]
     fn inheritable_holds_a_value_or_the_inherit_marker() {
         #[derive(Deserialize, PartialEq, Debug)]
@@ -2256,6 +2291,7 @@ default_mode = "full_access"
     fn missing_key_warning_names_the_variable() {
         let mut config = Config::default();
         config.endpoints.push(EndpointConfig {
+            stall_timeout_secs: None,
             name: "ppq".into(),
             base_url: "https://api.ppq.ai/v1".into(),
             model: "glm-5.3-flash".into(),

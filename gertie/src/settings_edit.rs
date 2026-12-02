@@ -56,6 +56,7 @@ struct EndpointDraft {
     tool_guidance: Option<String>,
     vision: Option<bool>,
     workspace_state: Option<bool>,
+    stall_timeout_secs: Option<u64>,
 }
 
 impl EndpointDraft {
@@ -72,11 +73,14 @@ impl EndpointDraft {
             tool_guidance: endpoint.tool_guidance.clone(),
             vision: endpoint.vision,
             workspace_state: endpoint.workspace_state,
+            stall_timeout_secs: endpoint.stall_timeout_secs,
         }
     }
 
     fn to_config(&self) -> EndpointConfig {
         EndpointConfig {
+            // Not on the form: carried through, so a save keeps it.
+            stall_timeout_secs: self.stall_timeout_secs,
             name: self.name.trim().to_string(),
             base_url: self.base_url.trim().to_string(),
             model: self.model.trim().to_string(),
@@ -510,6 +514,7 @@ impl SettingsPanelView {
         let draft = index
             .map(|i| self.endpoints[i].clone())
             .unwrap_or(EndpointDraft {
+                stall_timeout_secs: None,
                 name: String::new(),
                 base_url: "https://".into(),
                 model: String::new(),
@@ -587,6 +592,7 @@ impl SettingsPanelView {
         let base_url = read(&form.base_url);
         (!base_url.is_empty()).then(|| {
             EndpointConfig {
+                stall_timeout_secs: None,
                 name: read(&form.name),
                 base_url,
                 model: read(&form.model),
@@ -741,6 +747,7 @@ impl SettingsPanelView {
         };
         let option_field = |raw: String| (!raw.is_empty()).then_some(raw);
         let draft = EndpointDraft {
+            stall_timeout_secs: None,
             name,
             base_url,
             model,

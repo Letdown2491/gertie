@@ -1807,6 +1807,11 @@ pub enum Event {
     /// that is thinking is up), and a consumer that reads only text
     /// sees nothing rather than thinking.
     Reasoning { delta: String },
+    /// Bytes arrived on the reply (#91), throttled to a few seconds
+    /// apart. Not output and not production: a sign of life, so a
+    /// reply still being written (tool arguments, silent thinking that
+    /// streams keep-alives) never looks like a stalled one.
+    Heard,
     /// The stream failed. Retries are the provider layer's job; by the time
     /// an `Error` surfaces, the policy in DESIGN.md has been exhausted.
     Error { message: String },

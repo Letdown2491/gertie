@@ -120,6 +120,11 @@ const WORKING_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 /// while the model chews is the difference between "slow" and
 /// "stopped", and only worth speaking when it exists.
 const QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+/// Silence from the model this long, with no tool running and nothing
+/// waiting on the human, and the seam says "no reply" rather than
+/// "thinking" (#91): a reply still arriving resets it every few
+/// seconds, so only a stalled one gets there.
+pub(crate) const NO_REPLY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The status spinner's frames, half-moons, one step per working
 /// tick (2 fps). Geometric shapes on purpose: the emoji lesson
@@ -528,9 +533,11 @@ pub struct ChatView {
     /// with every change, thinking, a tool, thinking again, so the
     /// number always answers "how long has THIS been going on".
     activity_at: Instant,
-    /// The last event the loop delivered. The status line's quiet
-    /// gauge hangs off it: nothing new for [`QUIET_AFTER`] while the
-    /// model chews, and "slow" gets distinguished from "stopped".
+    /// The last event the loop delivered, any event, a reply's bytes
+    /// arriving included (#91). The status line's quiet gauge hangs off
+    /// it: nothing new for [`QUIET_AFTER`] while the model chews, and
+    /// "slow" gets distinguished from "stopped"; past [`NO_REPLY_AFTER`]
+    /// with no tool running, the seam says "no reply".
     last_event_at: Instant,
     /// Running tool cards' clocks, keyed by wire call id. A tool can
     /// outlive several silent minutes; its card's "running · 2m 05s"
