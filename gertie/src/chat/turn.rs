@@ -30,6 +30,8 @@ impl ChatView {
         let context_window =
             gertie_core::agent_loop::compaction_window(provider.context_window(), self.compact_at);
         self.context_window = context_window;
+        // A stale detection (#68) is checked again for the next turn.
+        self.refresh_window(cx);
         let provider: Arc<dyn gertie_core::Provider> = provider;
         // Subagent dispatch reads this to link its runs to this chat.
         self.session_scope.set(self.session_id);
