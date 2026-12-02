@@ -226,6 +226,9 @@ impl ChatView {
                     LoopEvent::Error { message } => {
                         let _ = this.update(cx, |this, cx| this.on_error(&message, cx));
                     }
+                    LoopEvent::CutOff { reason } => {
+                        let _ = this.update(cx, |this, cx| this.on_cut_off(&reason, cx));
+                    }
                     LoopEvent::Limited { message } => {
                         let _ = this.update(cx, |this, cx| this.on_limited(&message, cx));
                     }
@@ -727,6 +730,18 @@ impl ChatView {
         self.flush_stream(cx);
         self.set_activity("Something went wrong");
         self.persist_stream_note(format!("[error] {message}"));
+        self.list_state.reset(self.item_count());
+        self.list_state.scroll_to_end();
+        cx.notify();
+    }
+
+    /// The reply was cut off before it finished (#66): its text stays,
+    /// and a note under it says why. None of its tool calls ran, so
+    /// there is nothing to undo; the next message starts a fresh turn.
+    pub(crate) fn on_cut_off(&mut self, reason: &gertie_core::CutOff, cx: &mut Context<Self>) {
+        self.flush_stream(cx);
+        self.set_activity("The reply was cut off");
+        self.persist_stream_note(reason.note());
         self.list_state.reset(self.item_count());
         self.list_state.scroll_to_end();
         cx.notify();

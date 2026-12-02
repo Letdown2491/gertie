@@ -158,7 +158,10 @@ async fn fall_back(
                 | Event::Usage { .. }
                 // A reasoning model's thinking is live production: an
                 // endpoint that is only reasoning is up and working.
-                | Event::Reasoning { .. } => {
+                | Event::Reasoning { .. }
+                // A reply cut off by its limit is still this endpoint's
+                // answer, even one with no text (#66).
+                | Event::CutOff { .. } => {
                     produced = true
                 }
                 _ if !produced => continue,
@@ -168,14 +171,30 @@ async fn fall_back(
                 return; // the stream was dropped; the driver aborts with us
             }
         }
-        if produced {
-            // Committed to this endpoint; its whole stream (errors
-            // after content included) already passed.
-            return;
-        }
         let outcome = (&mut driver.0)
             .await
             .unwrap_or_else(|_| Err(Terminal::Error("stream driver failed".into())));
+        if produced {
+            // Committed to this endpoint; its whole stream (errors
+            // after content included) already passed. One thing can
+            // still be owed: a retry policy that gave up after this
+            // endpoint had only shown its thinking (a reply dropped
+            // before any text, #66). The stream must still end in an
+            // error or a limit, never in silence the loop reads as a
+            // finished, empty reply.
+            match outcome {
+                Ok(()) => {}
+                Err(Terminal::Error(message)) => {
+                    let _ = sender.send(Event::Error { message });
+                }
+                Err(Terminal::Limited(message)) => {
+                    let _ = sender.send(Event::Limited {
+                        message: format!("rate limited: {message}"),
+                    });
+                }
+            }
+            return;
+        }
         match outcome {
             // Clean end with no content: the server chose to send
             // nothing. Report Done, don't fall back.

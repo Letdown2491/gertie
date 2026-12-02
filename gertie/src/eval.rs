@@ -342,6 +342,7 @@ pub(crate) fn run_fixture(
     );
     let error = match outcome {
         crate::headless::Outcome::Done => None,
+        crate::headless::Outcome::CutOff { reason } => Some(reason.note()),
         crate::headless::Outcome::Error { message }
         | crate::headless::Outcome::Limited { message }
         | crate::headless::Outcome::Budgeted { message } => Some(message),

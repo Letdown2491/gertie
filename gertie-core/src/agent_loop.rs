@@ -98,6 +98,13 @@ pub enum LoopEvent {
     Error {
         message: String,
     },
+    /// The model's reply ended before it was complete (#66). Its text
+    /// stands, in history too, ending with `reason.note()`; none of its
+    /// tool calls ran and the project check did not run. The turn is
+    /// over, and it is not done: a receiver shows why.
+    CutOff {
+        reason: crate::CutOff,
+    },
     /// The provider's rate limit answered every retry: the turn ends
     /// limited. The UI persists the state and offers a manual Resume,
     /// a fresh turn that continues from history without a new user
@@ -519,6 +526,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             let mut stream = provider.stream(request);
             let mut assistant_text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
+            let mut cut_off: Option<crate::CutOff> = None;
 
             while let Some(event) = stream.next().await {
                 match event {
@@ -546,6 +554,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             cached_input_tokens,
                         };
                     }
+                    crate::Event::CutOff { reason } => cut_off = Some(reason),
                     crate::Event::Done => {}
                     crate::Event::Error { message } => {
                         yield LoopEvent::Error { message };
@@ -556,6 +565,22 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         return;
                     }
                 }
+            }
+
+            // A reply cut off before it finished (#66): its text stays,
+            // marked, so the next turn knows it never finished; its tool
+            // calls never run, since the set, or an argument, may be
+            // missing a part; and the check doesn't run on a turn that
+            // didn't end on its own. The turn stops here, not done.
+            if let Some(reason) = cut_off {
+                let mut text = assistant_text;
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&reason.note());
+                history.lock().await.push(WireMessage::assistant(text));
+                yield LoopEvent::CutOff { reason };
+                return;
             }
 
             // The model wants to end a turn that edited files: the
@@ -1604,6 +1629,62 @@ mod tests {
 
         let result = tool_result(&events, "ask_user");
         assert_eq!(result, "sqlite", "the clicked option reached the model");
+    }
+
+    /// A reply cut off by the output limit (#66): its text stays, in
+    /// history too with the mark, none of its calls run, the turn ends
+    /// cut off, not done, and no second round is asked for.
+    #[test]
+    fn a_cut_off_reply_runs_none_of_its_calls() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![vec![
+                Event::Token {
+                    delta: "Writing the file".into(),
+                },
+                Event::ToolCall {
+                    id: "w1".into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                },
+                Event::CutOff {
+                    reason: crate::CutOff::OutputLimit,
+                },
+                Event::Done,
+            ]]),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let write = StubTool::new("write_file", true, "written");
+        let (spec, broker) = turn(
+            provider.clone(),
+            registry(&[Arc::new(write)]),
+            history.clone(),
+            "go",
+        );
+        let events = drain(run_turn(spec), &broker, |_call| PermissionDecision::Approve);
+
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                LoopEvent::ToolCallStarted { .. } | LoopEvent::ToolResult { .. }
+            )),
+            "no call from a cut-off reply runs"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(LoopEvent::CutOff {
+                reason: crate::CutOff::OutputLimit
+            })
+        ));
+        assert!(!events.iter().any(|event| matches!(event, LoopEvent::Done)));
+        assert_eq!(provider.seen.lock().unwrap().len(), 1, "one round only");
+        let history = crate::testing::block_on(history.lock()).clone();
+        let last = history.last().expect("the reply is kept");
+        assert_eq!(last.role, crate::Role::Assistant);
+        assert!(last.tool_calls.is_empty(), "no unanswered calls in history");
+        let text = last.content.as_deref().unwrap_or_default();
+        assert!(text.starts_with("Writing the file"), "{text}");
+        assert!(text.contains("[cut off]"), "{text}");
     }
 
     /// A malformed ask is the model's mistake: it reaches the model as

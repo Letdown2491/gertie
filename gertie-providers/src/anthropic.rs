@@ -286,11 +286,22 @@ async fn parse_sse(
     let mut stream = std::pin::pin!(stream);
     let mut lines = envelope::SseLines::default();
     let mut partials: Vec<(usize, PartialToolUse)> = Vec::new();
+    // Whole tool calls wait here until message_stop proves the reply
+    // complete (#66): a reply cut off after one call finished but
+    // before the next did must run neither.
+    let mut finished_calls: Vec<Event> = Vec::new();
+    let mut stop_reason: Option<String> = None;
+    let mut produced = false;
+    let mut transport_error: Option<String> = None;
     let mut input_tokens: Option<u64> = None;
     let mut cache_read: Option<u64> = None;
     while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            break; // transport died mid-stream; what landed still stands
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                transport_error = Some(error.to_string());
+                break;
+            }
         };
         if let Err(message) = lines.push(&chunk) {
             let _ = sender.send(Event::Error { message });
@@ -350,6 +361,7 @@ async fn parse_sse(
                     match delta.get("type").and_then(|kind| kind.as_str()) {
                         Some("text_delta") => {
                             if let Some(text) = delta.get("text").and_then(|text| text.as_str()) {
+                                produced |= !text.is_empty();
                                 let _ = sender.send(Event::Token { delta: text.into() });
                             }
                         }
@@ -372,7 +384,7 @@ async fn parse_sse(
                         .unwrap_or(0) as usize;
                     if let Some(position) = partials.iter().position(|(block, _)| *block == index) {
                         let partial = partials.remove(position).1;
-                        let _ = sender.send(Event::ToolCall {
+                        finished_calls.push(Event::ToolCall {
                             id: partial.id,
                             name: partial.name,
                             arguments: partial.arguments,
@@ -380,6 +392,12 @@ async fn parse_sse(
                     }
                 }
                 Some("message_delta") => {
+                    if let Some(reason) = value
+                        .pointer("/delta/stop_reason")
+                        .and_then(|reason| reason.as_str())
+                    {
+                        stop_reason = Some(reason.to_string());
+                    }
                     let output_tokens = value
                         .pointer("/usage/output_tokens")
                         .and_then(|count| count.as_u64())
@@ -391,6 +409,24 @@ async fn parse_sse(
                     });
                 }
                 Some("message_stop") => {
+                    let cut_off = match stop_reason.as_deref() {
+                        Some("max_tokens") => Some(gertie_core::CutOff::OutputLimit),
+                        Some("refusal") => Some(gertie_core::CutOff::Other("refusal".into())),
+                        Some("model_context_window_exceeded") => Some(gertie_core::CutOff::Other(
+                            "the context window is full".into(),
+                        )),
+                        _ => None,
+                    };
+                    match cut_off {
+                        Some(reason) => {
+                            let _ = sender.send(Event::CutOff { reason });
+                        }
+                        None => {
+                            for call in finished_calls {
+                                let _ = sender.send(call);
+                            }
+                        }
+                    }
                     let _ = sender.send(Event::Done);
                     return Outcome::Done;
                 }
@@ -407,14 +443,18 @@ async fn parse_sse(
             }
         }
     }
-    // Server closed without message_stop: flush whatever accumulated.
-    for (_, partial) in partials {
-        let _ = sender.send(Event::ToolCall {
-            id: partial.id,
-            name: partial.name,
-            arguments: partial.arguments,
-        });
+    // No message_stop: the reply was cut off. Its tool calls, whole
+    // or not, are dropped. If no text reached the caller either, a
+    // retry (then the fallback endpoints) can still answer in full.
+    let why = transport_error.unwrap_or_else(|| "the stream closed early".into());
+    if !produced {
+        return Outcome::Transient(format!(
+            "the reply was cut off before any of it arrived: {why}"
+        ));
     }
+    let _ = sender.send(Event::CutOff {
+        reason: gertie_core::CutOff::Interrupted,
+    });
     let _ = sender.send(Event::Done);
     Outcome::Done
 }
@@ -521,16 +561,18 @@ mod tests {
 
         assert_eq!(
             events,
+            // The call waits for message_stop, which proves the reply
+            // whole (#66), so it lands after the usage.
             vec![
-                Event::ToolCall {
-                    id: "toolu_1".into(),
-                    name: "read_file".into(),
-                    arguments: "{\"path\":\"x\"}".into(),
-                },
                 Event::Usage {
                     input_tokens: 10,
                     output_tokens: 7,
                     cached_input_tokens: 0
+                },
+                Event::ToolCall {
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"x\"}".into(),
                 },
                 Event::Done,
             ]
@@ -632,5 +674,108 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Error { .. }))
         );
+    }
+
+    // How a reply ends decides what may run (#66).
+
+    const START: &str =
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n";
+    const TEXT: &str = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"On it\"}}\n\n";
+    const WHOLE_CALL: &str = "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n\
+         data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n\
+         data: {\"type\":\"content_block_stop\",\"index\":1}\n\n";
+    const HALF_CALL: &str = "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"bash\",\"input\":{}}}\n\n\
+         data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"comm\"}}\n\n";
+
+    fn stop(reason: &str) -> String {
+        format!(
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{reason}\"}},\"usage\":{{\"output_tokens\":9}}}}\n\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    }
+
+    fn calls(events: &[Event]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCall { .. }))
+            .count()
+    }
+
+    #[test]
+    fn max_tokens_cuts_off_the_reply_and_runs_no_call() {
+        let body = format!("{START}{TEXT}{WHOLE_CALL}{}", stop("max_tokens"));
+        let server = FakeServer::start(&body);
+        let provider = Anthropic::new(server.endpoint(Wire::Anthropic)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::Token {
+            delta: "On it".into()
+        }));
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::OutputLimit
+        }));
+        assert_eq!(calls(&events), 0, "{events:?}");
+        assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    #[test]
+    fn a_refusal_is_a_named_cut_off() {
+        let body = format!("{START}{TEXT}{}", stop("refusal"));
+        let server = FakeServer::start(&body);
+        let provider = Anthropic::new(server.endpoint(Wire::Anthropic)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::Other("refusal".into())
+        }));
+    }
+
+    /// A whole call, then half of the next, then the server closes:
+    /// neither runs, not even the whole one.
+    #[test]
+    fn an_early_close_runs_neither_the_whole_call_nor_the_half_one() {
+        let body = format!("{START}{TEXT}{WHOLE_CALL}{HALF_CALL}");
+        let server = FakeServer::start(&body);
+        let provider = Anthropic::new(server.endpoint(Wire::Anthropic)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(calls(&events), 0, "{events:?}");
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::Interrupted
+        }));
+        assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    #[test]
+    fn a_dropped_connection_after_text_is_cut_off() {
+        let body = format!("{START}{TEXT}");
+        let server = FakeServer::truncated(&body);
+        let provider = Anthropic::new(server.endpoint(Wire::Anthropic)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::CutOff {
+            reason: gertie_core::CutOff::Interrupted
+        }));
+        assert_eq!(calls(&events), 0);
+    }
+
+    /// Calls but no text, then a drop: nothing the caller saw needs
+    /// taking back, so the request is retried and the retry answers.
+    #[test]
+    fn a_drop_before_any_text_is_retried() {
+        let server = FakeServer::sequence(vec![
+            crate::test_support::truncated_response(&format!("{START}{WHOLE_CALL}{HALF_CALL}")),
+            crate::test_support::sse_response(&format!("{START}{WHOLE_CALL}{}", stop("tool_use"))),
+        ]);
+        let provider = Anthropic::new(server.endpoint(Wire::Anthropic)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(calls(&events), 1, "only the retry's one call: {events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::CutOff { .. }))
+        );
+        assert_eq!(events.last(), Some(&Event::Done));
     }
 }

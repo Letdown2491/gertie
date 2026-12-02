@@ -156,6 +156,10 @@ pub fn run(
             eprintln!("[error] {message}");
             1
         }
+        Outcome::CutOff { reason } => {
+            eprintln!("{}", reason.note());
+            1
+        }
         Outcome::Limited { message } => {
             eprintln!("[limited] {message}");
             1
@@ -229,6 +233,9 @@ pub(crate) enum Outcome {
     Done,
     /// The loop surfaced an exhausted error.
     Error { message: String },
+    /// The model's reply was cut off before it finished (#66): its
+    /// text stands, none of its tool calls ran. Exit 1.
+    CutOff { reason: gertie_core::CutOff },
     /// The loop ended on the provider's rate limit. The transcript and
     /// the exit say so distinctly, an error asks "what broke", a limit
     /// asks "when do we go again".
@@ -382,6 +389,17 @@ pub(crate) fn pump(
                 LoopEvent::Error { message } => {
                     recorder.flush();
                     return (Outcome::Error { message }, recorder.text);
+                }
+                LoopEvent::CutOff { reason } => {
+                    // The session keeps the same mark the app shows,
+                    // so a later turn, or the librarian, reads that
+                    // this reply never finished.
+                    if !recorder.pending.is_empty() {
+                        recorder.pending.push_str("\n\n");
+                    }
+                    recorder.pending.push_str(&reason.note());
+                    recorder.flush();
+                    return (Outcome::CutOff { reason }, recorder.text);
                 }
                 LoopEvent::Limited { message } => {
                     recorder.flush();

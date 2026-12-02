@@ -331,6 +331,9 @@ pub async fn run_extraction(
             Event::Reasoning { .. } => produced = true,
             Event::Error { message } => return Err(message),
             Event::Limited { message } => return Err(format!("rate limited: {message}")),
+            // A cut-off extraction is half a JSON document: nothing in
+            // it can be trusted to parse, or to be the whole proposal.
+            Event::CutOff { reason } => return Err(reason.describe()),
             Event::Done => break,
             _ => {}
         }
