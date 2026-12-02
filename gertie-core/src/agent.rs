@@ -84,6 +84,160 @@ fn escape_envelope_delimiters(text: &str) -> String {
 /// `[[agents]]` entry with the same name replaces the built-in; extra
 /// entries are added on top.
 pub fn builtin_agent_types() -> Vec<AgentType> {
+    uncontracted_agent_types()
+        .into_iter()
+        .map(|mut agent_type| {
+            if let Some(contract) = contract_for(&agent_type.name) {
+                agent_type.system_prompt = format!("{}\n\n{contract}", agent_type.system_prompt);
+            }
+            agent_type
+        })
+        .collect()
+}
+
+/// What each built-in type hands back (#53): the shape of its report's
+/// EVIDENCE and SUMMARY, on top of the shared envelope. A config
+/// `[[agents]]` entry with the same name replaces the whole prompt,
+/// contract included.
+pub fn contract_for(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "explore" => {
+            "Your report: EVIDENCE lists each finding on its own line as `path:line: what is \
+             there`, then one line `not found: ...` naming what you looked for and could not \
+             find (or `not found: nothing`). SUMMARY answers the brief in one line."
+        }
+        "plan" => {
+            "Your report: EVIDENCE is the plan, numbered steps in order, each as `1. what | \
+             where (file) | why | risk`. CONCERNS lists the open questions the leader must \
+             settle first, each ending in a question mark, or `none`. SUMMARY names the goal \
+             and the number of steps."
+        }
+        "implement" => {
+            "Your report: EVIDENCE has three parts, each starting on its own line: `changed:` \
+             the files you edited and what changed in each; `verified:` the command you ran \
+             and its result; `not done:` anything in the brief you left undone, or `nothing`. \
+             SUMMARY says what works now."
+        }
+        "test" => {
+            "Your report: EVIDENCE gives each command you ran, exactly, followed by the output \
+             that matters, quoted. SUMMARY starts with `verdict: pass`, `verdict: fail` or \
+             `verdict: flaky`, then why in a few words."
+        }
+        "review" => {
+            "Your report: EVIDENCE lists findings, most severe first, each as `P1 path:line: \
+             the problem and why` (P1 breaks behavior or security, P2 a real defect or risk, \
+             P3 clarity), or `no findings`; then one line `verified by reading: ...` naming \
+             what you checked and found sound. SUMMARY says ship, ship after fixes, or rework."
+        }
+        "debug" => {
+            "Your report: EVIDENCE has four parts, each starting on its own line: \
+             `reproduction:` the exact command or steps and what they showed; `evidence:` the \
+             chain from symptom to cause, each link citing path:line or output; `diagnosis:` \
+             the cause; `confidence:` high, medium or low, and what would raise it. SUMMARY is \
+             the diagnosis in one line."
+        }
+        "research" => {
+            "Your report: EVIDENCE lists findings, each with its URL on the same line, then one \
+             line `unverified: ...` naming claims no primary source confirmed (or \
+             `unverified: nothing`). SUMMARY answers the brief in one line."
+        }
+        "librarian" => {
+            "Your report: EVIDENCE lists hits, each with its memory entry id or session title \
+             and date, and whether the code still agrees (`agrees`, `disagrees` or \
+             `unchecked`); then one line `unknown: ...` naming what the records don't say. \
+             SUMMARY answers the brief in one line."
+        }
+        _ => return None,
+    })
+}
+
+/// What a report is missing from its type's contract, empty when it
+/// keeps it (or the type has none). Checks the markers, not the
+/// content: whether the findings are right is the eval's other half.
+pub fn contract_gaps(name: &str, report: &str) -> Vec<&'static str> {
+    let lowered = report.to_lowercase();
+    let has = |marker: &str| lowered.contains(marker);
+    let lines = || report.lines().map(str::trim);
+    let path_line = || lines().any(cites_path_line);
+    let mut gaps = Vec::new();
+    let mut need = |ok: bool, what: &'static str| {
+        if !ok {
+            gaps.push(what);
+        }
+    };
+    match name {
+        "explore" => {
+            need(path_line(), "a finding as path:line");
+            need(has("not found:"), "a `not found:` line");
+        }
+        "plan" => {
+            need(
+                lines().any(|line| line.starts_with("1.") && line.contains('|')),
+                "numbered steps as `1. what | where | why | risk`",
+            );
+        }
+        "implement" => {
+            need(has("changed:"), "a `changed:` part");
+            need(has("verified:"), "a `verified:` part");
+            need(has("not done:"), "a `not done:` part");
+        }
+        "test" => {
+            need(
+                ["verdict: pass", "verdict: fail", "verdict: flaky"]
+                    .iter()
+                    .any(|verdict| has(verdict)),
+                "a `verdict: pass | fail | flaky`",
+            );
+        }
+        "review" => {
+            need(
+                has("no findings")
+                    || lines().any(|line| {
+                        let line = line.trim_start_matches(['-', '*', ' ']);
+                        ["P1 ", "P2 ", "P3 "].iter().any(|p| line.starts_with(p))
+                    }),
+                "findings as `P1|P2|P3 path:line`, or `no findings`",
+            );
+            need(has("verified by reading:"), "a `verified by reading:` line");
+        }
+        "debug" => {
+            for (marker, what) in [
+                ("reproduction:", "a `reproduction:` part"),
+                ("evidence:", "an `evidence:` part"),
+                ("diagnosis:", "a `diagnosis:` part"),
+                ("confidence:", "a `confidence:` part"),
+            ] {
+                need(has(marker), what);
+            }
+        }
+        "research" => {
+            need(has("http://") || has("https://"), "a finding with its URL");
+            need(has("unverified:"), "an `unverified:` line");
+        }
+        "librarian" => need(has("unknown:"), "an `unknown:` line"),
+        _ => {}
+    }
+    gaps
+}
+
+/// Whether a line cites a file position: `src/a.rs:12`, `a.py:3:`.
+fn cites_path_line(line: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || "`()[],".contains(c))
+        .any(|word| {
+            let mut parts = word.split(':');
+            let (Some(path), Some(number)) = (parts.next(), parts.next()) else {
+                return false;
+            };
+            path.contains('.')
+                && !path.contains("//")
+                && !number.is_empty()
+                && number.chars().take_while(char::is_ascii_digit).count() > 0
+        })
+}
+
+/// The built-in types as they were before output contracts (#53): the
+/// eval's "before" arm.
+pub fn uncontracted_agent_types() -> Vec<AgentType> {
     // Every reading type can search memory (recorded decisions and
     // gotchas are part of reading a codebase) and ask for the repo map
     // (#41: fewer steps to find things). Writing memory is the
@@ -1434,6 +1588,81 @@ mod tests {
         let commands = bash.calls.lock().unwrap();
         assert_eq!(commands.len(), 1, "the check ran once: {commands:?}");
         assert!(commands[0].contains("make check"), "{commands:?}");
+    }
+
+    /// #53: every built-in states its deliverable, and the check tells
+    /// a report that keeps it from one that doesn't.
+    #[test]
+    fn every_builtin_states_its_contract_and_the_check_reads_it() {
+        for agent_type in builtin_agent_types() {
+            let contract = contract_for(&agent_type.name)
+                .unwrap_or_else(|| panic!("{} has no contract", agent_type.name));
+            assert!(agent_type.system_prompt.ends_with(contract));
+            assert!(
+                contract_gaps(&agent_type.name, "STATUS: done\nSUMMARY: did it").len() >= 1,
+                "{}: a bare report passes",
+                agent_type.name
+            );
+        }
+        let kept = [
+            (
+                "explore",
+                "EVIDENCE:\nsrc/pricing.py:12: apply_discount subtracts\nnot found: a cap",
+            ),
+            (
+                "plan",
+                "EVIDENCE:\n1. add a cap | shop/pricing.py | spec | rounding\n2. test | tests | - | -",
+            ),
+            (
+                "implement",
+                "EVIDENCE:\nchanged: shop/pricing.py\nverified: python3 -m unittest, OK\nnot done: nothing",
+            ),
+            (
+                "test",
+                "EVIDENCE: ran it\nSUMMARY: verdict: fail, one assertion",
+            ),
+            (
+                "review",
+                "EVIDENCE:\n- P1 shop/pricing.py:8: negative totals\nverified by reading: the rounding",
+            ),
+            (
+                "review",
+                "EVIDENCE: no findings\nverified by reading: all of it",
+            ),
+            (
+                "debug",
+                "reproduction: run it\nevidence: a.py:3\ndiagnosis: sign\nconfidence: high",
+            ),
+            (
+                "research",
+                "EVIDENCE: places means digits https://docs.python.org/3/x\nunverified: nothing",
+            ),
+            ("librarian", "EVIDENCE: none\nunknown: the discount rules"),
+        ];
+        for (name, report) in kept {
+            assert_eq!(
+                contract_gaps(name, report),
+                Vec::<&str>::new(),
+                "{name}: {report}"
+            );
+        }
+        assert_eq!(
+            contract_gaps(
+                "explore",
+                "found it at https://x.y:443 somewhere\nnot found: nothing"
+            ),
+            vec!["a finding as path:line"]
+        );
+        // A custom type has no contract to keep.
+        assert!(contract_gaps("council", "anything").is_empty());
+        // The before arm is the same set, without the contracts.
+        let before = uncontracted_agent_types();
+        assert_eq!(before.len(), builtin_agent_types().len());
+        assert!(
+            before
+                .iter()
+                .all(|agent_type| !agent_type.system_prompt.contains("Your report:"))
+        );
     }
 
     #[test]

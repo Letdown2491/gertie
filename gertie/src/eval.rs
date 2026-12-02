@@ -208,6 +208,35 @@ pub(crate) fn config_for(
             entry.insert("workspace_state".into(), toml::Value::Boolean(state));
         }
     }
+    if overrides.uncontracted_agents {
+        let agents = table
+            .entry("agents")
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+        if let Some(agents) = agents.as_array_mut() {
+            for agent_type in gertie_core::uncontracted_agent_types() {
+                agents.retain(|entry| {
+                    entry.get("name").and_then(|name| name.as_str()) != Some(&agent_type.name)
+                });
+                let mut entry = toml::map::Map::new();
+                entry.insert("name".into(), toml::Value::String(agent_type.name));
+                entry.insert(
+                    "description".into(),
+                    toml::Value::String(agent_type.description),
+                );
+                entry.insert(
+                    "prompt".into(),
+                    toml::Value::String(agent_type.system_prompt),
+                );
+                if let Some(tools) = agent_type.tools {
+                    entry.insert(
+                        "tools".into(),
+                        toml::Value::Array(tools.into_iter().map(toml::Value::String).collect()),
+                    );
+                }
+                agents.push(toml::Value::Table(entry));
+            }
+        }
+    }
     if let Some(enabled) = overrides.repo_map {
         let section = table
             .entry("repo_map")
@@ -235,6 +264,9 @@ pub struct Overrides {
     pub repo_map: Option<bool>,
     /// The endpoint's `workspace_state` (#55).
     pub workspace_state: Option<bool>,
+    /// The built-in agent types without their output contracts, as
+    /// `[[agents]]` entries (#53's before arm).
+    pub uncontracted_agents: bool,
 }
 
 impl Overrides {

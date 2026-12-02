@@ -25,6 +25,9 @@ fn main() {
         Ok(gertie::cli::Command::EvalNav { config, endpoints }) => {
             std::process::exit(gertie::eval_nav::run(config, endpoints))
         }
+        Ok(gertie::cli::Command::EvalAgents { config, endpoints }) => {
+            std::process::exit(gertie::eval_agents::run(config, endpoints))
+        }
         Ok(gertie::cli::Command::EvalState { config, endpoints }) => {
             std::process::exit(gertie::eval_state::run(config, endpoints))
         }
