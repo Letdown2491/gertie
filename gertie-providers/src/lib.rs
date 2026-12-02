@@ -161,6 +161,11 @@ impl AnyProvider {
 }
 
 impl gertie_core::Provider for AnyProvider {
+    fn label(&self) -> Option<String> {
+        self.endpoint()
+            .map(|endpoint| format!("{}/{}", endpoint.name, endpoint.model))
+    }
+
     fn stream(&self, request: Request) -> BoxStream<'static, Event> {
         match self {
             Self::OpenAI(provider) => provider.stream(request),

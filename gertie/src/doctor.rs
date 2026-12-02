@@ -276,6 +276,20 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         } else {
             println!("sessions    none yet");
         }
+        // Memory review verdicts per proposer (#49).
+        let reviews = crate::eval::recorded_reviews();
+        for stats in &reviews {
+            println!(
+                "reviews     {}: {} of the last {} memory proposals approved ({}%)",
+                stats.proposer,
+                stats.approved,
+                stats.reviewed,
+                stats.percent()
+            );
+        }
+        for line in crate::eval::review_advice(&reviews) {
+            println!("            {line}");
+        }
         println!("data dir    {}", data_dir.display());
     } else {
         println!("sessions    (no data dir found)");

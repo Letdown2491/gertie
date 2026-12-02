@@ -13,4 +13,10 @@ pub trait Provider: Send + Sync {
     /// ends with `Event::Done` or `Event::Error`. Dropping the stream
     /// cancels the request.
     fn stream(&self, request: Request) -> BoxStream<'static, crate::Event>;
+
+    /// Which endpoint and model answer, as `endpoint/model`, for records
+    /// that judge a model's output (#49). None when it can't say.
+    fn label(&self) -> Option<String> {
+        None
+    }
 }

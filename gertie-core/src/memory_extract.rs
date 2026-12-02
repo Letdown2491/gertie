@@ -209,6 +209,10 @@ pub struct Proposal {
     /// Ops dropped because their support quote isn't in the session
     /// (#48), described for the card. Never applied.
     pub unsupported: Vec<String>,
+    /// Who proposed it (#49): the extraction model's `endpoint/model`,
+    /// or `gertie` for what the harness built itself (a verified
+    /// procedure). Each verdict on the card is recorded against it.
+    pub proposer: String,
     /// Untrusted-content flag: sessions whose web_fetch fraction crossed
     /// a threshold mark their proposal, and the card says so.
     pub flagged: bool,

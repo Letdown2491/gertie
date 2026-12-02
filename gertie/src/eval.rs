@@ -739,6 +739,44 @@ const TERSE_MIN_SAVING: f64 = 0.10;
 /// effect being measured.
 const RUNS_FOR_VERDICT: usize = 2;
 
+/// Reviewed memory proposals per proposer kept in view (#49).
+pub const REVIEW_WINDOW: usize = 50;
+
+/// What the review record says to change (#49): an extraction model
+/// whose proposals are rejected more often than not should give way.
+/// Gertie's own verified procedures are judged too, but have no
+/// endpoint to swap.
+pub fn review_advice(stats: &[gertie_core::memory::ReviewStats]) -> Vec<String> {
+    stats
+        .iter()
+        .filter(|stats| stats.mostly_rejected())
+        .map(|stats| {
+            let record = format!(
+                "{}: {} of the last {} memory proposals approved",
+                stats.proposer, stats.approved, stats.reviewed
+            );
+            if stats.proposer == "gertie" {
+                format!("{record}; verified procedures are mostly denied, say so in an issue")
+            } else {
+                format!(
+                    "{record}; pin [memory] extract_endpoint to another endpoint and compare \
+                     the next reviews"
+                )
+            }
+        })
+        .collect()
+}
+
+/// The review record from the session store, if there is one.
+pub fn recorded_reviews() -> Vec<gertie_core::memory::ReviewStats> {
+    crate::config::Config::data_dir()
+        .map(|dir| dir.join("sessions.db"))
+        .filter(|path| path.exists())
+        .and_then(|path| gertie_core::SessionStore::open(&path).ok())
+        .map(|store| gertie_core::memory::review_stats(&store, REVIEW_WINDOW))
+        .unwrap_or_default()
+}
+
 /// What the results say to change, per endpoint (#42). Each line names
 /// the setting and how to confirm it before keeping it. `history` is
 /// the results file's earlier lines: a terse trial is judged against
@@ -1011,6 +1049,10 @@ pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>, settings: Vec<S
     match evaluate(&config_path, &endpoints, &overrides) {
         Ok(rows) => {
             publish("memory.jsonl", &rows, render, record);
+            // What the human's reviews say about extraction (#49).
+            for line in review_advice(&recorded_reviews()) {
+                println!("  {line}");
+            }
             0
         }
         Err(error) => {
@@ -1057,6 +1099,30 @@ mod tests {
             .into_iter()
             .find(|scenario| scenario.name == name)
             .expect("scenario")
+    }
+
+    /// #49: a mostly rejected extraction model is told to give way;
+    /// a good one, or one with too few reviews, isn't.
+    #[test]
+    fn review_advice_names_the_rejected_proposer() {
+        use gertie_core::memory::ReviewStats;
+        let stats = |proposer: &str, approved, reviewed| ReviewStats {
+            proposer: proposer.into(),
+            approved,
+            reviewed,
+        };
+        let advice = review_advice(&[
+            stats("ppq/cheap", 3, 12),
+            stats("ppq/good", 9, 12),
+            stats("local/tiny", 0, 4),
+            stats("gertie", 1, 10),
+        ]);
+        assert_eq!(advice.len(), 2, "{advice:?}");
+        assert!(
+            advice[0].starts_with("ppq/cheap: 3 of the last 12")
+                && advice[0].contains("extract_endpoint")
+        );
+        assert!(advice[1].starts_with("gertie:") && !advice[1].contains("extract_endpoint"));
     }
 
     /// #47: the procedure fixtures lint clean, and score on the check.
