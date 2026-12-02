@@ -4849,7 +4849,13 @@ impl ChatView {
                         match decision {
                             PermissionDecision::Approve => {
                                 let budget = 600;
-                                let report = store.apply(&proposal.ops, budget);
+                                // The web flag outlives the card (#45):
+                                // approved adds carry it on their line.
+                                let mut ops = proposal.ops.clone();
+                                if proposal.flagged {
+                                    gertie_core::memory::mark_web(&mut ops);
+                                }
+                                let report = store.apply(&ops, budget);
                                 let _ =
                                     store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
                                 let applied = report

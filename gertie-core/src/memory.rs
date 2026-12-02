@@ -163,6 +163,91 @@ pub struct MemoryHit {
     pub evidence_changed: Vec<String>,
     /// Corrected entries this hit rested on (see [`MemoryEntry::recheck`]).
     pub recheck: Vec<String>,
+    /// Where the entry came from (#45).
+    pub origin: Origin,
+}
+
+/// The source mark an entry approved from a session that read web
+/// content carries (#45): `[source: 41, web; added: ...]`.
+pub const WEB_SOURCE: &str = "web";
+
+/// Where an entry came from (#45), read from its `[source: ...]` mark.
+/// A label informs; it never changes ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// No session behind it: the remember tool, or written by hand.
+    Direct,
+    /// A user correction, turned into a rule (#44).
+    Correction,
+    /// Session-end extraction, from a session that stayed local.
+    Extracted,
+    /// Extraction from a session that read web content: a lead to
+    /// verify, not a fact to act on.
+    Web,
+}
+
+impl Origin {
+    /// From a source mark: any `web` wins (a merge keeps the worst),
+    /// then `correction`, then any session ref.
+    pub fn of(source: Option<&str>) -> Self {
+        let parts: Vec<&str> = source
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if parts.contains(&WEB_SOURCE) {
+            Origin::Web
+        } else if parts.contains(&CORRECTION_SOURCE) {
+            Origin::Correction
+        } else if parts.iter().any(|part| *part != "hand") {
+            Origin::Extracted
+        } else {
+            Origin::Direct
+        }
+    }
+
+    /// Short words for the model and the panel.
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Direct => "saved directly",
+            Origin::Correction => "your correction",
+            Origin::Extracted => "extracted from a session",
+            Origin::Web => "extracted from a session that read web content: verify before acting",
+        }
+    }
+
+    /// The index's mark, empty for a direct entry (the index header
+    /// says unmarked means saved directly, to keep every line short).
+    pub fn index_mark(self) -> &'static str {
+        match self {
+            Origin::Direct => "",
+            Origin::Correction => " [from: correction]",
+            Origin::Extracted => " [from: extracted]",
+            Origin::Web => " [from: web, verify]",
+        }
+    }
+}
+
+impl MemoryEntry {
+    pub fn origin(&self) -> Origin {
+        Origin::of(self.source_session.as_deref())
+    }
+}
+
+/// Marks the adds of a proposal from a session that read web content
+/// (#45), so the flag outlives the review card.
+pub fn mark_web(ops: &mut [Op]) {
+    for op in ops {
+        if let Op::Add { source, .. } = op
+            && Origin::of(source.as_deref()) != Origin::Web
+        {
+            *source = Some(match source.take() {
+                Some(existing) => format!("{existing}, {WEB_SOURCE}"),
+                None => WEB_SOURCE.to_string(),
+            });
+        }
+    }
 }
 
 /// A delta operation, the only way memory changes under harness hands.
@@ -924,7 +1009,7 @@ impl MemoryStore {
             .with_connection(|connection| {
                 let mut statement = connection.prepare(
                     "SELECT memories.id, memories.tier, memories.file, memories.content,
-                        memories.added_at, memories.superseded_by
+                        memories.added_at, memories.superseded_by, memories.source_session
                  FROM memories_fts
                  JOIN memories ON memories.id = memories_fts.id
                  WHERE memories_fts MATCH ?1
@@ -947,6 +1032,7 @@ impl MemoryStore {
                         links: Vec::new(),
                         evidence_changed: Vec::new(),
                         recheck: Vec::new(),
+                        origin: Origin::of(row.get::<_, Option<String>>(6)?.as_deref()),
                     })
                 })?;
                 let mut hits = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1412,7 +1498,7 @@ impl MemoryStore {
             if entry.valid_until.is_some() {
                 continue;
             }
-            let mut mark = String::new();
+            let mut mark = entry.origin().index_mark().to_string();
             if !self.changed_evidence(&entry).is_empty() {
                 any_changed = true;
                 mark.push_str(" [evidence changed]");
@@ -3053,7 +3139,7 @@ mod tests {
 
         // The model sees the flag, in the index and on the hit.
         let index = store.render_index(600);
-        assert!(index.contains("- [p3] warm it at boot [recheck: p1]"));
+        assert!(index.contains("- [p3] warm it at boot [from: extracted] [recheck: p1]"));
         assert!(index.contains("[recheck: id] ones rested on an entry"));
         assert_eq!(store.search("boot", 10).unwrap()[0].recheck, vec!["p1"]);
 
@@ -3593,5 +3679,130 @@ mod tests {
             );
         }
         assert!(!tmp.path().join("escape.md").exists());
+    }
+
+    /// #45: the origin reads from the source mark; any web wins.
+    #[test]
+    fn an_entry_says_where_it_came_from() {
+        assert_eq!(Origin::of(None), Origin::Direct);
+        assert_eq!(Origin::of(Some("hand")), Origin::Direct);
+        assert_eq!(Origin::of(Some("388")), Origin::Extracted);
+        assert_eq!(Origin::of(Some("correction")), Origin::Correction);
+        assert_eq!(Origin::of(Some("41, web")), Origin::Web);
+        assert_eq!(Origin::of(Some("correction, web")), Origin::Web);
+        // A merge keeps both sources, and the worst origin.
+        assert_eq!(Origin::of(Some("12, 41, web")), Origin::Web);
+        let mut ops = vec![
+            Op::Add {
+                file: "gotchas.md".into(),
+                text: "a".into(),
+                source: Some("41".into()),
+                evidence: Vec::new(),
+            },
+            Op::Add {
+                file: "gotchas.md".into(),
+                text: "b".into(),
+                source: None,
+                evidence: Vec::new(),
+            },
+            Op::Add {
+                file: "gotchas.md".into(),
+                text: "c".into(),
+                source: Some("41, web".into()),
+                evidence: Vec::new(),
+            },
+            Op::Archive { id: "p1".into() },
+        ];
+        mark_web(&mut ops);
+        let sources: Vec<Option<String>> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Add { source, .. } => Some(source.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                Some("41, web".into()),
+                Some("web".into()),
+                Some("41, web".into())
+            ]
+        );
+    }
+
+    /// #45: an approved web-flagged add writes the mark on its line, the
+    /// mark survives a sidecar rebuild, the index and search show it,
+    /// and the linter accepts the line.
+    #[test]
+    fn the_web_mark_survives_approval_and_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        let open = || {
+            MemoryStore::open(
+                root.clone(),
+                tmp.path().join("g"),
+                Arc::new(crate::SessionStore::open(std::path::Path::new(":memory:")).unwrap()),
+            )
+        };
+        let store = open();
+        let mut ops = vec![
+            Op::Add {
+                file: "gotchas.md".into(),
+                text: "the retry limit is 7".into(),
+                source: Some("41".into()),
+                evidence: Vec::new(),
+            },
+            Op::Add {
+                file: "gotchas.md".into(),
+                text: "use the staging bucket".into(),
+                source: None,
+                evidence: Vec::new(),
+            },
+        ];
+        mark_web(&mut ops);
+        store.apply(&ops, 600).unwrap();
+        store
+            .apply(
+                &[Op::Add {
+                    file: "gotchas.md".into(),
+                    text: "run the slow tests on fridays".into(),
+                    source: Some(CORRECTION_SOURCE.into()),
+                    evidence: Vec::new(),
+                }],
+                600,
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(root.join("gotchas.md")).unwrap();
+        assert!(
+            text.contains("the retry limit is 7 [source: 41, web; added: "),
+            "{text}"
+        );
+        assert!(
+            text.contains("use the staging bucket [source: web; added: "),
+            "{text}"
+        );
+
+        // A fresh sidecar, built from the files alone.
+        let rebuilt = open();
+        rebuilt.sync().unwrap();
+        let origins: Vec<(String, Origin)> = rebuilt
+            .scan()
+            .into_iter()
+            .map(|entry| (entry.text.clone(), entry.origin()))
+            .collect();
+        assert!(origins.contains(&("the retry limit is 7".into(), Origin::Web)));
+        assert!(origins.contains(&("run the slow tests on fridays".into(), Origin::Correction)));
+        assert_eq!(rebuilt.search("retry", 5).unwrap()[0].origin, Origin::Web);
+        let index = rebuilt.render_index(600);
+        assert!(
+            index.contains("the retry limit is 7 [from: web, verify]"),
+            "{index}"
+        );
+        assert!(
+            index.contains("run the slow tests on fridays [from: correction]"),
+            "{index}"
+        );
+        assert!(lint_tier(&root, Tier::Project, None).is_empty());
     }
 }
