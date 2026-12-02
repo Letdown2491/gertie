@@ -165,6 +165,14 @@ impl Bootstrap {
             .unwrap_or_default()
     }
 
+    /// Whether turns on the selected endpoint start with the workspace
+    /// state (#55), from the live config.
+    pub fn workspace_state(&self) -> bool {
+        self.live_config()
+            .selected_endpoint_config()
+            .is_none_or(crate::config::EndpointConfig::workspace_state_in_force)
+    }
+
     /// The project check for this workspace (#40), from the live
     /// config.
     pub fn verify_command(&self) -> Option<String> {
@@ -1632,6 +1640,7 @@ mod tests {
             memory_writes: None,
             tool_guidance: None,
             vision: None,
+            workspace_state: None,
         });
         let mut seat = crate::config::AgentConfig {
             name: "council-anthropic".into(),

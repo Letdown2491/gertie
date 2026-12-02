@@ -16,6 +16,7 @@ pub mod skills;
 pub mod templates;
 pub mod walk;
 pub mod web;
+pub mod workspace_state;
 
 use gertie_core::{Tool, ToolResult};
 use serde::Deserialize;

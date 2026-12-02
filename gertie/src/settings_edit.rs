@@ -55,6 +55,7 @@ struct EndpointDraft {
     memory_writes: Option<bool>,
     tool_guidance: Option<String>,
     vision: Option<bool>,
+    workspace_state: Option<bool>,
 }
 
 impl EndpointDraft {
@@ -70,6 +71,7 @@ impl EndpointDraft {
             memory_writes: endpoint.memory_writes,
             tool_guidance: endpoint.tool_guidance.clone(),
             vision: endpoint.vision,
+            workspace_state: endpoint.workspace_state,
         }
     }
 
@@ -85,6 +87,7 @@ impl EndpointDraft {
             memory_writes: self.memory_writes,
             tool_guidance: self.tool_guidance.clone(),
             vision: self.vision,
+            workspace_state: self.workspace_state,
         }
     }
 }
@@ -496,6 +499,7 @@ impl SettingsPanelView {
                 memory_writes: None,
                 tool_guidance: None,
                 vision: None,
+                workspace_state: None,
             });
         let mut field = |value: String, placeholder: &'static str, masked: bool| {
             let state = cx.new(|cx| {
@@ -587,6 +591,10 @@ impl SettingsPanelView {
                 .editing
                 .and_then(|index| self.endpoints.get(index))
                 .and_then(|endpoint| endpoint.vision),
+            workspace_state: form
+                .editing
+                .and_then(|index| self.endpoints.get(index))
+                .and_then(|endpoint| endpoint.workspace_state),
         };
         match form.editing {
             Some(index) => self.endpoints[index] = draft,

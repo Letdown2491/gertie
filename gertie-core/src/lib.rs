@@ -27,7 +27,8 @@ pub mod tool;
 pub use agent::{AgentTool, AgentType, builtin_agent_types, sanitize_untrusted, worker_registry};
 pub use agent_loop::{
     DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LoopEvent, PermissionDecision, SharedHistory,
-    ToolRegistry, TurnSpec, close_unanswered_calls, run_turn, target_fingerprint,
+    ToolRegistry, TurnSpec, WorkspaceStateSource, close_unanswered_calls, run_turn,
+    target_fingerprint, workspace_state_block,
 };
 pub use directory_instructions::INSTRUCTIONS_CAP;
 pub use memory::{

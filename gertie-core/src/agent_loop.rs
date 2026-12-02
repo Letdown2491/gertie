@@ -284,6 +284,26 @@ pub struct TurnSpec {
     pub verify: Option<String>,
     /// How much the tool definitions coach this model (#42).
     pub tool_guidance: crate::tool::ToolGuidance,
+    /// The workspace state at turn start (#55): called once when the
+    /// turn has a user message, and what it returns rides that message.
+    /// None = off (workers, tests, the profile's switch).
+    pub workspace_state: Option<WorkspaceStateSource>,
+}
+
+/// Gathers the workspace state's body (branch, dirty files, the last
+/// check...), or None when there is nothing to say.
+pub type WorkspaceStateSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The workspace state as it rides the turn's first message (#55).
+/// Attached to the message in history, not framed ahead of it: framing
+/// that changes every turn would break the cached prefix, while a block
+/// inside the turn's own message stays byte-stable once sent.
+pub fn workspace_state_block(body: &str) -> String {
+    format!(
+        "\n\n[workspace state at the start of this turn, gathered by gertie: current, so \
+         there is no need to run git status or read these files for it]\n{body}\n\
+         [end workspace state]"
+    )
 }
 
 impl TurnSpec {
@@ -324,6 +344,7 @@ impl TurnSpec {
             worker_progress: crate::tool::WorkerProgress::default(),
             verify: None,
             tool_guidance: crate::tool::ToolGuidance::Standard,
+            workspace_state: None,
         }
     }
 }
@@ -372,6 +393,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         worker_progress,
         verify,
         tool_guidance,
+        workspace_state,
     } = spec;
     let max_tool_rounds = max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
     let grace_rounds = grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
@@ -380,6 +402,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     Box::pin(async_stream::stream! {
         // A resume turn pushes nothing: history already ends with what
         // the model should continue from.
+        let fresh_message = user_message.is_some();
         if let Some(text) = user_message {
             history
                 .lock()
@@ -423,6 +446,18 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             }
             None => None,
         };
+        // The workspace state (#55) joins the turn's message only now,
+        // after the map read the user's words: the map, and so the
+        // cached prefix, is the same with the block on or off.
+        if fresh_message
+            && let Some(body) = workspace_state.as_ref().and_then(|gather| gather())
+            && let Some(message) = history.lock().await.last_mut()
+            && message.role == Role::User
+        {
+            let mut text = message.content.take().unwrap_or_default();
+            text.push_str(&workspace_state_block(&body));
+            message.content = Some(text);
+        }
         // The check (#40): owed once an edit lands, run when the model
         // tries to end the turn, at most VERIFY_RUNS times a turn.
         let mut edited = false;
@@ -3009,6 +3044,93 @@ mod tests {
         );
         let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
         assert!(matches!(events.last(), Some(LoopEvent::Done)));
+    }
+
+    /// #55: the workspace state rides the turn's message, once, and the
+    /// framing before history is byte-identical with it on and off.
+    #[test]
+    fn the_workspace_state_rides_the_message_and_leaves_the_prefix_alone() {
+        let run = |state: bool| {
+            let provider = Arc::new(ScriptedProvider {
+                seen: std::sync::Mutex::new(Vec::new()),
+                scripts: std::sync::Mutex::new(vec![
+                    vec![
+                        Event::ToolCall {
+                            id: "c1".into(),
+                            name: "peek".into(),
+                            arguments: "{}".into(),
+                        },
+                        Event::Done,
+                    ],
+                    vec![Event::Token { delta: "ok".into() }, Event::Done],
+                ]),
+            });
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let (mut spec, broker) = turn(
+                provider.clone(),
+                registry(&[Arc::new(StubTool::new("peek", false, "peeked"))]),
+                history,
+                "what changed?",
+            );
+            spec.system_prompt = Some("You are gertie.".into());
+            spec.instructions = Some("be brief".into());
+            spec.memory_index = Some("- a fact".into());
+            if state {
+                let counted = calls.clone();
+                spec.workspace_state = Some(Arc::new(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some("branch: main (no upstream)\nworking tree: clean".into())
+                }));
+            }
+            let _ = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+            let seen = provider.seen.lock().unwrap().clone();
+            (seen, calls.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let (on, gathered) = run(true);
+        let (off, _) = run(false);
+        assert_eq!(gathered, 1, "gathered once a turn, not once a round");
+        for (with, without) in on.iter().zip(&off) {
+            // System prompt, instructions, memory index: the same bytes.
+            assert_eq!(with.messages[..3], without.messages[..3]);
+            let message = with.messages[3].content.as_deref().unwrap();
+            assert!(
+                message.starts_with("what changed?\n\n[workspace state"),
+                "{message}"
+            );
+            assert!(message.ends_with("working tree: clean\n[end workspace state]"));
+            assert_eq!(
+                without.messages[3].content.as_deref(),
+                Some("what changed?")
+            );
+        }
+        // The second round sends the first message unchanged: the
+        // cached prefix grows, it never rewrites.
+        assert_eq!(on[0].messages[3], on[1].messages[3]);
+    }
+
+    /// A resume turn has no new message, so no block.
+    #[test]
+    fn a_resume_turn_gathers_no_workspace_state() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![vec![
+                Event::Token { delta: "ok".into() },
+                Event::Done,
+            ]]),
+        });
+        let history: SharedHistory =
+            Arc::new(tokio::sync::Mutex::new(vec![WireMessage::user("earlier")]));
+        let (mut spec, broker) = turn(provider.clone(), registry(&[]), history, "unused");
+        spec.user_message = None;
+        spec.workspace_state = Some(Arc::new(|| panic!("a resume must not gather")));
+        let _ = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        assert_eq!(
+            provider.seen.lock().unwrap()[0].messages[0]
+                .content
+                .as_deref(),
+            Some("earlier")
+        );
     }
 
     #[test]
