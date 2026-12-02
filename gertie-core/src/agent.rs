@@ -570,6 +570,9 @@ impl AgentTool {
                 // A worker may run on another endpoint; it gets the
                 // full coaching until its own profile says otherwise.
                 tool_guidance: crate::tool::ToolGuidance::Standard,
+                // A worker's brief is the job; the leader already knows
+                // the workspace.
+                workspace_state: None,
                 // Brief and guidance are model-authored; their
                 // hyphen lines are escaped so neither can forge the
                 // envelope around them.

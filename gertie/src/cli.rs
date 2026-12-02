@@ -23,10 +23,14 @@ USAGE:
                                      memory (live calls, throwaway repos);
                                      --endpoint NAME limits it, repeatable;
                                      --set KEY=VALUE tries a profile
-                                     (memory_writes, tool_guidance, repo_map)
+                                     (memory_writes, tool_guidance, repo_map,
+                                     workspace_state)
     gertie eval nav                  score each model on finding code, with
                                      the repo map and without (live calls);
                                      --endpoint NAME limits it, repeatable
+    gertie eval state                score each model on workspace questions,
+                                     with the workspace state and without
+                                     (live calls); --endpoint NAME as above
 
 OPTIONS:
     --config <PATH>    config file (default: the standard config dir)
@@ -80,6 +84,12 @@ pub enum Command {
     /// `gertie eval nav` (#41): finding code with the repo map and
     /// without, per model.
     EvalNav {
+        config: Option<PathBuf>,
+        endpoints: Vec<String>,
+    },
+    /// `gertie eval state` (#55): answering workspace questions with the
+    /// workspace state at turn start and without, per model.
+    EvalState {
         config: Option<PathBuf>,
         endpoints: Vec<String>,
     },
@@ -175,11 +185,23 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 }
                 Ok(Command::EvalNav { config, endpoints })
             }
+            [suite] if suite == "state" => {
+                if !settings.is_empty() {
+                    return Err(UsageError(
+                        "eval state varies the workspace state itself; --set belongs to eval \
+                         memory"
+                            .into(),
+                    ));
+                }
+                Ok(Command::EvalState { config, endpoints })
+            }
             [] => Err(UsageError(
-                "eval needs a suite: `gertie eval memory` or `gertie eval nav`".into(),
+                "eval needs a suite: `gertie eval memory`, `gertie eval nav` or `gertie eval \
+                 state`"
+                    .into(),
             )),
             [other, ..] => Err(UsageError(format!(
-                "unknown eval suite: {other} (the suites are `memory` and `nav`)"
+                "unknown eval suite: {other} (the suites are `memory`, `nav` and `state`)"
             ))),
         };
     }
@@ -405,6 +427,13 @@ mod tests {
             }
         );
         assert!(parse_arguments(&["eval", "nav", "--set", "repo_map=false"]).is_err());
+        assert_eq!(
+            parse_arguments(&["eval", "state"]).unwrap(),
+            Command::EvalState {
+                config: None,
+                endpoints: Vec::new()
+            }
+        );
         assert!(parse_arguments(&["eval"]).is_err());
         assert!(parse_arguments(&["eval", "speed"]).is_err());
         assert!(parse_arguments(&["run", "--endpoint", "a", "hi"]).is_err());

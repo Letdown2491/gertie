@@ -429,6 +429,12 @@ pub struct EndpointConfig {
     /// in place of each image instead of pixels it can't use.
     #[serde(default)]
     pub vision: Option<bool>,
+    /// Whether turns start with the workspace state (#55): branch,
+    /// uncommitted files, commits since the last tag, the last check,
+    /// toolchain pins. Absent: yes. `gertie eval nav --set
+    /// workspace_state=false` measures the difference.
+    #[serde(default)]
+    pub workspace_state: Option<bool>,
 }
 
 /// `~` or `~/…` at the start of an endpoint's base_url expands to the
@@ -491,6 +497,11 @@ impl EndpointConfig {
     pub fn memory_writes_in_force(&self) -> bool {
         self.memory_writes
             .unwrap_or_else(|| self.model.to_lowercase().contains("claude"))
+    }
+
+    /// [`workspace_state`](Self::workspace_state), on when absent.
+    pub fn workspace_state_in_force(&self) -> bool {
+        self.workspace_state.unwrap_or(true)
     }
 
     /// [`tool_guidance`](Self::tool_guidance) parsed, standard when
@@ -1498,6 +1509,7 @@ mod tests {
             memory_writes: None,
             tool_guidance: None,
             vision: None,
+            workspace_state: None,
         }
     }
 
@@ -2223,6 +2235,7 @@ default_mode = "full_access"
             memory_writes: None,
             tool_guidance: None,
             vision: None,
+            workspace_state: None,
         });
         config.default_endpoint = Some("ppq".into());
         // No env mutation (unsafe under edition 2024), the variable is

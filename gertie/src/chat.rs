@@ -596,6 +596,10 @@ pub struct ChatView {
     verify: Option<String>,
     /// How much the tool definitions coach the model (#42).
     tool_guidance: gertie_core::ToolGuidance,
+    /// Whether turns start with the workspace state (#55).
+    workspace_state: bool,
+    /// The last check this chat ran (#55): passed, and when.
+    last_check: Option<(bool, std::time::Instant)>,
     /// The compaction ceiling in tokens (config: [turn] compact_at_tokens).
     compact_at: Option<u64>,
     /// The repo map's budget in tokens (#41), None when it is off.
@@ -896,6 +900,8 @@ pub struct ChatViewConfig {
     pub verify: Option<String>,
     // How much the tool definitions coach the model (#42).
     pub tool_guidance: gertie_core::ToolGuidance,
+    // Whether turns start with the workspace state (#55).
+    pub workspace_state: bool,
     // The compaction ceiling in tokens (config: [turn] compact_at_tokens).
     pub compact_at: Option<u64>,
     // The repo map's budget in tokens (#41), None when it is off.
@@ -955,6 +961,7 @@ impl ChatView {
             settle_command,
             verify,
             tool_guidance,
+            workspace_state,
             compact_at,
             repo_map_budget,
             broker,
@@ -1169,6 +1176,8 @@ impl ChatView {
             settle_command,
             verify,
             tool_guidance,
+            workspace_state,
+            last_check: None,
             compact_at,
             repo_map_budget,
             session_maps: Default::default(),

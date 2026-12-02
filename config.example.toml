@@ -19,6 +19,9 @@ api_key_env = "MY_API_KEY"
 #                            # ~60% fewer tool-definition tokens per
 #                            # request; unset = "standard". Try it with
 #                            # gertie eval memory --set tool_guidance=terse
+# workspace_state = false    # skip the branch, uncommitted files, recent
+#                            # commits and toolchain pins each turn starts
+#                            # with; unset = on. gertie eval state measures it
 
 # A local model needs no key:
 # [[endpoints]]

@@ -75,6 +75,7 @@ impl ChatView {
             memory: self.memory_store.clone().filter(|_| self.memory_enabled),
             verify: self.verify.clone(),
             tool_guidance: self.tool_guidance,
+            workspace_state: self.workspace_state_source(),
         });
         self.streaming = true;
         self.streaming_assistant = None;
@@ -232,6 +233,7 @@ impl ChatView {
                     LoopEvent::Checked { passed } => {
                         let _ = this.update(cx, |this, cx| {
                             this.turn_checked = Some(passed);
+                            this.last_check = Some((passed, std::time::Instant::now()));
                             cx.notify();
                         });
                     }
@@ -645,6 +647,24 @@ impl ChatView {
     /// chat or a re-rooted tab renders a fresh one, and every later turn
     /// of the session, after any switch away and back, reuses the frozen
     /// text. None when the map is off.
+    /// What the turn's workspace state is gathered from (#55): the
+    /// folder, and the last check as of now. None when it's off.
+    pub(crate) fn workspace_state_source(&self) -> Option<gertie_core::WorkspaceStateSource> {
+        if !self.workspace_state {
+            return None;
+        }
+        let root = self.workspace_root.clone();
+        let last_check =
+            self.last_check
+                .map(|(passed, at)| gertie_tools::workspace_state::LastCheck {
+                    passed,
+                    ago: at.elapsed(),
+                });
+        Some(Arc::new(move || {
+            gertie_tools::workspace_state::gather(&root, last_check)
+        }))
+    }
+
     pub(crate) fn repo_map_for_turn(&mut self) -> Option<gertie_core::repo_map::SessionMap> {
         let budget = self.repo_map_budget?;
         let fresh = || {

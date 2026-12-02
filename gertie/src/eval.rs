@@ -204,6 +204,9 @@ pub(crate) fn config_for(
                 toml::Value::String(guidance.as_str().into()),
             );
         }
+        if let Some(state) = overrides.workspace_state {
+            entry.insert("workspace_state".into(), toml::Value::Boolean(state));
+        }
     }
     if let Some(enabled) = overrides.repo_map {
         let section = table
@@ -230,6 +233,8 @@ pub struct Overrides {
     pub tool_guidance: Option<gertie_core::ToolGuidance>,
     /// `[repo_map] enabled` in the throwaway config (#41).
     pub repo_map: Option<bool>,
+    /// The endpoint's `workspace_state` (#55).
+    pub workspace_state: Option<bool>,
 }
 
 impl Overrides {
@@ -262,9 +267,21 @@ impl Overrides {
                         other => return Err(format!("repo_map takes true or false, not {other}")),
                     })
                 }
+                "workspace_state" => {
+                    overrides.workspace_state = Some(match value.trim() {
+                        "true" | "on" => true,
+                        "false" | "off" => false,
+                        other => {
+                            return Err(format!(
+                                "workspace_state takes true or false, not {other}"
+                            ));
+                        }
+                    })
+                }
                 other => {
                     return Err(format!(
-                        "--set {other}: the settings are memory_writes, tool_guidance and repo_map"
+                        "--set {other}: the settings are memory_writes, tool_guidance, repo_map \
+                         and workspace_state"
                     ));
                 }
             }

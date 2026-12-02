@@ -457,6 +457,7 @@ impl WorkspaceView {
                     settle_command: self.boot.settle_command(),
                     verify,
                     tool_guidance: self.boot.tool_guidance(),
+                    workspace_state: self.boot.workspace_state(),
                     compact_at: self.boot.live_config().resolve_compact_at(),
                     repo_map_budget: self.boot.repo_map_budget(),
                     broker: self.boot.broker.clone(),

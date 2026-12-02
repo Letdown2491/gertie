@@ -213,6 +213,12 @@ pub(crate) fn drive_turn(
         worker_progress: gertie_core::WorkerProgress::default(),
         verify: boot.verify_command(),
         tool_guidance: boot.tool_guidance(),
+        workspace_state: boot.workspace_state().then(|| {
+            let root = boot.workspace_root.clone();
+            let gather: gertie_core::WorkspaceStateSource =
+                Arc::new(move || gertie_tools::workspace_state::gather(&root, None));
+            gather
+        }),
     });
     let worker_asks = boot
         .broker
