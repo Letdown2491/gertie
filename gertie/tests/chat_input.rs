@@ -2790,8 +2790,49 @@ fn pump_until(
             .background_executor
             .advance_clock(std::time::Duration::from_millis(5));
         settle(&mut fixture.cx, fixture.window.into());
+        // The replay provider answers from its own thread: a parked
+        // executor says nothing about it. A real pause lets a slow
+        // (cold) thread catch up; the fake clock alone never did.
+        if !ready(fixture) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     panic!("pump_until: {what} never settled within {passes} passes");
+}
+
+/// Passes before a wait gives up: with the real pause, a few seconds.
+const PATIENCE: usize = 3000;
+
+fn view_state(fixture: &mut Fixture, read: impl Fn(&ChatView) -> bool) -> bool {
+    fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .map(|view| read(view.read(cx)))
+            .unwrap_or(false)
+    })
+}
+
+/// Pumps until the running turn waits on the human.
+fn pump_until_asked(fixture: &mut Fixture) {
+    pump_until(
+        fixture,
+        PATIENCE,
+        |fixture| view_state(fixture, ChatView::waiting_on_human_for_test),
+        "a card waiting on you",
+    );
+    pump(fixture, 3);
+}
+
+/// Pumps until no turn is running.
+fn pump_until_done(fixture: &mut Fixture) {
+    pump_until(
+        fixture,
+        PATIENCE,
+        |fixture| !view_state(fixture, ChatView::streaming_state_for_test),
+        "the turn to end",
+    );
+    pump(fixture, 5);
 }
 
 #[test]
@@ -2845,7 +2886,7 @@ fn a_worker_ask_bubbles_into_the_transcript_and_the_answer_reaches_the_worker() 
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_asked(&mut fixture);
     fixture.act(|window, _cx| {
         assert!(
             window.try_find("approve-2").is_some(),
@@ -2859,7 +2900,7 @@ fn a_worker_ask_bubbles_into_the_transcript_and_the_answer_reaches_the_worker() 
     fixture.act(|window, cx| {
         window.click("approve-2", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_done(&mut fixture);
     let session_id = fixture
         .cx
         .update(|cx| {
@@ -3373,7 +3414,7 @@ fn a_rate_limited_turn_offers_resume_and_resuming_clears_it() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_done(&mut fixture);
     let session_id = fixture
         .cx
         .update(|cx| {
@@ -3416,7 +3457,7 @@ fn a_rate_limited_turn_offers_resume_and_resuming_clears_it() {
     fixture.act(|window, cx| {
         window.click("resume-turn", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_done(&mut fixture);
     assert!(
         !store
             .list_sessions()
@@ -3837,7 +3878,7 @@ fn a_queued_followup_is_a_row_that_drafts_drains_and_survives() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 20);
+    pump_until_asked(&mut fixture);
 
     // Mid-turn: Enter queues.
     fixture.act(|window, cx| {
@@ -3871,7 +3912,20 @@ fn a_queued_followup_is_a_row_that_drafts_drains_and_survives() {
     fixture.act(|window, cx| {
         window.click("approve-1", cx);
     });
-    pump(&mut fixture, 40);
+    pump_until(
+        &mut fixture,
+        PATIENCE,
+        |fixture| {
+            !view_state(fixture, ChatView::streaming_state_for_test)
+                && fixture
+                    .store
+                    .load_messages(session)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|row| row.content == "follow up please")
+        },
+        "the queued row to run",
+    );
     let drained = fixture
         .store
         .load_messages(session)
@@ -4449,7 +4503,15 @@ fn a_workspace_switch_moves_the_tools_and_the_ledger_restores_where_it_ran() {
         window.input("one", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 40);
+    pump_until(
+        &mut fixture,
+        PATIENCE,
+        |fixture| {
+            first_path.join("scratch.txt").exists()
+                && !view_state(fixture, ChatView::streaming_state_for_test)
+        },
+        "turn one to write and end",
+    );
     assert_eq!(
         std::fs::read(first_path.join("scratch.txt")).expect("turn 1 wrote"),
         b"one"
@@ -4468,7 +4530,15 @@ fn a_workspace_switch_moves_the_tools_and_the_ledger_restores_where_it_ran() {
         window.input("two", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 40);
+    pump_until(
+        &mut fixture,
+        PATIENCE,
+        |fixture| {
+            second_path.join("scratch.txt").exists()
+                && !view_state(fixture, ChatView::streaming_state_for_test)
+        },
+        "turn two to write and end",
+    );
     assert_eq!(
         std::fs::read(second_path.join("scratch.txt")).expect("turn 2 wrote"),
         b"two",
@@ -4540,9 +4610,9 @@ fn a_steer_keeps_the_turns_work_in_the_pane() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_asked(&mut fixture);
     fixture.act(|window, cx| window.click("approve-2", cx));
-    pump(&mut fixture, 40);
+    pump_until_done(&mut fixture);
     let items = |fixture: &mut Fixture| {
         fixture.cx.update(|cx| {
             fixture
@@ -4610,9 +4680,9 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_asked(&mut fixture);
     fixture.act(|window, cx| window.click("approve-2", cx));
-    pump(&mut fixture, 40);
+    pump_until_done(&mut fixture);
     fixture.act(|window, _| {
         assert!(
             window.try_find("work-pane").is_none(),
@@ -4707,7 +4777,7 @@ fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_asked(&mut fixture);
     assert_eq!(verb(&mut fixture), "waiting on you");
     fixture.act(|window, _| {
         assert!(
@@ -4721,7 +4791,7 @@ fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
     });
 
     fixture.act(|window, cx| window.click("approve-2", cx));
-    pump(&mut fixture, 40);
+    pump_until_done(&mut fixture);
     assert_eq!(verb(&mut fixture), "done");
     // Narrow, the settled work folds to the strip; its button opens
     // the turn's work over the words.
@@ -4795,7 +4865,7 @@ fn a_pending_mutation_names_what_it_waits_on() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_asked(&mut fixture);
     let pending_line = fixture.cx.update(|cx| {
         fixture
             .view
@@ -4812,7 +4882,7 @@ fn a_pending_mutation_names_what_it_waits_on() {
     // Approved and settled: the status is the done label alone, the
     // model chewing on the result is the thinking row's business.
     fixture.act(|window, cx| window.click("approve-2", cx));
-    pump(&mut fixture, 40);
+    pump_until_done(&mut fixture);
     let settled_line = fixture.cx.update(|cx| {
         fixture
             .view
@@ -5676,7 +5746,7 @@ fn a_question_answered_from_the_column_lands_on_its_own_card() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    pump_until_asked(&mut fixture);
     let asks = fixture.cx.update(|cx| {
         fixture
             .view
@@ -5704,7 +5774,7 @@ fn a_question_answered_from_the_column_lands_on_its_own_card() {
             })
     });
     assert!(applied, "the owning card took the answer");
-    pump(&mut fixture, 40);
+    pump_until_done(&mut fixture);
     let again = fixture.cx.update(|cx| {
         fixture
             .view
@@ -6150,7 +6220,7 @@ fn held_turn_fixture() -> Fixture {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 20);
+    pump_until_asked(&mut fixture);
     fixture
 }
 
