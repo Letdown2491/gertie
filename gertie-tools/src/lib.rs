@@ -8,6 +8,7 @@
 pub mod images;
 pub mod mcp;
 pub mod memory;
+pub mod nostr;
 pub mod repo_map;
 pub mod sandbox;
 pub mod screenshot;

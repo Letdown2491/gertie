@@ -153,6 +153,15 @@ pub trait Tool: Send + Sync {
         self.mutates()
     }
 
+    /// Whether every call faces the human, whatever the mode, full
+    /// access included (#108). For acts in the user's own name that
+    /// nothing can take back, a public post: no mode's trust covers
+    /// speaking for them, and text the model read elsewhere must never
+    /// be able to publish on its own.
+    fn always_asks(&self) -> bool {
+        false
+    }
+
     /// Hard policy vet, consulted *before* the permission prompt: an Err
     /// blocks the call outright, no approve button exists for it. This is
     /// for things no user should have to see a card for (fork bombs,

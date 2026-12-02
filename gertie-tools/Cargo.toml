@@ -14,8 +14,9 @@ glob = "0.3"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The oneshot bridging a tool's OS thread back into the async loop.
-tokio = { version = "1", features = ["sync"] }
+# The oneshot bridging a tool's OS thread back into the async loop;
+# the runtime the nostr client and the keyring need (#108).
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
 walkdir = "2"
 # The repo map (#41): top-level symbols per file, parsed, not grepped.
 tree-sitter = "0.25"
@@ -34,6 +35,19 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.22"
 # Same reqwest fork the provider uses: one TLS stack in the binary.
 reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = ["rustls-tls", "json", "blocking"] }
+# Nostr (#108): reading relays, and signing through a remote signer
+# (NIP-46) so Gertie never holds the user's key. Pinned at or above
+# the 2026-11-28 security releases: nostr-connect 0.45.4 checks who a
+# signer's response came from (GHSA-p75g-5jp7-w3wj), nostr 0.45.8
+# validates NIP-05 addresses (GHSA-53fv-7574-cr4w), 0.45.9 fixes its
+# regressions; nostr-sdk 0.45.7 (GHSA-fhcf-2mvp-h7w4).
+nostr = { version = "0.45.9", features = ["nip04", "nip44", "nip46"] }
+nostr-sdk = "0.45.7"
+nostr-connect = "0.45.4"
+# The system keyring (Secret Service, or the portal in a flatpak) for
+# the nostr pairing key and bunker link. Its async-io flavour: gpui
+# builds ashpd with async-io, and the two flavours can't mix.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -7752,3 +7752,132 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
         .update_window(wide.into(), |_, window, _| window.remove_window())
         .ok();
 }
+
+/// Stands in for `nostr_post` (#108): records that it ran, touches no
+/// keyring and no relay.
+struct FakePost(Arc<std::sync::atomic::AtomicBool>);
+
+impl gertie_core::Tool for FakePost {
+    fn name(&self) -> &'static str {
+        "nostr_post"
+    }
+
+    fn description(&self) -> String {
+        "post".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    fn always_asks(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(
+        &'a self,
+        _arguments: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gertie_core::ToolResult> + Send + 'a>>
+    {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("Posted note1abc (note), accepted by 2 of 2 relays.".to_string()) })
+    }
+}
+
+/// A nostr post (#108) waits on its own card: the exact text, a plain
+/// word that it's public, and Post. Nothing goes out before the click.
+#[test]
+fn a_nostr_post_shows_its_text_and_waits_for_post() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("post.toml"),
+        "[[steps]]\ntext = 'Posting it.'\n\n\
+         [[steps.tool_calls]]\nname = \"nostr_post\"\n\
+         arguments = '{\"action\": \"note\", \"text\": \"gm from Gertie\"}'\n\n\
+         [[steps]]\ntext = 'Posted.'\n",
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "post".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        vec![Arc::new(FakePost(posted.clone()))],
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios, workspace];
+    fixture.act(|window, cx| {
+        window.input("say gm on nostr", cx);
+        window.press("enter", cx);
+    });
+    let mut index = None;
+    for _ in 0..400 {
+        pump(&mut fixture, 1);
+        index = fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .pending_card_index_for_test("nostr_post")
+        });
+        if index.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let index = index.expect("the post waits on a card");
+    assert!(
+        !posted.load(std::sync::atomic::Ordering::SeqCst),
+        "nothing goes out before the click"
+    );
+    fixture.act(|window, _| {
+        assert!(
+            window.try_find(format!("nostr-preview-{index}")).is_some(),
+            "the card shows the post"
+        );
+    });
+    let words = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .pending_card_words_for_test(index)
+    });
+    assert!(words.contains("gm from Gertie"), "the exact text: {words}");
+    assert!(
+        words.contains("publicly in your name"),
+        "it says so: {words}"
+    );
+    fixture.act(|window, cx| window.click(format!("approve-{index}"), cx));
+    for _ in 0..400 {
+        pump(&mut fixture, 1);
+        if posted.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        posted.load(std::sync::atomic::Ordering::SeqCst),
+        "Post sends it"
+    );
+}
