@@ -515,6 +515,7 @@ dropped below its no-adaptation baseline, no consolidation may ever regenerate t
    are gone), and `gertie eval memory` runs live scenarios per configured endpoint in
    throwaway repos (heed a recalled constraint, save one valid fact, supersede a changed one)
    and prints one row per model with its tokens.
+   `--baselines` (#46) also runs each model with no memory and with the memory files only (readable with the ordinary file tools, a one-line pointer to them, no index, search, recall or memory tools), one row per arm with an `arm` field in the results. Memory has to beat both to earn its tokens; the suggestions ignore baseline rows. Baseline numbers for the daily driver: not yet run.
 2. **Session end**, extraction rides the two reliable boundaries: compaction (the digest is
    already built) and settle (the ✓ is the human's "done"; process exit is not reliable).
    Eligibility first: skip short and still-active sessions; flag sessions that ingested

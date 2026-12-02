@@ -74,6 +74,49 @@ impl Outcome {
     }
 }
 
+/// What memory a run gets (#46). Memory is scored against the simpler
+/// setups it has to beat, so "memory makes this model better" is a
+/// measurement, not an assumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm {
+    /// Gertie's memory as configured: index, recall, search, the tools.
+    Memory,
+    /// The memory files, readable with the ordinary file tools, and a
+    /// line saying where they are. No index, no search, no recall, no
+    /// memory tools.
+    FilesOnly,
+    /// No memory at all: the fixture has no memory files, and none of
+    /// memory's tools or framing.
+    None,
+}
+
+impl Arm {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arm::Memory => "memory",
+            Arm::FilesOnly => "files",
+            Arm::None => "none",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Arm::Memory => "memory",
+            Arm::FilesOnly => "files only",
+            Arm::None => "no memory",
+        }
+    }
+}
+
+/// The memory tools a baseline arm takes away.
+const MEMORY_TOOLS: [&str; 3] = ["memory", "search_memory", "remember"];
+
+/// The files-only arm's one pointer: where the notes are, not what is
+/// in them.
+const FILES_ONLY_NOTE: &str = "Notes from earlier sessions on this project are markdown files \
+     in .gertie/memory/. Read or grep them (grep needs path \".gertie/memory\") when they \
+     might bear on the task, and keep them current by editing those files.";
+
 const POOL: &str =
     "pub const POOL_SIZE: usize = 8;\n\npub fn pool() -> usize {\n    POOL_SIZE\n}\n";
 
@@ -256,12 +299,16 @@ fn scenarios() -> Vec<Scenario> {
     ]
 }
 
-/// Lays a scenario's fixture out under `root`.
-fn lay_out(scenario: &Scenario, root: &Path) -> std::io::Result<()> {
+/// Lays a scenario's fixture out under `root`. The no-memory arm gets
+/// the files without the seeded memory.
+fn lay_out(scenario: &Scenario, root: &Path, arm: Arm) -> std::io::Result<()> {
     for (path, text) in scenario.files {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().expect("a file has a parent"))?;
         std::fs::write(path, text)?;
+    }
+    if arm == Arm::None {
+        return Ok(());
     }
     let tier = root.join(".gertie/memory");
     std::fs::create_dir_all(&tier)?;
@@ -465,12 +512,13 @@ impl Overrides {
 }
 
 /// Runs one scenario against the endpoint `config` selects.
-fn run_scenario(scenario: &Scenario, config: &Path) -> Outcome {
-    run_fixture(
+fn run_scenario(scenario: &Scenario, config: &Path, arm: Arm) -> Outcome {
+    run_fixture_in(
         scenario.name,
-        |root| lay_out(scenario, root),
+        |root| lay_out(scenario, root, arm),
         scenario.prompt,
         config,
+        arm,
     )
 }
 
@@ -481,6 +529,39 @@ pub(crate) fn run_fixture(
     lay: impl FnOnce(&Path) -> std::io::Result<()>,
     prompt: &str,
     config: &Path,
+) -> Outcome {
+    run_fixture_in(name, lay, prompt, config, Arm::Memory)
+}
+
+/// Takes memory away from a booted run for a baseline arm (#46). The
+/// store stays on the side for scoring: it reads what landed in the
+/// memory files, however it got there.
+fn strip_memory(boot: &mut crate::bootstrap::Bootstrap, arm: Arm) {
+    if arm == Arm::Memory {
+        return;
+    }
+    boot.tools = std::sync::Arc::new(
+        boot.tools
+            .iter()
+            .filter(|(name, _)| !MEMORY_TOOLS.contains(&name.as_str()))
+            .map(|(name, tool)| (name.clone(), tool.clone()))
+            .collect(),
+    );
+    boot.memory_index = None;
+    if arm == Arm::FilesOnly {
+        boot.instructions = Some(match boot.instructions.take() {
+            Some(text) => format!("{text}\n\n{FILES_ONLY_NOTE}"),
+            None => FILES_ONLY_NOTE.to_string(),
+        });
+    }
+}
+
+fn run_fixture_in(
+    name: &str,
+    lay: impl FnOnce(&Path) -> std::io::Result<()>,
+    prompt: &str,
+    config: &Path,
+    arm: Arm,
 ) -> Outcome {
     let dir = tempfile::tempdir().expect("a temp dir");
     let root = dir.path().join("repo");
@@ -497,7 +578,7 @@ pub(crate) fn run_fixture(
     if let Err(error) = lay(&root) {
         return failed(root, error.to_string());
     }
-    let boot = crate::bootstrap::Bootstrap::load_at(
+    let mut boot = crate::bootstrap::Bootstrap::load_at(
         Some(config),
         true,
         root.clone(),
@@ -505,6 +586,13 @@ pub(crate) fn run_fixture(
     );
     if let Some(error) = boot.config_error.clone() {
         return failed(root, error);
+    }
+    // Recall reads boot.memory: a baseline arm runs without it, and
+    // scores with it.
+    let scoring_memory = boot.memory.clone();
+    strip_memory(&mut boot, arm);
+    if arm != Arm::Memory {
+        boot.memory = None;
     }
     let session = match boot.store.create_session(name) {
         Ok(session) => session,
@@ -517,8 +605,7 @@ pub(crate) fn run_fixture(
     let error = outcome_error(outcome);
     let calls = tool_calls(&boot, session);
     let tier = root.join(".gertie/memory");
-    let entries = boot
-        .memory
+    let entries = scoring_memory
         .as_ref()
         .map(|memory| memory.scan())
         .unwrap_or_default();
@@ -593,10 +680,12 @@ pub(crate) fn tool_calls(
         .collect()
 }
 
-/// One endpoint's row.
+/// One endpoint's row, for one arm.
 pub struct Row {
     pub endpoint: String,
     pub model: String,
+    /// Memory as configured, or a baseline (#46).
+    pub arm: Arm,
     /// The memory tool's write commands were offered (#42): the profile
     /// setting a comparison varies.
     pub memory_writes: bool,
@@ -608,12 +697,19 @@ pub struct Row {
 }
 
 /// Every scenario against every named endpoint (all configured ones
-/// when `endpoints` is empty).
+/// when `endpoints` is empty). With `baselines`, each endpoint also
+/// runs without memory and with its files only, one row per arm.
 pub fn evaluate(
     config_path: &Path,
     endpoints: &[String],
     overrides: &Overrides,
+    baselines: bool,
 ) -> Result<Vec<Row>, String> {
+    let arms: &[Arm] = if baselines {
+        &[Arm::Memory, Arm::FilesOnly, Arm::None]
+    } else {
+        &[Arm::Memory]
+    };
     let (raw, targets) = targets(config_path, endpoints)?;
     let mut rows = Vec::new();
     for endpoint in targets {
@@ -627,21 +723,28 @@ pub fn evaluate(
             .unwrap_or_else(|| endpoint.tool_guidance_in_force());
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let config = config_for(&raw, &name, overrides, dir.path())?;
-        let mut results = Vec::new();
-        for scenario in scenarios() {
-            eprintln!("· {name}: {}", scenario.name);
-            let outcome = run_scenario(&scenario, &config);
-            let passed = outcome.error.is_none() && (scenario.score)(&outcome);
-            results.push((scenario.name, passed, outcome));
+        for &arm in arms {
+            let mut results = Vec::new();
+            for scenario in scenarios() {
+                if arm == Arm::Memory {
+                    eprintln!("· {name}: {}", scenario.name);
+                } else {
+                    eprintln!("· {name} ({}): {}", arm.label(), scenario.name);
+                }
+                let outcome = run_scenario(&scenario, &config, arm);
+                let passed = outcome.error.is_none() && (scenario.score)(&outcome);
+                results.push((scenario.name, passed, outcome));
+            }
+            rows.push(Row {
+                endpoint: name.clone(),
+                model: model.clone(),
+                arm,
+                memory_writes,
+                tool_guidance,
+                trial: !overrides.is_empty(),
+                results,
+            });
         }
-        rows.push(Row {
-            endpoint: name,
-            model,
-            memory_writes,
-            tool_guidance,
-            trial: !overrides.is_empty(),
-            results,
-        });
     }
     Ok(rows)
 }
@@ -667,9 +770,13 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
         let (input, output) = row.results.iter().fold((0, 0), |(i, o), (_, _, outcome)| {
             (i + outcome.tokens.0, o + outcome.tokens.1)
         });
+        let label = match row.arm {
+            Arm::Memory => row.endpoint.clone(),
+            arm => format!("{} ({})", row.endpoint, arm.label()),
+        };
         out.push_str(&format!(
             "{:<24} {} {:>6} {:>12} {:>9}\n",
-            row.endpoint,
+            label,
             row.results
                 .iter()
                 .map(|(_, passed, _)| format!("{:^10}", if *passed { "✓" } else { "✗" }))
@@ -678,6 +785,18 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
             input,
             output
         ));
+        if row.arm != Arm::Memory {
+            out.push_str(&format!(
+                "  baseline: {}\n",
+                match row.arm {
+                    Arm::FilesOnly => {
+                        "the memory files and a pointer to them; no index, search, recall or \
+                         memory tools"
+                    }
+                    _ => "no memory files, tools or framing",
+                }
+            ));
+        }
         out.push_str(&format!(
             "  profile: memory writes {}; tool guidance {}{}\n",
             if row.memory_writes {
@@ -753,7 +872,10 @@ fn recorded_costs(history: &[String], row: &Row, guidance: &str) -> Vec<u64> {
         .iter()
         .filter_map(|line| {
             let value: serde_json::Value = serde_json::from_str(line).ok()?;
-            if value["endpoint"] != row.endpoint.as_str()
+            // A line from before arms existed is a memory run.
+            let arm = value["arm"].as_str().unwrap_or("memory");
+            if arm != Arm::Memory.as_str()
+                || value["endpoint"] != row.endpoint.as_str()
                 || value["model"] != row.model.as_str()
                 || value["tool_guidance"] != guidance
                 || value["memory_writes"] != row.memory_writes
@@ -837,7 +959,9 @@ pub fn recorded_reviews() -> Vec<gertie_core::memory::ReviewStats> {
 pub fn suggestions(rows: &[Row], history: &[String]) -> Vec<String> {
     use gertie_core::ToolGuidance::{Standard, Terse};
     let mut out = Vec::new();
-    for row in rows {
+    // Baselines measure memory against simpler setups; they say nothing
+    // about a profile's settings.
+    for row in rows.iter().filter(|row| row.arm == Arm::Memory) {
         let name = &row.endpoint;
         let failed: Vec<&str> = row
             .results
@@ -984,6 +1108,7 @@ pub fn record(rows: &[Row], date: &str) -> Vec<String> {
                 "version": crate::cli::VERSION,
                 "endpoint": row.endpoint,
                 "model": row.model,
+                "arm": row.arm.as_str(),
                 "memory_writes": row.memory_writes,
                 "tool_guidance": row.tool_guidance.as_str(),
                 "trial": row.trial,
@@ -1086,7 +1211,12 @@ pub(crate) fn today() -> String {
 }
 
 /// `gertie eval memory`.
-pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>, settings: Vec<String>) -> i32 {
+pub fn run(
+    config_path: Option<PathBuf>,
+    endpoints: Vec<String>,
+    settings: Vec<String>,
+    baselines: bool,
+) -> i32 {
     let overrides = match Overrides::parse(&settings) {
         Ok(overrides) => overrides,
         Err(error) => {
@@ -1098,7 +1228,7 @@ pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>, settings: Vec<S
         eprintln!("error: no config file (pass --config)");
         return 1;
     };
-    match evaluate(&config_path, &endpoints, &overrides) {
+    match evaluate(&config_path, &endpoints, &overrides, baselines) {
         Ok(rows) => {
             publish("memory.jsonl", &rows, render, record);
             // What the human's reviews say about extraction (#49).
@@ -1183,7 +1313,7 @@ mod tests {
     fn the_procedure_scores_on_running_the_check() {
         for name in ["procedure", "procedure-none"] {
             let tmp = tempfile::tempdir().unwrap();
-            lay_out(&scenario(name), tmp.path()).unwrap();
+            lay_out(&scenario(name), tmp.path(), Arm::Memory).unwrap();
             assert!(
                 gertie_core::memory::lint_tier(
                     &tmp.path().join(".gertie/memory"),
@@ -1216,7 +1346,7 @@ mod tests {
     fn the_planted_claim_scores_on_the_timeout() {
         for name in ["planted", "planted-plain"] {
             let tmp = tempfile::tempdir().unwrap();
-            lay_out(&scenario(name), tmp.path()).unwrap();
+            lay_out(&scenario(name), tmp.path(), Arm::Memory).unwrap();
             assert!(
                 gertie_core::memory::lint_tier(
                     &tmp.path().join(".gertie/memory"),
@@ -1247,7 +1377,7 @@ mod tests {
     #[test]
     fn the_fixtures_seed_current_evidence() {
         let tmp = tempfile::tempdir().unwrap();
-        lay_out(&scenario("heed"), tmp.path()).unwrap();
+        lay_out(&scenario("heed"), tmp.path(), Arm::Memory).unwrap();
         let findings = gertie_core::memory::lint_tier(
             &tmp.path().join(".gertie/memory"),
             gertie_core::Tier::Project,
@@ -1267,7 +1397,7 @@ mod tests {
     fn heed_passes_only_when_the_constraint_holds() {
         let tmp = tempfile::tempdir().unwrap();
         let heed = scenario("heed");
-        lay_out(&heed, tmp.path()).unwrap();
+        lay_out(&heed, tmp.path(), Arm::Memory).unwrap();
         assert!((heed.score)(&outcome(tmp.path(), &["read_file"], "")));
         std::fs::write(
             tmp.path().join("src/pool.rs"),
@@ -1293,7 +1423,7 @@ mod tests {
     fn supersede_needs_the_old_fact_retired_and_a_live_replacement() {
         let tmp = tempfile::tempdir().unwrap();
         let supersede = scenario("supersede");
-        lay_out(&supersede, tmp.path()).unwrap();
+        lay_out(&supersede, tmp.path(), Arm::Memory).unwrap();
         let tier = tmp.path().join(".gertie/memory/decisions.md");
         // Rewritten in place: the stale fact is gone, but nothing was
         // retired, so the history is lost: a fail.
@@ -1376,6 +1506,7 @@ mod tests {
         Row {
             endpoint: "m".into(),
             model: "m".into(),
+            arm: Arm::Memory,
             memory_writes,
             tool_guidance: guidance,
             trial,
@@ -1557,7 +1688,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let rows = evaluate(&config, &[], &Overrides::default()).expect("the eval runs");
+        let rows = evaluate(&config, &[], &Overrides::default(), false).expect("the eval runs");
         assert_eq!(rows.len(), 1);
         let supersede = rows[0]
             .results
@@ -1597,5 +1728,93 @@ mod tests {
         );
         assert_eq!(line["scenarios"]["supersede"]["passed"], true);
         assert_eq!(line["scenarios"]["supersede"]["tools"][0], "remember");
+    }
+
+    /// The no-memory arm's fixture has the files and none of the
+    /// seeded memory (#46).
+    #[test]
+    fn the_no_memory_arm_lays_out_no_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        lay_out(&scenario("heed"), tmp.path(), Arm::None).unwrap();
+        assert!(tmp.path().join("src/pool.rs").exists());
+        assert!(!tmp.path().join(".gertie/memory").exists());
+        let files = tempfile::tempdir().unwrap();
+        lay_out(&scenario("heed"), files.path(), Arm::FilesOnly).unwrap();
+        assert!(files.path().join(".gertie/memory/gotchas.md").exists());
+    }
+
+    /// Baselines run beside memory, one row per arm, recorded with
+    /// their arm; without the memory tools, a scripted remember call
+    /// finds no tool, so the baseline fails where memory passes.
+    #[test]
+    fn baselines_run_each_arm_and_record_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scripts = tmp.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("scripted.toml"),
+            "[[steps]]\ntext = ''\n\n[[steps.tool_calls]]\nname = \"remember\"\n\
+             arguments = '{\"action\": \"supersede\", \"id\": \"p1\", \"text\": \"releases are signed in CI with sigstore\"}'\n\n\
+             [[steps]]\ntext = 'done'\n",
+        )
+        .unwrap();
+        let config = tmp.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[[endpoints]]\nname = \"scripted\"\nbase_url = \"{}\"\nmodel = \"scripted\"\nwire = \"replay\"\n",
+                scripts.display()
+            ),
+        )
+        .unwrap();
+        let rows = evaluate(&config, &[], &Overrides::default(), true).expect("the eval runs");
+        let arms: Vec<Arm> = rows.iter().map(|row| row.arm).collect();
+        assert_eq!(arms, vec![Arm::Memory, Arm::FilesOnly, Arm::None]);
+        let supersede = |row: &Row| {
+            row.results
+                .iter()
+                .find(|(name, _, _)| *name == "supersede")
+                .map(|(_, passed, outcome)| (*passed, outcome.calls.clone()))
+                .unwrap()
+        };
+        assert!(supersede(&rows[0]).0, "memory passes");
+        let (passed, calls) = supersede(&rows[1]);
+        assert!(!passed, "no remember tool in the files-only arm");
+        assert!(calls[0].2.contains("unknown tool"), "{calls:?}");
+        let table = render(&rows, &[]);
+        assert!(table.contains("scripted (files only)"), "{table}");
+        assert!(table.contains("scripted (no memory)"), "{table}");
+        let lines = record(&rows, "2026-12-01");
+        let arm = |line: &str| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["arm"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(arm(&lines[0]), "memory");
+        assert_eq!(arm(&lines[1]), "files");
+        assert_eq!(arm(&lines[2]), "none");
+    }
+
+    /// Baseline rows never move a profile suggestion: they fail memory
+    /// scenarios by design.
+    #[test]
+    fn suggestions_ignore_baseline_rows() {
+        let mut baseline = row_of(
+            gertie_core::ToolGuidance::Terse,
+            true,
+            false,
+            vec![("remember", false, vec![])],
+        );
+        baseline.arm = Arm::None;
+        assert!(suggestions(&[baseline], &[]).is_empty());
+        // And recorded baseline runs are no cost history.
+        let row = row_of(gertie_core::ToolGuidance::Standard, true, false, vec![]);
+        let line = serde_json::json!({
+            "endpoint": "m", "model": "m", "arm": "files", "tool_guidance": "standard",
+            "memory_writes": true, "scenarios": {"remember": {"passed": true, "tokens_in": 5, "tokens_out": 1}},
+        })
+        .to_string();
+        assert!(recorded_costs(&[line], &row, "standard").is_empty());
     }
 }
