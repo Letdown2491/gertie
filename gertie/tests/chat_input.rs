@@ -2826,6 +2826,106 @@ fn the_rail_opens_a_projects_chats_and_one_click_opens_a_chat() {
     );
 }
 
+/// The live rail (#105): a chat that finished unseen shows at the top
+/// of the rail, from any project, and one click opens it; once open it
+/// stays there as the chat you're in. A quiet chat you're not in has no
+/// mark.
+#[test]
+fn the_rail_shows_live_chats_and_one_click_opens_one() {
+    let (store, _) = project_store();
+    store
+        .set_store_flag("sidebar_expanded", false)
+        .expect("rail");
+    let mut fixture = fixture_with_store(store.clone());
+    let view = fixture.view.clone();
+    fixture.act(|_window, cx| {
+        view.upgrade().expect("view alive").update(cx, |chat, _| {
+            chat.set_session_marks(
+                [(gertie_core::SessionId(2), gertie::chat::SessionMark::Unseen)]
+                    .into_iter()
+                    .collect(),
+            );
+        });
+    });
+    assert_eq!(
+        shown(&mut fixture, &["rail-live-2", "rail-live-1"]),
+        vec![true, false],
+        "the unseen chat is live, the quiet one isn't"
+    );
+    fixture.act(|window, cx| window.click("rail-live-2", cx));
+    pump(&mut fixture, 10);
+    let open = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .session_id()
+    });
+    assert_eq!(open, Some(gertie_core::SessionId(2)), "one click opens it");
+    assert_eq!(
+        shown(&mut fixture, &["rail-live-2"]),
+        vec![true],
+        "the chat you're in stays on the rail"
+    );
+}
+
+/// The header shrinks while you read (#105): scrolled up into a long
+/// conversation it is one slim row with a way back; back at the
+/// bottom it is whole again.
+#[test]
+fn the_header_slims_while_reading_back_and_returns_at_the_bottom() {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("a long talk").expect("session");
+    for turn in 0..40 {
+        store
+            .append_message(
+                session,
+                None,
+                gertie_core::Role::User,
+                &format!("question {turn}"),
+            )
+            .expect("row");
+        store
+            .append_message(
+                session,
+                None,
+                gertie_core::Role::Assistant,
+                &format!("answer {turn}: {}", "words to fill the line. ".repeat(12)),
+            )
+            .expect("row");
+    }
+    let mut fixture = fixture_with_store(store.clone());
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 10);
+    let slim = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .header_slim_for_test()
+        })
+    };
+    assert!(!slim(&mut fixture), "at the bottom: the whole header");
+    assert_eq!(shown(&mut fixture, &["back-to-now"]), vec![false]);
+    let view = fixture.view.clone();
+    fixture.act(|_window, cx| {
+        view.upgrade().expect("view alive").update(cx, |chat, cx| {
+            chat.scroll_transcript_to_top_for_test();
+            cx.notify();
+        });
+    });
+    pump(&mut fixture, 5);
+    assert!(slim(&mut fixture), "read back: the slim row");
+    assert_eq!(shown(&mut fixture, &["back-to-now"]), vec![true]);
+    fixture.act(|window, cx| window.click("back-to-now", cx));
+    pump(&mut fixture, 5);
+    assert!(!slim(&mut fixture), "back to now: whole again");
+    assert_eq!(shown(&mut fixture, &["back-to-now"]), vec![false]);
+}
+
 /// A question waiting in another open chat shows under its row in the
 /// rail popover and is answered there: the answer goes to the window,
 /// which applies it on the owning chat's own card. An approval only

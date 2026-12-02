@@ -494,6 +494,9 @@ pub struct ChatView {
     /// The log was following a running turn at the last draw, so the
     /// turn's end follows it once more (#101).
     pub(crate) log_was_running: bool,
+    /// Scrolled up into the conversation: the header is its slim row
+    /// (#105).
+    pub(crate) header_slim: bool,
     /// Steps whose card the user opened from the running list.
     pub(crate) live_open: std::collections::HashSet<usize>,
     pending_memory_apply: std::collections::HashMap<
@@ -1192,6 +1195,7 @@ impl ChatView {
             writing: Vec::new(),
             live_seen: 0,
             log_was_running: false,
+            header_slim: false,
             live_open: std::collections::HashSet::new(),
             pending_memory_apply: std::collections::HashMap::new(),
             pending_mode_confirm: None,
@@ -6221,6 +6225,7 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_header_slim();
         // Owned copy: the overlay below reads it after the mutable
         // cx borrows begin.
         let theme = cx.theme().clone();
@@ -6388,6 +6393,7 @@ impl Render for ChatView {
                                 // flex sizing; the list fills it.
                                 div()
                                     .id("transcript-area")
+                                    .relative()
                                     .flex_1()
                                     .min_h_0()
                                     .key_context("Transcript")
@@ -6409,7 +6415,8 @@ impl Render for ChatView {
                                         .overflow_hidden()
                                         .pt_4()
                                         .pb_4(),
-                                    ),
+                                    )
+                                    .children(self.render_back_to_now(cx)),
                             )
                             // Empty state: the transcript is quiet until
                             // it isn't, say so, quietly. The state says
