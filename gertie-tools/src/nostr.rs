@@ -132,6 +132,43 @@ pub struct Nostr {
     inner: Arc<Inner>,
 }
 
+/// How Gertie introduces itself to the signer (NIP-46).
+const APP_NAME: &str = "Gertie";
+const APP_URL: &str = "https://github.com/Letdown2491/gertie";
+const APP_IMAGE: &str =
+    "https://raw.githubusercontent.com/Letdown2491/gertie/main/assets/gertie-512.png";
+/// What Gertie asks the signer for up front: its key, and signing
+/// notes (1), reposts (6) and reactions (7). Anything else the signer
+/// can ask about when it comes.
+const APP_PERMS: &str = "get_public_key,sign_event:1,sign_event:6,sign_event:7";
+
+/// The pairing link in today's NIP-46 form: `name`, `url`, `image` and
+/// `perms` as their own parameters, which is what signers read. The
+/// crate writes only the older `metadata={...}` form, which leaves a
+/// spec signer calling Gertie "a client"; that stays too, for signers
+/// that only know it.
+fn pairing_link(uri: &NostrConnectUri) -> String {
+    let link = uri.to_string();
+    let encode = |value: &str| {
+        value
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (byte as char).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect::<String>()
+    };
+    format!(
+        "{link}&name={}&url={}&image={}&perms={}",
+        encode(APP_NAME),
+        encode(APP_URL),
+        encode(APP_IMAGE),
+        encode(APP_PERMS)
+    )
+}
+
 /// The app's one login, shared by every tab and the settings page.
 static INSTALLED: OnceLock<Nostr> = OnceLock::new();
 
@@ -251,8 +288,8 @@ impl Nostr {
         let relay = RelayUrl::parse(&self.inner.config.pairing_relay)
             .map_err(|error| format!("the pairing relay isn't a relay address: {error}"))?;
         let keys = Keys::generate();
-        let uri = NostrConnectUri::client(keys.public_key(), [relay], "Gertie");
-        let link = uri.to_string();
+        let uri = NostrConnectUri::client(keys.public_key(), [relay], APP_NAME);
+        let link = pairing_link(&uri);
         let connect = NostrConnect::new(uri, keys.clone(), PAIRING_WAIT, None)
             .map_err(|error| error.to_string())?;
         let attempt = self.next_attempt();
@@ -1058,6 +1095,28 @@ mod tests {
         let found = search.unwrap_or_default().matches("note1").count();
         println!("search found {found} notes");
         assert!(found >= 1, "a search relay answered");
+    }
+
+    /// A signer names Gertie from the link's own parameters, and the
+    /// link still parses as the crate's own.
+    #[test]
+    fn the_pairing_link_names_gertie() {
+        let keys = Keys::generate();
+        let relay = RelayUrl::parse(DEFAULT_PAIRING_RELAY).unwrap();
+        let uri = NostrConnectUri::client(keys.public_key(), [relay], APP_NAME);
+        let link = pairing_link(&uri);
+        assert!(link.contains("&name=Gertie"), "{link}");
+        assert!(
+            link.contains("&url=https%3A%2F%2Fgithub.com%2FLetdown2491%2Fgertie"),
+            "{link}"
+        );
+        assert!(link.contains("&image=https%3A%2F%2F"), "{link}");
+        assert!(
+            link.contains("&perms=get_public_key%2Csign_event%3A1"),
+            "{link}"
+        );
+        assert!(link.contains("&secret="), "{link}");
+        assert_eq!(NostrConnectUri::parse(&link).unwrap(), uri);
     }
 
     #[test]
