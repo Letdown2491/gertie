@@ -491,6 +491,9 @@ pub struct ChatView {
     /// The running list's length at the last draw, for following its
     /// bottom (#101).
     pub(crate) live_seen: usize,
+    /// The log was following a running turn at the last draw, so the
+    /// turn's end follows it once more (#101).
+    pub(crate) log_was_running: bool,
     /// Steps whose card the user opened from the running list.
     pub(crate) live_open: std::collections::HashSet<usize>,
     pending_memory_apply: std::collections::HashMap<
@@ -1188,6 +1191,7 @@ impl ChatView {
             proposal_edit: false,
             writing: Vec::new(),
             live_seen: 0,
+            log_was_running: false,
             live_open: std::collections::HashSet::new(),
             pending_memory_apply: std::collections::HashMap::new(),
             pending_mode_confirm: None,
@@ -6403,7 +6407,7 @@ impl Render for ChatView {
                                         })
                                         .h_full()
                                         .overflow_hidden()
-                                        .pt_3()
+                                        .pt_4()
                                         .pb_4(),
                                     ),
                             )

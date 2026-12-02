@@ -443,16 +443,20 @@ impl ChatView {
         let total: usize = log.iter().map(|turn| turn.lines.len() + 1).sum();
         // While a turn runs, follow the bottom as lines are added,
         // unless the user has scrolled up to read.
-        if live.running {
-            let at_bottom = {
-                let offset = self.work_scroll.offset().y;
-                let max = self.work_scroll.max_offset().y;
-                offset <= -max + px(24.)
-            };
-            if total != self.live_seen && at_bottom {
-                self.work_scroll.scroll_to_bottom();
-            }
+        let at_bottom = {
+            let offset = self.work_scroll.offset().y;
+            let max = self.work_scroll.max_offset().y;
+            offset <= -max + px(24.)
+        };
+        if live.running && total != self.live_seen && at_bottom {
+            self.work_scroll.scroll_to_bottom();
         }
+        // The turn just ended: its summary and its actions join the
+        // bottom, so follow once more, or they sit below the fold.
+        if !live.running && self.log_was_running && at_bottom {
+            self.work_scroll.scroll_to_bottom();
+        }
+        self.log_was_running = live.running;
         self.live_seen = total;
         // A mark in the words asked for a step: open its card.
         let wanted_call = self.scroll_to_call.take();
