@@ -192,6 +192,9 @@ async fn fall_back(
                         message: format!("rate limited: {message}"),
                     });
                 }
+                Err(Terminal::Overflow { message, .. }) => {
+                    let _ = sender.send(Event::Error { message });
+                }
             }
             return;
         }
@@ -209,6 +212,13 @@ async fn fall_back(
                 let _ = sender.send(Event::Limited {
                     message: format!("rate limited: {message}"),
                 });
+                return;
+            }
+            // Too big for this endpoint's model: the loop shrinks the
+            // request and asks this endpoint again, rather than a
+            // fallback quietly changing the model (#67).
+            Err(Terminal::Overflow { message, limit }) => {
+                let _ = sender.send(Event::Overflow { message, limit });
                 return;
             }
         }
@@ -239,6 +249,10 @@ async fn with_retries(
             Outcome::Fatal(message) => return Err(Terminal::Error(message)),
             Outcome::Transient(message) => (message, false),
             Outcome::Limited(message) => (message, true),
+            // Asking again unchanged can only overflow again.
+            Outcome::Overflow { message, limit } => {
+                return Err(Terminal::Overflow { message, limit });
+            }
         };
         if tries >= crate::MAX_ATTEMPTS {
             let message = format!("{message} (after {tries} attempts)");

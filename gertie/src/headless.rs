@@ -370,6 +370,9 @@ pub(crate) fn pump(
                 LoopEvent::Compacted { kept, total } => {
                     eprintln!("· context compacted, {kept} of {total} messages kept");
                 }
+                LoopEvent::Overflowed { .. } => {
+                    eprintln!("· the request was too big for this model: compacted, asking again");
+                }
                 // One-shot prompt mode cannot steer, no stdin to speak
                 // of, so the event cannot fire; the arm is completeness.
                 LoopEvent::Steered { .. } => {}

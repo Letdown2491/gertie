@@ -87,6 +87,7 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 pub mod anthropic;
 mod envelope;
+mod overflow;
 pub mod replay;
 
 pub use anthropic::Anthropic;
@@ -173,6 +174,10 @@ pub(crate) enum Outcome {
     /// Limited, not Error: the turn ends with a Resume affordance, not
     /// a failure report.
     Limited(String),
+    /// The request was too big for the model's context window (#67).
+    /// Never retried as is and never sent to a fallback: the loop
+    /// shrinks the history and asks again.
+    Overflow { message: String, limit: Option<u64> },
 }
 
 /// Why the retry policy gave up. The distinction is the UI's: an error
@@ -181,6 +186,19 @@ pub(crate) enum Outcome {
 pub(crate) enum Terminal {
     Error(String),
     Limited(String),
+    Overflow { message: String, limit: Option<u64> },
+}
+
+/// An unsuccessful response's outcome when it is not auth, a limit or
+/// a server error: an overflow when the body says so (#67), else fatal.
+pub(crate) fn client_error(status: reqwest::StatusCode, detail: &str) -> Outcome {
+    match overflow::detect(detail) {
+        Some((message, limit)) => Outcome::Overflow { message, limit },
+        None => Outcome::Fatal(format!(
+            "{status}: {}",
+            gertie_core::text::prefix_chars(detail, 200)
+        )),
+    }
 }
 
 /// One partially accumulated tool call: OpenAI-compatible servers stream a
@@ -279,10 +297,7 @@ impl RequestScoped {
         }
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
-            return Outcome::Fatal(format!(
-                "{status}: {}",
-                gertie_core::text::prefix_chars(&detail, 200)
-            ));
+            return client_error(status, &detail);
         }
 
         parse_sse(response.bytes_stream(), sender).await
@@ -332,6 +347,14 @@ async fn parse_sse(
             let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
                 continue;
             };
+            // An overflow reported in the stream, before any reply:
+            // the loop can shrink and ask again (#67).
+            if !produced
+                && value.get("error").is_some()
+                && let Some((message, limit)) = overflow::detect(payload)
+            {
+                return Outcome::Overflow { message, limit };
+            }
             if let Some(message) = value.get("error").and_then(|error| error.get("message")) {
                 let _ = sender.send(Event::Error {
                     message: message.as_str().unwrap_or("unknown error").to_string(),
@@ -1447,5 +1470,79 @@ mod tests {
         assert!(events.contains(&Event::CutOff {
             reason: gertie_core::CutOff::Other("content filter".into())
         }));
+    }
+
+    // A request too big for the model (#67).
+
+    const OVERFLOW_400: &str = r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 9013 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
+
+    /// An overflow is the stream's one event, and the fallback endpoint
+    /// is never asked: it would quietly change the model.
+    #[test]
+    fn an_overflow_is_reported_and_never_sent_to_a_fallback() {
+        let too_big = FakeServer::with_status("400 Bad Request", OVERFLOW_400);
+        let fallback = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from the fallback\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::with_endpoints(vec![
+            too_big.endpoint(Wire::OpenAI),
+            fallback.endpoint(Wire::OpenAI),
+        ])
+        .unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Overflow {
+                    limit: Some(8192),
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// Any other 400 is fatal for the endpoint as before, and the
+    /// fallback answers.
+    #[test]
+    fn an_unrelated_400_still_falls_back() {
+        let bad = FakeServer::with_status(
+            "400 Bad Request",
+            r#"{"error":{"message":"Invalid value for 'temperature'","code":"invalid_value"}}"#,
+        );
+        let good = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::with_endpoints(vec![
+            bad.endpoint(Wire::OpenAI),
+            good.endpoint(Wire::OpenAI),
+        ])
+        .unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert_eq!(
+            events,
+            vec![Event::Token { delta: "hi".into() }, Event::Done]
+        );
+    }
+
+    /// Some servers report the overflow inside a 200 stream.
+    #[test]
+    fn an_overflow_inside_the_stream_is_recognized() {
+        let server = FakeServer::start(&format!("data: {OVERFLOW_400}\n\n"));
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Overflow {
+                    limit: Some(8192),
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
     }
 }

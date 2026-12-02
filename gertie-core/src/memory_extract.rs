@@ -334,6 +334,9 @@ pub async fn run_extraction(
             // A cut-off extraction is half a JSON document: nothing in
             // it can be trusted to parse, or to be the whole proposal.
             Event::CutOff { reason } => return Err(reason.describe()),
+            Event::Overflow { message, .. } => {
+                return Err(format!("the session is too big for the model: {message}"));
+            }
             Event::Done => break,
             _ => {}
         }
