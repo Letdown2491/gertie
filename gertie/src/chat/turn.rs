@@ -47,11 +47,13 @@ impl ChatView {
         let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let repo_map = self.repo_map_for_turn();
+        let resume_calls = std::mem::take(&mut self.resume_calls);
         let stream = run_turn(TurnSpec {
             provider,
             tools: self.tools.clone(),
             history: self.history.clone(),
             user_message: user_text,
+            resume_calls,
             user_attachments,
             max_tool_rounds: self.max_tool_rounds,
             grace_rounds: self.grace_rounds,
@@ -165,8 +167,8 @@ impl ChatView {
                     LoopEvent::ToolCallStarted { call } => {
                         let _ = this.update(cx, |this, cx| this.on_tool_started(call, cx));
                     }
-                    LoopEvent::ToolsCalled { .. } => {
-                        let _ = this.update(cx, |this, cx| this.on_tools_called(cx));
+                    LoopEvent::ToolsCalled { calls } => {
+                        let _ = this.update(cx, |this, cx| this.on_tools_called(calls, cx));
                     }
                     LoopEvent::ToolResult {
                         call_id,
@@ -275,6 +277,9 @@ impl ChatView {
                 this.flush_stream(cx);
                 this.streaming = false;
                 this.stop_tx = None;
+                // The turn ended while the app was up: no round is
+                // left to resume (#58).
+                this.close_open_round();
                 this.streaming_assistant = None;
                 // The run's clock closes here. A queued follow-up
                 // reopens it (accumulated); a plain completion leaves
@@ -397,7 +402,13 @@ impl ChatView {
     /// has its assistant row; one that wrote none gets an empty row
     /// in the store (no transcript bubble), so its results answer an
     /// assistant on reload instead of dropping out of the history.
-    pub(crate) fn on_tools_called(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn on_tools_called(&mut self, calls: Vec<ToolCall>, cx: &mut Context<Self>) {
+        // The round is on record before any of its calls run (#58).
+        self.open_round = Some(gertie_core::OpenRound {
+            calls,
+            fingerprints: Vec::new(),
+        });
+        self.save_open_round();
         self.flush_stream(cx);
         if self.streaming_assistant.is_some() {
             return;
@@ -456,6 +467,19 @@ impl ChatView {
     /// and the write's before-content is captured now, the file
     /// untouched, so the review diff is the real change.
     pub(crate) fn on_tool_requested(&mut self, id: u64, call: ToolCall, cx: &mut Context<Self>) {
+        // What the call's file looks like as its card is shown, kept
+        // with the round: a reopen compares against it (#58). A
+        // resumed card keeps the fingerprint from before the quit.
+        if let Some(round) = self.open_round.as_mut()
+            && !round
+                .fingerprints
+                .iter()
+                .any(|(known, _)| *known == call.id)
+            && let Some(print) = gertie_core::target_fingerprint(&call, &self.workspace_root)
+        {
+            round.fingerprints.push((call.id.clone(), print));
+            self.save_open_round();
+        }
         let label = crate::tools_ui::action_label(&call.name, &call.arguments, true);
         if call.name == "ask_user" {
             // The ask's card is the question itself; "waiting on you"
@@ -832,6 +856,65 @@ impl ChatView {
         self.snoozed = None;
         let _ = self.store.set_session_limited(session_id, false);
         self.sessions = self.store.list_sessions().unwrap_or_default();
+        self.drive_turn(None, Vec::new(), cx);
+    }
+
+    fn save_open_round(&self) {
+        if let (Some(session_id), Some(round)) = (self.session_id, &self.open_round) {
+            let _ = self.store.save_open_round(session_id, round);
+        }
+    }
+
+    fn close_open_round(&mut self) {
+        self.open_round = None;
+        self.stale_calls.clear();
+        if let Some(session_id) = self.session_id {
+            let _ = self.store.clear_open_round(session_id);
+        }
+    }
+
+    /// A chat opened with a round its last turn never finished (#58):
+    /// the app closed while a card waited, or mid-call. The turn picks
+    /// up from that round: its unanswered calls run first, each that
+    /// asks showing its card again, then the model continues. A card
+    /// whose file changed meanwhile says so.
+    pub(crate) fn resume_open_round(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+        if self.streaming || self.session_id != Some(session_id) {
+            return;
+        }
+        let Some(round) = self.store.open_round(session_id) else {
+            return;
+        };
+        let answered: std::collections::HashSet<String> = self
+            .history
+            .blocking_lock()
+            .iter()
+            .filter_map(|message| message.tool_call_id.clone())
+            .collect();
+        let calls = round.unanswered(&answered);
+        if calls.is_empty() {
+            // Every call had its answer: the turn ended after its
+            // last result, with nothing left to wait on.
+            let _ = self.store.clear_open_round(session_id);
+            return;
+        }
+        self.stale_calls = calls
+            .iter()
+            .filter(|call| {
+                round.fingerprints.iter().any(|(id, print)| {
+                    *id == call.id
+                        && gertie_core::target_fingerprint(call, &self.workspace_root).as_ref()
+                            != Some(print)
+                })
+            })
+            .map(|call| call.id.clone())
+            .collect();
+        self.open_round = Some(round);
+        self.resume_calls = calls;
+        self.push_notice(
+            "Picking up where this chat left off: Gertie closed while a step was waiting.",
+            cx,
+        );
         self.drive_turn(None, Vec::new(), cx);
     }
 

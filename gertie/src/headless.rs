@@ -187,6 +187,7 @@ pub(crate) fn drive_turn(
         tools: boot.tools.clone(),
         history,
         user_message: Some(prompt),
+        resume_calls: Vec::new(),
         snapshots: boot.snapshots.clone(),
         checkpoint_session: Some(session),
         workspace_root: Some(boot.workspace_root.clone()),

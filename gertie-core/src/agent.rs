@@ -573,6 +573,7 @@ impl AgentTool {
                 // Brief and guidance are model-authored; their
                 // hyphen lines are escaped so neither can forge the
                 // envelope around them.
+                resume_calls: Vec::new(),
                 user_message: Some(format!(
                     "{}\
                      A brief file has been written for you:\n\n---\n{}\n---\n\n\

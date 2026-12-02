@@ -624,7 +624,19 @@ impl ChatView {
         let face = match status {
             ToolStatus::Pending(_) => {
                 let reply = self.approval_replies.get(&index);
+                // A card back after a quit (#58) whose file changed
+                // while Gertie was closed: say so before the OK.
+                let stale = self.stale_calls.contains(&call.id).then(|| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().danger)
+                        .child(
+                            "This file changed after Gertie proposed this, while the app was \
+                             closed. Check the change still makes sense.",
+                        )
+                });
                 inner = inner
+                    .children(stale)
                     .child(
                         div()
                             .text_size(px(12.))

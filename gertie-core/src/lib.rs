@@ -25,7 +25,7 @@ pub mod tool;
 pub use agent::{AgentTool, AgentType, builtin_agent_types, sanitize_untrusted, worker_registry};
 pub use agent_loop::{
     DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LoopEvent, PermissionDecision, SharedHistory,
-    ToolRegistry, TurnSpec, close_unanswered_calls, run_turn,
+    ToolRegistry, TurnSpec, close_unanswered_calls, run_turn, target_fingerprint,
 };
 pub use directory_instructions::INSTRUCTIONS_CAP;
 pub use memory::{
@@ -362,6 +362,10 @@ impl SessionStore {
             ("tip_id", "INTEGER"),
             // The project the human filed the conversation under.
             ("project_id", "INTEGER"),
+            // The round in flight (#58): its calls, as JSON, while a
+            // turn runs them. Cleared when the turn ends; one that
+            // outlives the app is a round to resume on reopen.
+            ("open_round", "TEXT"),
         ] {
             if !session_columns.contains(&column.to_string()) {
                 connection.execute(
@@ -628,6 +632,48 @@ impl SessionStore {
             rusqlite::params![session_id.0 as i64, limited],
         )?;
         Ok(())
+    }
+
+    /// Records the round a turn is running (#58), replacing any before
+    /// it. Written when the model's calls arrive and again as each card
+    /// is shown, so a quit or a crash leaves it behind.
+    pub fn save_open_round(
+        &self,
+        session_id: SessionId,
+        round: &OpenRound,
+    ) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE sessions SET open_round = ?2 WHERE id = ?1",
+            rusqlite::params![session_id.0 as i64, round.to_json()],
+        )?;
+        Ok(())
+    }
+
+    /// The turn ended (done, stopped, errored, cut off): no round is
+    /// left to resume.
+    pub fn clear_open_round(&self, session_id: SessionId) -> Result<(), rusqlite::Error> {
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE sessions SET open_round = NULL WHERE id = ?1",
+            rusqlite::params![session_id.0 as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The round a turn left running when the app closed, if any. An
+    /// unreadable record reads as none: the session opens as it was.
+    pub fn open_round(&self, session_id: SessionId) -> Option<OpenRound> {
+        let connection = self.connection.lock().unwrap();
+        let text: Option<String> = connection
+            .query_row(
+                "SELECT open_round FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.0 as i64],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        OpenRound::from_json(&text?)
     }
 
     /// Persists a session's permission mode. Applies from the next
@@ -1569,6 +1615,81 @@ impl SessionStore {
                 .map_err(|error| format!("{}: {error}", path.display()))?;
         }
         Ok(messages.len())
+    }
+}
+
+/// A round of tool calls a turn is running (#58), kept with the session
+/// so that closing the app while a card waits leaves the round to
+/// resume, not a silent deny. `fingerprints` holds, per call id, what
+/// the call's target file looked like when its card was shown; a
+/// different fingerprint on reopen means the file changed meanwhile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenRound {
+    pub calls: Vec<request::ToolCall>,
+    pub fingerprints: Vec<(String, String)>,
+}
+
+impl OpenRound {
+    fn to_json(&self) -> String {
+        serde_json::json!({
+            "calls": self.calls.iter().map(|call| serde_json::json!({
+                "id": call.id,
+                "name": call.name,
+                "arguments": call.arguments,
+            })).collect::<Vec<_>>(),
+            "fingerprints": self.fingerprints.iter().map(|(id, print)| serde_json::json!({
+                "id": id,
+                "fingerprint": print,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    fn from_json(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let field = |item: &serde_json::Value, key: &str| {
+            item.get(key)
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        };
+        let calls = value
+            .get("calls")?
+            .as_array()?
+            .iter()
+            .map(|item| {
+                Some(request::ToolCall {
+                    id: field(item, "id")?,
+                    name: field(item, "name")?,
+                    arguments: field(item, "arguments")?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let fingerprints = value
+            .get("fingerprints")
+            .and_then(|list| list.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| Some((field(item, "id")?, field(item, "fingerprint")?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            calls,
+            fingerprints,
+        })
+    }
+
+    /// The calls still owed an answer, given the ids of the tool
+    /// results history already holds.
+    pub fn unanswered(
+        &self,
+        answered: &std::collections::HashSet<String>,
+    ) -> Vec<request::ToolCall> {
+        self.calls
+            .iter()
+            .filter(|call| !answered.contains(&call.id))
+            .cloned()
+            .collect()
     }
 }
 
@@ -2526,5 +2647,36 @@ mod tests {
         assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert_eq!(history[3], WireMessage::assistant("done"));
         let _ = assistant_2;
+    }
+
+    /// The round a turn is running survives the store being reopened
+    /// (the app closing), and a turn that ends clears it (#58).
+    #[test]
+    fn an_open_round_outlives_the_app_until_its_turn_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("store.db");
+        let call = |id: &str| request::ToolCall {
+            id: id.into(),
+            name: "write_file".into(),
+            arguments: r#"{"path": "a.md"}"#.into(),
+        };
+        let round = OpenRound {
+            calls: vec![call("r1"), call("w1")],
+            fingerprints: vec![("w1".into(), "abc".into())],
+        };
+        let session = {
+            let store = SessionStore::open(&path).unwrap();
+            let session = store.create_session("t").unwrap();
+            assert_eq!(store.open_round(session), None);
+            store.save_open_round(session, &round).unwrap();
+            session
+        };
+        let store = SessionStore::open(&path).unwrap();
+        let loaded = store.open_round(session).expect("survives a reopen");
+        assert_eq!(loaded, round);
+        let answered = std::collections::HashSet::from(["r1".to_string()]);
+        assert_eq!(loaded.unanswered(&answered), vec![call("w1")]);
+        store.clear_open_round(session).unwrap();
+        assert_eq!(store.open_round(session), None);
     }
 }
