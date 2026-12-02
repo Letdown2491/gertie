@@ -667,7 +667,7 @@ impl ChatView {
 
     /// A words mark was clicked: the work side shows that turn, opens if
     /// it was folded, scrolls to the card and lights it briefly.
-    pub(crate) fn reveal_card(&mut self, call: usize, number: usize, cx: &mut Context<Self>) {
+    pub fn reveal_card(&mut self, call: usize, number: usize, cx: &mut Context<Self>) {
         let (start, _) = self.span_around(call);
         self.scroll_to_call = Some(call);
         self.work_open = true;

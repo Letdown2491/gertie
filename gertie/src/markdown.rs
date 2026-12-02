@@ -16,6 +16,7 @@
 
 use std::ops::Range;
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, FontStyle, HighlightStyle, StyledText, UnderlineStyle, div, prelude::*, px,
@@ -652,6 +653,18 @@ impl ParseCache {
     /// turn index; a reload clears the cache, so identities may be
     /// reused after one).
     pub fn render(&mut self, key: u64, text: &str, cx: &App) -> AnyElement {
+        self.render_with(key, text, None, cx)
+    }
+
+    /// [`ParseCache::render`], ending the message with footnote
+    /// markers (#99).
+    pub fn render_with(
+        &mut self,
+        key: u64,
+        text: &str,
+        footnotes: Option<Footnotes>,
+        cx: &App,
+    ) -> AnyElement {
         if self.rows.len() > 1024 {
             // "Load earlier" reindexes every row; the bound keeps a
             // long-lived session's map honest without tuning.
@@ -665,7 +678,7 @@ impl ParseCache {
                 blocks
             }
         };
-        render_parsed(&blocks, cx)
+        render_parsed(&blocks, footnotes, cx)
     }
 
     /// A reload replaces every turn, no cached parse can survive it.
@@ -676,12 +689,29 @@ impl ParseCache {
 
 /// The element-building half of [`render`], over an already-parsed
 /// block list.
-fn render_parsed(blocks: &[Block], cx: &App) -> AnyElement {
-    let elements = blocks
+fn render_parsed(blocks: &[Block], footnotes: Option<Footnotes>, cx: &App) -> AnyElement {
+    let shown: Vec<&Block> = blocks
         .iter()
         .filter(|block| !matches!(block, Block::Paragraph(p) if p.trim().is_empty()))
-        .map(|block| render_block(block, cx))
-        .collect::<Vec<_>>();
+        .collect();
+    let mut elements = Vec::new();
+    let mut footnotes = footnotes;
+    for (at, block) in shown.iter().enumerate() {
+        // The footnotes end the last paragraph, inline with its words.
+        if at + 1 == shown.len()
+            && let Block::Paragraph(text) = block
+            && let Some(notes) = footnotes.take()
+        {
+            elements.push(paragraph_with_footnotes(text, notes, cx));
+            continue;
+        }
+        elements.push(render_block(block, cx));
+    }
+    // A message ending in a list, a table or code: the markers follow
+    // it on a line of their own.
+    if let Some(notes) = footnotes {
+        elements.push(paragraph_with_footnotes("", notes, cx));
+    }
     if elements.is_empty() {
         div().into_any_element()
     } else {
@@ -822,60 +852,149 @@ fn render_table(header: &[String], rows: &[Vec<String>], cx: &App) -> AnyElement
     table.into_any_element()
 }
 
+/// The highlight an inline span kind draws with.
+fn span_style(kind: SpanKind, cx: &App) -> Option<HighlightStyle> {
+    let theme = cx.theme();
+    match kind {
+        SpanKind::Plain => None,
+        SpanKind::Bold => Some(HighlightStyle {
+            font_weight: Some(gpui_kit::FontWeight::BOLD),
+            ..Default::default()
+        }),
+        SpanKind::Italic => Some(HighlightStyle {
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        }),
+        SpanKind::BoldItalic => Some(HighlightStyle {
+            font_weight: Some(gpui_kit::FontWeight::BOLD),
+            font_style: Some(FontStyle::Italic),
+            ..Default::default()
+        }),
+        // Inline code keeps the surrounding font (HighlightStyle
+        // can't swap families) but gets a chip: tinted background,
+        // plain foreground, the accent on muted pairs badly in
+        // the light theme (the word vanished into the chip).
+        SpanKind::Code => Some(HighlightStyle {
+            background_color: Some(theme.muted.opacity(0.6)),
+            color: Some(theme.foreground),
+            ..Default::default()
+        }),
+        SpanKind::Strike => Some(HighlightStyle {
+            strikethrough: Some(gpui_kit::StrikethroughStyle {
+                thickness: px(1.),
+                color: None,
+            }),
+            ..Default::default()
+        }),
+        SpanKind::Link => Some(HighlightStyle {
+            color: Some(theme.link),
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(theme.link),
+                wavy: false,
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+/// Footnote markers that end a message (#99): a step's number after
+/// the paragraph that announced it. A click reports the marker's place
+/// in `markers`; hovering one shows its tip.
+pub struct Footnotes {
+    pub id: gpui_kit::SharedString,
+    pub markers: Vec<Footnote>,
+    pub on_click: FootnoteClick,
+}
+
+/// What a click on a footnote does, given the marker's place.
+pub type FootnoteClick = std::rc::Rc<dyn Fn(usize, &mut gpui_kit::Window, &mut App)>;
+
+/// One marker: "①", or a range "①–⑥".
+pub struct Footnote {
+    pub label: String,
+    /// What the step was, in its work log line's words.
+    pub tip: String,
+    /// The step is still running.
+    pub live: bool,
+}
+
+/// A step's number as a footnote marker: circled up to 20.
+pub fn circled(number: usize) -> String {
+    match number {
+        1..=20 => char::from_u32(0x2460 + number as u32 - 1)
+            .map(String::from)
+            .unwrap_or_else(|| format!("({number})")),
+        _ => format!("({number})"),
+    }
+}
+
+/// A paragraph ending in footnote markers (#99), each clickable, each
+/// with its tip on hover. An empty paragraph is the markers alone.
+fn paragraph_with_footnotes(text: &str, notes: Footnotes, cx: &App) -> AnyElement {
+    let pal = crate::ink::palette(cx);
+    let (mut clean, spans) = if text.is_empty() {
+        (String::new(), Vec::new())
+    } else {
+        scan_inline(text)
+    };
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = spans
+        .into_iter()
+        .filter_map(|(range, kind)| span_style(kind, cx).map(|style| (range, style)))
+        .collect();
+    if !clean.is_empty() {
+        clean.push('\u{2009}');
+    }
+    let mut ranges = Vec::new();
+    let mut tips = Vec::new();
+    for marker in notes.markers {
+        let start = clean.len();
+        clean.push_str(&marker.label);
+        let range = start..clean.len();
+        highlights.push((
+            range.clone(),
+            HighlightStyle {
+                color: Some(if marker.live {
+                    pal.vermilion
+                } else {
+                    pal.text_muted
+                }),
+                font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        ));
+        ranges.push(range);
+        tips.push(marker.tip);
+    }
+    let on_click = notes.on_click;
+    let hovered = ranges.clone();
+    let text = gpui_kit::InteractiveText::new(
+        gpui_kit::SharedString::from(format!("{}-text", notes.id)),
+        StyledText::new(clean).with_highlights(highlights),
+    )
+    .on_click(ranges, move |marker, window, cx| {
+        on_click(marker, window, cx)
+    })
+    .tooltip(move |at, window, cx| {
+        let marker = hovered.iter().position(|range| range.contains(&at))?;
+        Some(Tooltip::new(tips[marker].clone()).build(window, cx))
+    });
+    // Its own element, so tests can find the footnoted paragraph.
+    gpui_kit::TestSupportExt::test_support(div().id(notes.id))
+        .child(text)
+        .into_any_element()
+}
+
 /// One line of prose with inline markers resolved, headings, list items,
 /// and tool-card labels all flow through here.
 pub fn inline_element(text: &str, cx: &App) -> AnyElement {
     if text.is_empty() {
         return div().into_any_element();
     }
-    let theme = cx.theme();
     let (clean, spans) = scan_inline(text);
     let highlights: Vec<(Range<usize>, HighlightStyle)> = spans
         .into_iter()
-        .filter_map(|(range, kind)| {
-            let style = match kind {
-                SpanKind::Plain => None,
-                SpanKind::Bold => Some(HighlightStyle {
-                    font_weight: Some(gpui_kit::FontWeight::BOLD),
-                    ..Default::default()
-                }),
-                SpanKind::Italic => Some(HighlightStyle {
-                    font_style: Some(FontStyle::Italic),
-                    ..Default::default()
-                }),
-                SpanKind::BoldItalic => Some(HighlightStyle {
-                    font_weight: Some(gpui_kit::FontWeight::BOLD),
-                    font_style: Some(FontStyle::Italic),
-                    ..Default::default()
-                }),
-                // Inline code keeps the surrounding font (HighlightStyle
-                // can't swap families) but gets a chip: tinted background,
-                // plain foreground, the accent on muted pairs badly in
-                // the light theme (the word vanished into the chip).
-                SpanKind::Code => Some(HighlightStyle {
-                    background_color: Some(theme.muted.opacity(0.6)),
-                    color: Some(theme.foreground),
-                    ..Default::default()
-                }),
-                SpanKind::Strike => Some(HighlightStyle {
-                    strikethrough: Some(gpui_kit::StrikethroughStyle {
-                        thickness: px(1.),
-                        color: None,
-                    }),
-                    ..Default::default()
-                }),
-                SpanKind::Link => Some(HighlightStyle {
-                    color: Some(theme.link),
-                    underline: Some(UnderlineStyle {
-                        thickness: px(1.),
-                        color: Some(theme.link),
-                        wavy: false,
-                    }),
-                    ..Default::default()
-                }),
-            };
-            style.map(|style| (range, style))
-        })
+        .filter_map(|(range, kind)| span_style(kind, cx).map(|style| (range, style)))
         .collect();
 
     if highlights.is_empty() {
@@ -918,6 +1037,15 @@ fn code_block(language: Option<&str>, body: &str, cx: &App) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+
+    /// #99: footnote markers are circled numbers to 20, bracketed past.
+    #[test]
+    fn step_numbers_become_footnote_markers() {
+        assert_eq!(super::circled(1), "①");
+        assert_eq!(super::circled(20), "⑳");
+        assert_eq!(super::circled(21), "(21)");
+    }
+
     use super::*;
 
     #[test]

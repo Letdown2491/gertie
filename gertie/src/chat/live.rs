@@ -54,12 +54,17 @@ pub(crate) struct LiveLine {
 }
 
 impl LiveLine {
-    /// The line as words, for tests and tooltips.
+    /// The line as words, for tests: its number, then [`Self::words`].
     pub fn text(&self) -> String {
         let number = self
             .number
             .map(|number| format!("{number}. "))
             .unwrap_or_default();
+        format!("{number}{}", self.words())
+    }
+
+    /// What the step was and how it ended, as its footnote's tip says.
+    pub fn words(&self) -> String {
         let ending = match &self.ending {
             Ending::Writing => " (being written)".to_string(),
             Ending::Next => " (next)".to_string(),
@@ -69,7 +74,7 @@ impl LiveLine {
             Ending::Done(summary) => format!(": {summary}"),
             Ending::Failed(summary) => format!(": failed, {summary}"),
         };
-        format!("{number}{}{ending}", self.label)
+        format!("{}{ending}", self.label)
     }
 }
 
@@ -713,6 +718,108 @@ impl ChatView {
             }
             _ => self.render_step_card(index, number, call, status, pal, cx),
         }
+    }
+}
+
+/// Four or more steps after one paragraph read as a range (#99).
+const FOOTNOTE_RANGE: usize = 4;
+
+impl ChatView {
+    /// The steps an assistant paragraph announced (#99), each with its
+    /// call's row, whether it is still running, and its footnote's tip:
+    /// its number and its work log line's words.
+    fn announced_steps(&self, index: usize) -> Vec<(usize, Option<usize>, bool, String)> {
+        let marks = self.marks_after(index);
+        if marks.is_empty() {
+            return Vec::new();
+        }
+        let (start, end) = self.span_around(index);
+        let view = WorkView {
+            start,
+            end,
+            shape: self.shape_of(start, end),
+            running: self.streaming && end == self.turns.len(),
+        };
+        let lines = self.live_lines(&view);
+        marks
+            .into_iter()
+            .map(|(number, live)| {
+                let words: Vec<String> = lines
+                    .iter()
+                    .filter(|line| line.number == Some(number))
+                    .map(LiveLine::words)
+                    .collect();
+                let call = view.shape.group(number).first().map(|item| item.index);
+                let tip = format!("{} {}", crate::markdown::circled(number), words.join("; "));
+                (number, call, live, tip)
+            })
+            .collect()
+    }
+
+    /// The footnotes that end an assistant paragraph (#99): the numbers
+    /// of the steps it announced, a range from four up, each with its
+    /// tip and a click that opens the step in the log. None when it
+    /// announced none.
+    pub(crate) fn footnotes_for(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::markdown::Footnotes> {
+        let steps = self.announced_steps(index);
+        let (first, last) = (steps.first()?, steps.last()?);
+        let (markers, targets) = if steps.len() >= FOOTNOTE_RANGE {
+            (
+                vec![crate::markdown::Footnote {
+                    label: format!(
+                        "{}–{}",
+                        crate::markdown::circled(first.0),
+                        crate::markdown::circled(last.0)
+                    ),
+                    tip: steps
+                        .iter()
+                        .map(|step| step.3.clone())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    live: steps.iter().any(|step| step.2),
+                }],
+                vec![(first.1, first.0)],
+            )
+        } else {
+            (
+                steps
+                    .iter()
+                    .map(|(number, _, live, tip)| crate::markdown::Footnote {
+                        label: crate::markdown::circled(*number),
+                        tip: tip.clone(),
+                        live: *live,
+                    })
+                    .collect(),
+                steps
+                    .iter()
+                    .map(|step| (step.1, step.0))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let entity = cx.entity().downgrade();
+        Some(crate::markdown::Footnotes {
+            id: SharedString::from(format!("footnotes-{index}")),
+            markers,
+            on_click: std::rc::Rc::new(move |marker, _window, cx| {
+                if let Some((Some(call), number)) = targets.get(marker).copied()
+                    && let Some(view) = entity.upgrade()
+                {
+                    view.update(cx, |this, cx| this.reveal_card(call, number, cx));
+                }
+            }),
+        })
+    }
+
+    /// A paragraph's footnote tips (#99), one per step it announced.
+    pub fn footnotes_for_test(&self, index: usize) -> Vec<String> {
+        self.announced_steps(index)
+            .into_iter()
+            .map(|step| step.3)
+            .collect()
     }
 }
 
