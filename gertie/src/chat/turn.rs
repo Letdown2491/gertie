@@ -813,7 +813,13 @@ impl ChatView {
     /// the turn ends Done and nothing here ever runs.
     fn on_budgeted(&mut self, message: &str, cx: &mut Context<Self>) {
         self.flush_stream(cx);
-        self.set_activity("Round budget reached, pick it up when you're ready");
+        self.set_activity(
+            if message.starts_with(gertie_core::failures::STUCK_OPENING) {
+                "Gertie is stuck, pick it up when you're ready"
+            } else {
+                "Round budget reached, pick it up when you're ready"
+            },
+        );
         self.snoozed = None;
         self.persist_stream_note(format!("[paused] {message}"));
         if let Some(session_id) = self.session_id {

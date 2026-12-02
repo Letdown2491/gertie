@@ -399,6 +399,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         // An overflow recovered from this round (#67): a second one ends
         // the turn instead of looping.
         let mut overflow_retried = false;
+        // The same failure, over and over (#56): noted at the third,
+        // paused at the fifth.
+        let mut failures = crate::failures::Guard::default();
         // The repo map (#41): the session's first turn renders it from
         // what the session holds so far (the user's words, files already
         // touched, files live memory cites); later turns reuse the
@@ -1037,6 +1040,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     let verdict = check_verdict(&result);
                     result = decorate_check(&result, verdict, checks_run >= VERIFY_RUNS);
                     check_outcome = Some(verdict);
+                } else if let Some(note) = failures.record(&call, &result) {
+                    // Gertie's own check has its own cap; the model's
+                    // calls get the note in band, on the result.
+                    result.push_str(&note);
                 }
 
                 // The strip above is the prompt boundary: tool output,
@@ -1056,6 +1063,21 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     result,
                     images,
                 };
+            }
+
+            // Stuck: the fifth identical failure (#56). The round's
+            // calls all have results, so the pause leaves history whole,
+            // and Resume picks up from it like a budget pause.
+            if let Some(what) = failures.stuck() {
+                yield LoopEvent::Budgeted {
+                    message: format!(
+                        "{}{what}: it failed {} times the same way. Resume to let it try \
+                         again, or tell it what to change.",
+                        crate::failures::STUCK_OPENING,
+                        crate::failures::PAUSE_AT
+                    ),
+                };
+                return;
             }
 
             // A passing check ends the turn as the model meant to; a
@@ -2905,6 +2927,88 @@ mod tests {
         assert_eq!(retry_target_chars(100_000, 4_000, None), Some(71_000));
         // The fixed parts alone overflow: no target.
         assert_eq!(retry_target_chars(100_000, 30_000, Some(8_000)), None);
+    }
+
+    /// The same command failing the same way (#56): a note on the third
+    /// result, a stuck pause after the fifth, and no sixth request.
+    #[test]
+    fn a_repeated_failure_is_noted_at_three_and_paused_at_five() {
+        let round = |n: usize| {
+            vec![
+                Event::ToolCall {
+                    id: format!("b{n}"),
+                    name: "bash".into(),
+                    arguments: r#"{"command": "cargo test"}"#.into(),
+                },
+                Event::Done,
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new((1..=6).map(round).collect()),
+        });
+        let failing = StubTool::new("bash", false, "exit 101:\ntest a ... FAILED");
+        let (spec, broker) = turn(
+            provider.clone(),
+            registry(&[Arc::new(failing)]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        let results: Vec<&String> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::ToolResult { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 5);
+        let noted: Vec<bool> = results
+            .iter()
+            .map(|result| result.contains("failed 3 times the same way"))
+            .collect();
+        assert_eq!(noted, vec![false, false, true, false, false]);
+        assert!(
+            matches!(events.last(), Some(LoopEvent::Budgeted { message })
+            if message.starts_with("Gertie is stuck on bash cargo test"))
+        );
+        assert_eq!(provider.seen.lock().unwrap().len(), 5, "no sixth request");
+    }
+
+    /// Different failures, or failures fixed in between, never pause.
+    #[test]
+    fn varied_failures_never_pause() {
+        let round = |n: usize| {
+            vec![
+                Event::ToolCall {
+                    id: format!("b{n}"),
+                    name: "bash".into(),
+                    arguments: format!(r#"{{"command": "cargo test -p crate{n}"}}"#),
+                },
+                Event::Done,
+            ]
+        };
+        let mut scripts: Vec<Vec<Event>> = (1..=6).map(round).collect();
+        scripts.push(vec![
+            Event::Token {
+                delta: "done".into(),
+            },
+            Event::Done,
+        ]);
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(scripts),
+        });
+        let failing = StubTool::new("bash", false, "exit 1:\nboom");
+        let (spec, broker) = turn(
+            provider,
+            registry(&[Arc::new(failing)]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        assert!(matches!(events.last(), Some(LoopEvent::Done)));
     }
 
     #[test]

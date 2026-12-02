@@ -246,6 +246,13 @@ fn history_entry(message: &WireMessage, pruned: &PrunedSizes) -> SentEntry {
             "pruned: was {original} characters; a later read of the same lines has them"
         ));
     }
+    if text.starts_with(crate::failures::COLLAPSED_OPENING)
+        && let Some(original) = message.tool_call_id.as_ref().and_then(|id| pruned.get(id))
+    {
+        notes.push(format!(
+            "collapsed: was {original} characters of a failure a later call resolved"
+        ));
+    }
     if !message.attachments.is_empty() {
         notes.push(match message.attachments.len() {
             1 => "1 attachment (not counted in the characters)".to_string(),
