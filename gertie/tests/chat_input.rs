@@ -5102,12 +5102,28 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
             "narrow and settled: folded"
         );
         assert!(
-            window.try_find("mark-words-2-1").is_some(),
-            "the paragraph that announced the write carries its mark"
+            window.try_find("footnotes-1").is_some(),
+            "the paragraph that announced the write ends in its footnote"
         );
     });
-    // Words to work: the mark opens the work side on its card.
-    fixture.act(|window, cx| window.click("mark-words-2-1", cx));
+    // The footnote's tip says what the step was (#99).
+    let tips = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .footnotes_for_test(1)
+    });
+    assert_eq!(tips, vec!["① Wrote out.txt: +1 −0".to_string()]);
+    // Words to work: the footnote opens the work side on its card. (A
+    // test can't aim a click at one character: the marker's own call.)
+    let view = fixture.view.clone();
+    fixture.act(|_window, cx| {
+        view.upgrade()
+            .expect("view alive")
+            .update(cx, |chat, cx| chat.reveal_card(2, 1, cx));
+    });
     fixture.act(|window, _| {
         assert!(
             window.try_find("work-pane").is_some(),

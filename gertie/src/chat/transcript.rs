@@ -91,7 +91,12 @@ impl ChatView {
                 // The riding card (#34) is not here: it is the
                 // activity row at the transcript's end, which is the
                 // latest turn by construction and leaves with the run.
-                self.render_message(role, text, index as u64, cx)
+                // A step's number ends the paragraph that announced it,
+                // like a footnote (#99).
+                let footnotes = (*role == Role::Assistant)
+                    .then(|| self.footnotes_for(index, cx))
+                    .flatten();
+                self.render_message(role, text, index as u64, footnotes, cx)
             }
             Turn::Tool {
                 call,
@@ -120,52 +125,20 @@ impl ChatView {
                     .into_any_element()
             }
         };
-        // The thread marks (#54): an assistant paragraph carries the
-        // numbers of the work it announced, links to the work side's
-        // cards; a card's mark lights the paragraph for a moment.
-        let inner = match &self.turns[index] {
-            Turn::Message {
-                role: Role::Assistant,
-                ..
-            } => {
-                let marks = self.marks_after(index);
-                let flashing = self.paragraph_flashing(index);
-                if marks.is_empty() && !flashing {
-                    inner
-                } else {
-                    let pal = crate::ink::palette(cx);
-                    let (start, end) = self.span_around(index);
-                    let shape = self.shape_of(start, end);
-                    let links: Vec<AnyElement> = marks
-                        .into_iter()
-                        .filter_map(|(number, live)| {
-                            let call = shape.group(number).first()?.index;
-                            Some(self.mark_link(number, live, false, call, "words", cx))
-                        })
-                        .collect();
-                    // The marks hang in the left margin beside the
-                    // paragraph's first line: no line of their own.
-                    div()
-                        .w_full()
-                        .relative()
-                        .when(flashing, |paragraph| {
-                            paragraph.pl_3().border_l_2().border_color(pal.vermilion)
-                        })
-                        .child(inner)
-                        .when(!links.is_empty(), |paragraph| {
-                            paragraph.child(
-                                v_flex()
-                                    .absolute()
-                                    .top(px(6.))
-                                    .left(px(if flashing { -46. } else { -34. }))
-                                    .gap_1()
-                                    .children(links),
-                            )
-                        })
-                        .into_any_element()
-                }
-            }
-            _ => inner,
+        // A mark in the work log lights the paragraph that announced
+        // its step for a moment (#54); the step's own number is a
+        // footnote in the text (#99).
+        let inner = if self.paragraph_flashing(index) {
+            let pal = crate::ink::palette(cx);
+            div()
+                .w_full()
+                .pl_3()
+                .border_l_2()
+                .border_color(pal.vermilion)
+                .child(inner)
+                .into_any_element()
+        } else {
+            inner
         };
         // Fork affordance: persisted user turns only, "branch from this
         // question" is the mental model that survives contact with use.
@@ -369,7 +342,14 @@ impl ChatView {
         words_row(inner)
     }
 
-    pub(crate) fn render_message(&self, role: &Role, text: &str, key: u64, cx: &App) -> AnyElement {
+    pub(crate) fn render_message(
+        &self,
+        role: &Role,
+        text: &str,
+        key: u64,
+        footnotes: Option<crate::markdown::Footnotes>,
+        cx: &App,
+    ) -> AnyElement {
         match role {
             // The human's words, quiet: the question is context for
             // what follows, the reply is what the eye should land on.
@@ -437,7 +417,11 @@ impl ChatView {
                     .when(!is_error, |row| {
                         // The memoized parse: settled rows parse once,
                         // the streaming row once per throttled frame.
-                        row.child(self.markdown_cache.borrow_mut().render(key, text, cx))
+                        row.child(
+                            self.markdown_cache
+                                .borrow_mut()
+                                .render_with(key, text, footnotes, cx),
+                        )
                     })
                     .into_any_element()
             }
