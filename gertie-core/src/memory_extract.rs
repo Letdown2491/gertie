@@ -174,8 +174,8 @@ pub fn extraction_prompt(digest: &str, index: &str, touched: &[String]) -> Strin
         "You are extracting durable memory from a coding-agent session. \
 Propose changes to a long-term memory store as a JSON array of ops. \
 Ops:\n\
-- {{\"op\":\"add\",\"file\":\"<topic-file>.md\",\"text\":\"<one-line entry>\",\"source\":\"<session ref>\",\"evidence\":[\"<file from the list below>\"]}}\n\
-- {{\"op\":\"update\",\"id\":\"<entry id>\",\"text\":\"<one-line replacement>\"}}\n\
+- {{\"op\":\"add\",\"file\":\"<topic-file>.md\",\"text\":\"<one-line entry>\",\"source\":\"<session ref>\",\"evidence\":[\"<file from the list below>\"],\"support\":\"<exact quote from the session>\"}}\n\
+- {{\"op\":\"update\",\"id\":\"<entry id>\",\"text\":\"<one-line replacement>\",\"support\":\"<exact quote from the session>\"}}\n\
 - {{\"op\":\"supersede\",\"id\":\"<entry id>\",\"by\":\"<id of the existing entry that replaces it, if any>\"}}\n\
 - {{\"op\":\"archive\",\"id\":\"<entry id>\"}}\n\
 - {{\"op\":\"link\",\"from\":\"<id>\",\"to\":\"<id>\",\"relation\":\"relates_to|solves|causes|builds_on|replaces\"}}\n\n\
@@ -184,6 +184,11 @@ user message telling the agent it got something wrong, states how this \
 project wants things done. Record each one that will hold beyond this task \
 as an add with \"source\":\"correction\", worded as the rule (\"use cargo \
 clean, never rm -rf target\"), citing the file involved when there is one.\n\
+Every add and update needs support: a short quote (a few words to a \
+sentence) copied exactly from the session below that shows the fact was \
+established there; for a correction, the user's own words. A fact the \
+session doesn't show is not a fact to save: leave it out, since an op \
+whose quote isn't in the session is dropped.\n\
 Rules: one line per entry, under 160 chars. Facts and preferences only, \
 never task narration. Supersede an existing entry when the new fact \
 replaces it: pair the supersede with the add that states the new fact \
@@ -201,6 +206,9 @@ Return ONLY the JSON array, no prose.\n\nSession:\n{digest}"
 #[derive(Debug, Clone)]
 pub struct Proposal {
     pub ops: Vec<Op>,
+    /// Ops dropped because their support quote isn't in the session
+    /// (#48), described for the card. Never applied.
+    pub unsupported: Vec<String>,
     /// Untrusted-content flag: sessions whose web_fetch fraction crossed
     /// a threshold mark their proposal, and the card says so.
     pub flagged: bool,
@@ -210,6 +218,77 @@ pub struct Proposal {
 /// Parses the model's JSON array into ops. A parse failure is a None
 /// with a reason: extraction failures are notices, never errors.
 pub fn parse_ops(raw: &str) -> Result<Vec<Op>, String> {
+    parse_proposed(raw).map(|proposed| proposed.into_iter().map(|(op, _)| op).collect())
+}
+
+/// The fewest characters a support quote may have once normalized: a
+/// word or two matches almost any session.
+const SUPPORT_MIN: usize = 12;
+
+/// Lowercased, whitespace collapsed, quotes and backticks dropped: the
+/// same fact quoted across a line break or with different quoting
+/// still matches.
+fn normalized(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '`' | '"' | '\u{201c}' | '\u{201d}'))
+        .collect()
+}
+
+/// Keeps the ops whose claim the session shows (#48): every add and
+/// update must carry a support quote found in the digest. The rest
+/// come back described, for the card. When an add is dropped, every
+/// supersede without a `by` goes with it: its pairing is no longer
+/// sure, and an old fact must not be retired in favor of nothing. Supersede, archive and link carry no
+/// claim of their own and pass.
+pub fn check_support(proposed: Vec<(Op, Option<String>)>, digest: &str) -> (Vec<Op>, Vec<String>) {
+    let haystack = normalized(digest);
+    let mut kept = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut dropped_add = false;
+    for (op, support) in proposed {
+        let claim = match &op {
+            Op::Add { text, .. } => Some(format!("add: {text}")),
+            Op::Update { id, text } => Some(format!("update {id}: {text}")),
+            _ => None,
+        };
+        let Some(claim) = claim else {
+            kept.push(op);
+            continue;
+        };
+        let quote = support.as_deref().map(normalized).unwrap_or_default();
+        if quote.chars().count() >= SUPPORT_MIN && haystack.contains(&quote) {
+            kept.push(op);
+        } else {
+            dropped_add |= matches!(op, Op::Add { .. });
+            unsupported.push(match support {
+                Some(support) if !support.trim().is_empty() => {
+                    format!("{claim} (quoted \"{support}\", not found in the session)")
+                }
+                _ => format!("{claim} (no quote from the session)"),
+            });
+        }
+    }
+    // An unnamed supersede pairs with the batch's one add; with an add
+    // gone, that pairing can't be trusted (it may now point at the
+    // wrong fact), so those supersedes go too.
+    if dropped_add {
+        kept.retain(|op| match op {
+            Op::Supersede { id, by: None } => {
+                unsupported.push(format!("supersede {id} (its replacement was dropped)"));
+                false
+            }
+            _ => true,
+        });
+    }
+    (kept, unsupported)
+}
+
+/// [`parse_ops`], with each op's support quote (#48).
+pub fn parse_proposed(raw: &str) -> Result<Vec<(Op, Option<String>)>, String> {
     // Tolerate a fenced block; models like to wrap JSON.
     let trimmed = raw.trim();
     let inner = trimmed
@@ -292,7 +371,11 @@ pub fn parse_ops(raw: &str) -> Result<Vec<Op>, String> {
             },
             other => return Err(format!("unknown op kind: {other}")),
         };
-        ops.push(op);
+        let support = obj
+            .get("support")
+            .and_then(|value| value.as_str())
+            .map(|value| sanitize_untrusted(value, 400).to_string());
+        ops.push((op, support));
     }
     Ok(ops)
 }
@@ -652,5 +735,81 @@ mod tests {
         assert!(
             matches!(&ops[0], Op::Add { evidence, .. } if evidence == &vec!["src/a.rs".to_string()])
         );
+    }
+
+    const DIGEST: &str = "user: the release build keeps failing\n\nassistant: Found it: \
+                          release builds need `cargo build --release --locked`, the lockfile \
+                          drifted.\n\nuser (rejected bash `rm -rf target`): use cargo clean, \
+                          never rm -rf target";
+
+    /// #48: a real quote passes, a made-up one is dropped and described,
+    /// a missing or tiny one too, and claim-free ops pass.
+    #[test]
+    fn a_claim_must_quote_the_session_it_came_from() {
+        let proposed = parse_proposed(
+            r#"[
+            {"op":"add","file":"workflows.md","text":"release builds use --locked",
+             "support":"release builds need cargo build --release   --locked"},
+            {"op":"add","file":"gotchas.md","source":"correction",
+             "text":"use cargo clean, never rm -rf target",
+             "support":"use cargo clean, never rm -rf target"},
+            {"op":"add","file":"gotchas.md","text":"CI runs on 16 cores",
+             "support":"the CI runners have 16 cores"},
+            {"op":"update","id":"p3","text":"the lockfile drifts","support":"drifted"},
+            {"op":"add","file":"gotchas.md","text":"no quote at all"},
+            {"op":"archive","id":"p9"},
+            {"op":"link","from":"p1","to":"p2","relation":"relates_to"}
+        ]"#,
+        )
+        .unwrap();
+        let (kept, unsupported) = check_support(proposed, DIGEST);
+        let texts: Vec<String> = kept
+            .iter()
+            .map(|op| match op {
+                Op::Add { text, .. } => format!("add {text}"),
+                Op::Archive { id } => format!("archive {id}"),
+                Op::Link { from, .. } => format!("link {from}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "add release builds use --locked",
+                "add use cargo clean, never rm -rf target",
+                "archive p9",
+                "link p1",
+            ]
+        );
+        assert_eq!(unsupported.len(), 3, "{unsupported:?}");
+        assert!(
+            unsupported[0].contains("CI runs on 16 cores") && unsupported[0].contains("not found")
+        );
+        assert!(
+            unsupported[1].starts_with("update p3"),
+            "too short to count"
+        );
+        assert!(unsupported[2].contains("no quote from the session"));
+    }
+
+    /// A dropped add takes the unnamed supersedes with it: the old fact
+    /// is never retired for nothing, or paired with the wrong add.
+    #[test]
+    fn a_dropped_add_takes_its_supersede_along() {
+        let proposed = parse_proposed(
+            r#"[
+            {"op":"add","file":"decisions.md","text":"signing moved to sigstore",
+             "support":"we moved signing to sigstore"},
+            {"op":"supersede","id":"p1"},
+            {"op":"supersede","id":"p2","by":"p7"}
+        ]"#,
+        )
+        .unwrap();
+        let (kept, unsupported) = check_support(proposed, DIGEST);
+        assert!(matches!(kept.as_slice(), [Op::Supersede { id, by: Some(_) }] if id == "p2"));
+        assert_eq!(unsupported.len(), 2);
+        assert!(unsupported[1].contains("supersede p1"));
+        // The prompt asks for the quote.
+        assert!(extraction_prompt("d", "i", &[]).contains("\"support\""));
     }
 }

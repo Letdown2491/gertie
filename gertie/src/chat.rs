@@ -1743,6 +1743,7 @@ impl ChatView {
         };
         let proposal = gertie_core::memory_extract::Proposal {
             ops,
+            unsupported: Vec::new(),
             flagged: false,
             digest_hash: format!("test-{}", self.turns.len()),
         };
@@ -3282,13 +3283,18 @@ impl ChatView {
                     .await;
             let proposal: Result<Option<gertie_core::memory_extract::Proposal>, String> = match raw
             {
-                Ok(raw) => match gertie_core::memory_extract::parse_ops(&raw) {
-                    Ok(ops) if ops.is_empty() => Ok(None),
-                    Ok(mut ops) => {
+                Ok(raw) => match gertie_core::memory_extract::parse_proposed(&raw) {
+                    Ok(proposed) if proposed.is_empty() => Ok(None),
+                    Ok(proposed) => {
+                        // A claim must quote the session it came from
+                        // (#48); the rest are dropped before the card.
+                        let (mut ops, unsupported) =
+                            gertie_core::memory_extract::check_support(proposed, &digest);
                         // Only files the session touched count as evidence.
                         gertie_core::memory_extract::restrict_evidence(&mut ops, &touched);
                         Ok(Some(gertie_core::memory_extract::Proposal {
                             ops,
+                            unsupported,
                             flagged,
                             digest_hash: digest_hash.clone(),
                         }))
@@ -3314,6 +3320,19 @@ impl ChatView {
                     // still consumes the digest, a retry-loop is not.
                     let _ = store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
                     this.push_notice("memory: nothing proposed this session", cx);
+                }
+                Ok(Some(proposal)) if proposal.ops.is_empty() => {
+                    // Everything proposed failed its quote: nothing to
+                    // review, and the digest is spent like a silence.
+                    let _ = store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
+                    this.push_notice(
+                        format!(
+                            "memory: nothing proposed; {} suggested fact(s) weren't found in the \
+                             session and were dropped",
+                            proposal.unsupported.len()
+                        ),
+                        cx,
+                    );
                 }
                 Ok(Some(proposal)) => {
                     this.memory_card(proposal, store, session_id, cx);
@@ -3374,6 +3393,16 @@ impl ChatView {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // Dropped claims (#48) show under the ops, so a reviewer sees
+        // what the extraction tried and why it isn't on offer.
+        let summary = if proposal.unsupported.is_empty() {
+            summary
+        } else {
+            format!(
+                "{summary}\n\nnot found in the session, dropped:\n{}",
+                proposal.unsupported.join("\n")
+            )
+        };
         let header = if proposal.flagged {
             "memory proposal (session used untrusted web content; review closely)"
         } else {
