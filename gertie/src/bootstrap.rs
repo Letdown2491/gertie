@@ -278,6 +278,13 @@ impl Bootstrap {
             let provider = gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).ok()?;
             return Some(Arc::new(provider));
         }
+        // No extraction endpoint of its own: the scout's (#43).
+        if let Some(scout) = config.scout_endpoint()
+            && let Ok(provider) =
+                gertie_providers::AnyProvider::with_endpoints(vec![scout.resolve()])
+        {
+            return Some(Arc::new(provider));
+        }
         // Absent: the session's own endpoint. AnyProvider already
         // unsize-coerces through Arc's target; the map makes it
         // explicit for the trait-object return type.
@@ -635,6 +642,8 @@ impl Bootstrap {
             .as_ref()
             .and_then(|memory| memory.extract_endpoint.as_deref())
             .and_then(|name| config.endpoints.iter().find(|e| e.name == name))
+            // No extraction endpoint of its own: the scout's (#43).
+            .or_else(|| config.scout_endpoint())
             .and_then(|e| gertie_providers::AnyProvider::with_endpoints(vec![e.resolve()]).ok())
             .map(|provider| Arc::new(provider) as Arc<dyn gertie_core::Provider>)
             .or_else(|| {
@@ -812,8 +821,13 @@ impl Bootstrap {
                     sandbox_bash,
                 )
                 .with_memory(config.memory_enabled().then(|| Arc::clone(&memory)))
-                .with_verify(config.resolve_verify(&workspace_root));
+                .with_verify(config.resolve_verify(&workspace_root))
+                .with_scout(scout_model(target));
                 match &target.endpoint {
+                    Some(pinned) if target.scout => label.push_str(&format!(
+                        " · agent:{}@{} (scout)",
+                        target.agent_type.name, pinned.name
+                    )),
                     Some(pinned) => label.push_str(&format!(
                         " · agent:{}@{}",
                         target.agent_type.name, pinned.name
@@ -974,7 +988,8 @@ impl Bootstrap {
                     sandbox_bash,
                 )
                 .with_memory(config.memory_enabled().then(|| Arc::clone(&memory)))
-                .with_verify(config.resolve_verify(&root));
+                .with_verify(config.resolve_verify(&root))
+                .with_scout(scout_model(target));
                 additions.push((tool.name().to_string(), Arc::new(tool)));
             }
             let map = Arc::get_mut(&mut tools).expect("registry not yet shared");
@@ -1169,7 +1184,13 @@ fn provider_chain(
 struct AgentTarget {
     agent_type: gertie_core::AgentType,
     endpoint: Option<gertie_providers::Endpoint>,
+    /// Routed to the scout endpoint (#43), not pinned by the user.
+    scout: bool,
 }
+
+/// The built-in types that run on the scout when one is set (#43):
+/// reading and searching, whose reports cite what they found.
+const SCOUT_TYPES: [&str; 2] = ["explore", "librarian"];
 
 /// The shipped agent types first; a config `[[agents]]` entry with a
 /// matching name replaces the built-in (and may pin its own model or
@@ -1188,8 +1209,21 @@ fn agent_types(
         .map(|agent_type| AgentTarget {
             agent_type,
             endpoint: None,
+            scout: false,
         })
         .collect();
+    // The scout (#43): the built-in reading types run on it, unless a
+    // config entry of the same name replaces them below.
+    if let Some(scout) = config.scout_endpoint() {
+        let scout = scout.resolve();
+        for target in &mut types {
+            if SCOUT_TYPES.contains(&target.agent_type.name.as_str()) {
+                target.endpoint = Some(scout.clone());
+                target.scout = true;
+            }
+        }
+    }
+    warnings.extend(config.scout_warning());
     for agent in &config.agents {
         if agent.invocation == crate::config::Invocation::User {
             // Registered later, when UI dispatch exists.
@@ -1232,6 +1266,7 @@ fn agent_types(
         let entry = AgentTarget {
             agent_type,
             endpoint,
+            scout: false,
         };
         match types.iter_mut().find(|t| t.agent_type.name == agent.name) {
             Some(slot) => *slot = entry,
@@ -1239,6 +1274,19 @@ fn agent_types(
         }
     }
     (types, warnings)
+}
+
+/// The scout's model name, for its reports, when the target runs on it.
+fn scout_model(target: &AgentTarget) -> Option<String> {
+    target
+        .scout
+        .then(|| {
+            target
+                .endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.model.clone())
+        })
+        .flatten()
 }
 
 /// What a dispatched worker talks to: its provider and the context
@@ -1708,5 +1756,91 @@ mod tests {
             .find(|t| t.agent_type.name == "review")
             .expect("built-in kept");
         assert!(review.endpoint.is_none(), "built-in unpinned");
+    }
+
+    /// #43: with a scout, the built-in reading types run on it, a
+    /// config entry of the same name still wins, and the rest stay on
+    /// the leader. Without one, nothing moves.
+    #[test]
+    fn a_scout_takes_the_reading_workers_and_nothing_else() {
+        let leader = gertie_providers::Endpoint {
+            name: "main".into(),
+            base_url: "https://api.example/v1".into(),
+            model: "big".into(),
+            api_key: None,
+            context_window: None,
+            wire: Default::default(),
+            vision: true,
+        };
+        let config = |routing: &str, agents: &str| {
+            toml::from_str::<crate::config::Config>(&format!(
+                "[[endpoints]]\nname = \"main\"\nbase_url = \"https://api.example/v1\"\n\
+                 model = \"big\"\n\n[[endpoints]]\nname = \"cheap\"\n\
+                 base_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"small\"\n\n{routing}\n{agents}"
+            ))
+            .unwrap()
+        };
+        let pinned = |types: &[AgentTarget], name: &str| {
+            let target = types
+                .iter()
+                .find(|target| target.agent_type.name == name)
+                .unwrap();
+            (
+                target
+                    .endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.model.clone()),
+                target.scout,
+            )
+        };
+
+        let (types, warnings) = agent_types(
+            &config("[routing]\nscout_endpoint = \"cheap\"", ""),
+            &leader,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(pinned(&types, "explore"), (Some("small".into()), true));
+        assert_eq!(pinned(&types, "librarian"), (Some("small".into()), true));
+        for name in ["plan", "implement", "test", "review", "debug", "research"] {
+            assert_eq!(pinned(&types, name), (None, false), "{name}");
+        }
+        assert_eq!(
+            scout_model(
+                types
+                    .iter()
+                    .find(|t| t.agent_type.name == "explore")
+                    .unwrap()
+            ),
+            Some("small".into())
+        );
+
+        // The user's own explore replaces the built-in, scout and all.
+        let (types, _) = agent_types(
+            &config(
+                "[routing]\nscout_endpoint = \"cheap\"",
+                "[[agents]]\nname = \"explore\"\ndescription = \"mine\"",
+            ),
+            &leader,
+        );
+        assert_eq!(pinned(&types, "explore"), (None, false));
+
+        // No scout: exactly as before.
+        let (types, warnings) = agent_types(&config("", ""), &leader);
+        assert!(warnings.is_empty());
+        assert!(
+            types
+                .iter()
+                .all(|target| target.endpoint.is_none() && !target.scout)
+        );
+
+        // A scout that names nothing: a warning, and no routing.
+        let (types, warnings) =
+            agent_types(&config("[routing]\nscout_endpoint = \"gone\"", ""), &leader);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("scout_endpoint \"gone\""))
+        );
+        assert!(types.iter().all(|target| !target.scout));
     }
 }

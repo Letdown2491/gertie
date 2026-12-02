@@ -26,7 +26,7 @@ pub mod tool;
 
 pub use agent::{
     AgentTool, AgentType, builtin_agent_types, contract_for, contract_gaps, sanitize_untrusted,
-    uncontracted_agent_types, worker_registry,
+    scout_note, uncontracted_agent_types, worker_registry,
 };
 pub use agent_loop::{
     DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LoopEvent, PermissionDecision, SharedHistory,

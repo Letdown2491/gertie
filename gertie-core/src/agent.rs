@@ -466,6 +466,8 @@ pub struct AgentTool {
     /// Whether bash runs inside the Landlock sandbox, mirrored into
     /// the worker's turn, whose Auto mode keys off the same fact.
     sandbox_bash: bool,
+    /// The scout model's name when this worker runs on it (#43).
+    scout: Option<String>,
     /// The memory store, for the worker's recall on touch (#36): a
     /// worker editing a file with a recorded gotcha sees it, the way
     /// the leader would. None = memory off.
@@ -520,6 +522,7 @@ impl AgentTool {
             mode_scope,
             turn_scope: Arc::new(std::sync::Mutex::new(None)),
             sandbox_bash,
+            scout: None,
             memory: None,
             verify: None,
         }
@@ -534,6 +537,13 @@ impl AgentTool {
     /// Gives the worker the project check, when it can act on one: a
     /// registry with an edit tool and bash. A read-only worker never
     /// edits, so it never checks.
+    /// This worker runs on the scout model (#43): its report says so,
+    /// so the leader checks what it cites instead of trusting it.
+    pub fn with_scout(mut self, model: Option<String>) -> Self {
+        self.scout = model;
+        self
+    }
+
     pub fn with_verify(mut self, command: Option<String>) -> Self {
         let edits = ["edit_file", "write_file"]
             .iter()
@@ -876,12 +886,24 @@ impl AgentTool {
                     if let (Some(store), Some(session)) = (&self.store, run) {
                         let _ = store.append_message(session, None, crate::Role::Assistant, &text);
                     }
-                    Ok(text)
+                    Ok(match &self.scout {
+                        Some(model) => format!("{text}{}", scout_note(model)),
+                        None => text,
+                    })
                 }
                 _ => Err("worker finished without a report".to_string()),
             }
         })
     }
+}
+
+/// What a scout's report carries (#43): which model wrote it, and that
+/// its citations are leads to check.
+pub fn scout_note(model: &str) -> String {
+    format!(
+        "\n\n[gertie: this report came from the scout model {model}. Check what it cites \
+         (path:line) before relying on it]"
+    )
 }
 
 /// Tests need no provider; the tool call type is re-exported for
@@ -954,6 +976,35 @@ mod tests {
         let report = result.expect("worker report");
         assert!(report.contains("STATUS: done"));
         assert!(report.contains("SUMMARY: fine"));
+        assert!(
+            !report.contains("scout"),
+            "a leader-model worker's report is as written"
+        );
+
+        // On the scout (#43), the same report names its model.
+        let scout = AgentTool::new(
+            AgentType {
+                name: "explore".into(),
+                description: "reads".into(),
+                system_prompt: "work hard".into(),
+                tools: None,
+            },
+            Arc::new(ReportProvider),
+            &worker_registry(&Arc::new(Default::default()), None),
+            None,
+            Arc::new(PermissionBroker::new()),
+            None,
+            tmp.path().to_path_buf(),
+            None,
+            crate::SessionScope::new(),
+            ModeScope::new(),
+            false,
+        )
+        .with_scout(Some("cheap-model".into()));
+        let report = crate::testing::block_on(scout.run(r#"{"brief_path": "brief.md"}"#))
+            .expect("scout report");
+        assert!(report.starts_with("STATUS: done"));
+        assert!(report.ends_with(&scout_note("cheap-model")));
     }
 
     #[test]

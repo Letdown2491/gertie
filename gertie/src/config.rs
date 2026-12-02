@@ -47,6 +47,9 @@ pub struct Config {
     /// Long-term memory. Absent = all defaults (extraction off).
     #[serde(default)]
     pub memory: Option<MemoryConfig>,
+    /// Which model does which work (#43).
+    #[serde(default)]
+    pub routing: Option<RoutingConfig>,
     /// Turn budgets. Absent = the loop's built-in defaults.
     #[serde(default)]
     pub turn: Option<TurnConfig>,
@@ -136,6 +139,17 @@ pub struct SecurityConfig {
     /// `Some` = the user's file set it.
     #[serde(default)]
     pub allow_private_fetch: Option<bool>,
+}
+
+/// `[routing]` (#43): a cheap, fast scout model for the reading work
+/// that doesn't need the chosen one.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct RoutingConfig {
+    /// The endpoint (`[[endpoints]].name`) the built-in explore and
+    /// librarian workers and the session-end memory extraction run on.
+    /// Absent = everything on the leader's endpoint, as before.
+    #[serde(default)]
+    pub scout_endpoint: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -913,6 +927,23 @@ impl ConfigEdits {
             return Err(format!("could not create {}: {error}", parent.display()));
         }
         write_private(path, &doc.to_string())
+    }
+}
+
+impl Config {
+    /// The scout endpoint `[routing]` names (#43), when it names one
+    /// that is configured.
+    pub fn scout_endpoint(&self) -> Option<&EndpointConfig> {
+        let name = self.routing.as_ref()?.scout_endpoint.as_deref()?;
+        self.endpoints.iter().find(|endpoint| endpoint.name == name)
+    }
+
+    /// A warning when `[routing] scout_endpoint` names no endpoint.
+    pub fn scout_warning(&self) -> Option<String> {
+        let name = self.routing.as_ref()?.scout_endpoint.as_deref()?;
+        self.scout_endpoint().is_none().then(|| {
+            format!("routing: scout_endpoint {name:?} is not configured, the leader does its work")
+        })
     }
 }
 
