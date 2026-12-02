@@ -1445,6 +1445,12 @@ impl ChatView {
         self.streaming
     }
 
+    /// Whether the running turn waits on the human (a card or a
+    /// question is up), for tests.
+    pub fn waiting_on_human_for_test(&self) -> bool {
+        self.streaming && self.waiting_on_human()
+    }
+
     /// How many turns the transcript holds, for tests and tooling.
     pub fn turn_count_for_test(&self) -> usize {
         self.turns.len()
