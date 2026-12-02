@@ -706,6 +706,84 @@ fn a_silent_reply_reads_as_no_reply_until_the_model_speaks() {
     assert!(cleared, "the next delta clears the silence");
 }
 
+/// #101: while the turn runs, the work side is a now line and a list,
+/// oldest first: the reads folded into one line, then the write, its
+/// line saying it waits on the user, and the now line saying so too.
+#[test]
+fn the_running_work_side_is_a_now_line_and_a_growing_list() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("steps.toml"),
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"read_file\"\narguments = '{\"path\": \"a.rs\"}'\n\n\
+         [[steps.tool_calls]]\nname = \"read_file\"\narguments = '{\"path\": \"b.rs\"}'\n\n\
+         [[steps.tool_calls]]\nname = \"write_file\"\n\
+         arguments = '{\"path\": \"notes.md\", \"content\": \"hi\"}'\n\n\
+         [[steps]]\ntext = 'done'\n",
+    )
+    .expect("scenario file");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    std::fs::write(workspace.path().join("a.rs"), "fn a() {}\n").expect("a.rs");
+    std::fs::write(workspace.path().join("b.rs"), "fn b() {}\n").expect("b.rs");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "steps".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios, workspace];
+    fixture.act(|window, cx| {
+        window.input("read them and write notes", cx);
+        window.press("enter", cx);
+    });
+    let live = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .live_for_test()
+        })
+    };
+    let mut state = (Vec::new(), String::new());
+    for _ in 0..4000 {
+        pump(&mut fixture, 1);
+        state = live(&mut fixture);
+        if state.1.starts_with("Waiting on you") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (lines, now) = state;
+    assert_eq!(now, "Waiting on you: Writing notes.md");
+    assert_eq!(
+        lines,
+        vec![
+            "Read 2 files: a.rs, b.rs".to_string(),
+            "1. Writing notes.md (waiting on you)".to_string(),
+        ]
+    );
+}
+
 /// #97: a call shows on the work side while the model is still writing
 /// it, numbered as its card will be, and hands over to that card.
 #[test]
@@ -3204,7 +3282,24 @@ fn the_quiet_gauge_holds_its_tongue_while_an_approval_waits() {
         window.input("go", cx);
         window.press("enter", cx);
     });
-    pump(&mut fixture, 30);
+    // The replay writes the call out in real time (#97): wait for the
+    // card, not a fixed number of passes.
+    for _ in 0..4000 {
+        pump(&mut fixture, 1);
+        let pending = fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .pending_card_index_for_test("worker_ask")
+                .is_some()
+        });
+        if pending {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 
     // The card pends; the clocks age past the quiet threshold. The
     // line must not call that quiet, the human is the quiet party.

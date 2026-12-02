@@ -210,7 +210,12 @@ impl gertie_core::Provider for ReplayProvider {
             for (index, call) in step.tool_calls.iter().enumerate() {
                 let mut announced = crate::Announced::default();
                 let mut written = 0;
+                // Paced between pieces only: a call short enough for one
+                // piece costs no time, as before calls were written out.
                 for chunk in text_chunks(&call.arguments, 64) {
+                    if written > 0 && !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     written += chunk.len();
                     crate::announce_writing(
                         index,
@@ -219,9 +224,6 @@ impl gertie_core::Provider for ReplayProvider {
                         &mut announced,
                         &sender,
                     );
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
                 }
                 crate::announce_writing(index, &call.name, "", &mut announced, &sender);
             }

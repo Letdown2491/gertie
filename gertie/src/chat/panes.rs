@@ -570,7 +570,10 @@ impl ChatView {
     /// The live turn's calls still being written (#97), each with the
     /// number its card will carry (None for looking, which has chips,
     /// not cards).
-    fn writing_numbers(&self, view: &WorkView) -> Vec<(super::turn::Writing, Option<usize>)> {
+    pub(crate) fn writing_numbers(
+        &self,
+        view: &WorkView,
+    ) -> Vec<(super::turn::Writing, Option<usize>)> {
         if !view.running {
             return Vec::new();
         }
@@ -590,69 +593,6 @@ impl ChatView {
                 (call.clone(), number)
             })
             .collect()
-    }
-
-    /// A call being written, as a card: its mark live, what it will do,
-    /// how far along the writing is. Not clickable: there is nothing to
-    /// open yet.
-    fn render_writing_card(
-        &self,
-        call: &super::turn::Writing,
-        number: Option<usize>,
-        pal: Palette,
-    ) -> AnyElement {
-        v_flex()
-            .id(SharedString::from(format!("writing-{}", call.index)))
-            .test_support()
-            .flex_shrink_0()
-            .px_4()
-            .py_3()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(pal.ink_line)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .children(number.map(|number| {
-                        pulsing(
-                            mark(number, true, true, pal),
-                            SharedString::from(format!("writing-blink-{}", call.index)),
-                            1100,
-                        )
-                    }))
-                    .child(
-                        div()
-                            .font_family(ink::SANS)
-                            .text_size(px(13.))
-                            .text_color(pal.ink_muted)
-                            .child(call.label()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The live turn with nothing running, waiting or being written:
-    /// the model is thinking, and the work side says so rather than
-    /// sitting blank (#97).
-    fn render_thinking_line(&self, pal: Palette) -> AnyElement {
-        div()
-            .id("work-thinking")
-            .test_support()
-            .flex_shrink_0()
-            .font_family(ink::SERIF)
-            .text_size(px(15.))
-            .text_color(pal.ink_muted)
-            .child(pulsing(
-                div().child(if self.streaming_assistant.is_some() {
-                    "The model is writing its reply…"
-                } else {
-                    "The model is thinking about the next step…"
-                }),
-                SharedString::from("work-thinking-blink"),
-                1600,
-            ))
-            .into_any_element()
     }
 
     /// The paragraph a call's mark sits on: the last assistant paragraph
@@ -1889,7 +1829,11 @@ impl ChatView {
                     })
                     .children(learned),
             )
-            .child(chips);
+            .child(if view.running {
+                self.render_now_line(&view, pal)
+            } else {
+                chips.into_any_element()
+            });
 
         // The cards, newest first: what is happening now sits at the
         // top, under the header. Looking (reads, searches) lives in the
@@ -2019,9 +1963,9 @@ impl ChatView {
             card_numbers.push(number);
             cards.push(card);
         }
-        // Calls still being written (#97) are the newest work: above
-        // every card but one waiting on the human. With nothing live at
-        // all, the model is thinking, and the side says so.
+        // While the turn runs (#101), only what waits on the human
+        // keeps its card; the list of steps follows it, and a line opens
+        // its card on a click.
         let pending_cards = view
             .shape
             .items
@@ -2038,34 +1982,12 @@ impl ChatView {
             })
             .count()
             .min(cards.len());
-        let writing = self.writing_numbers(&view);
-        let live_tool = view.running
-            && self.turns[view.start..view.end].iter().any(|turn| {
-                matches!(
-                    turn,
-                    Turn::Tool {
-                        status: ToolStatus::Running | ToolStatus::Pending(_),
-                        ..
-                    }
-                )
-            });
-        let mut front: Vec<AnyElement> = writing
-            .iter()
-            .rev()
-            .map(|(call, number)| self.render_writing_card(call, *number, pal))
-            .collect();
-        if view.running && writing.is_empty() && !live_tool {
-            front.push(self.render_thinking_line(pal));
+        if view.running {
+            cards.truncate(pending_cards);
+            card_numbers.truncate(pending_cards);
+            let lines = self.render_live_lines(&view, pal, cx);
+            cards.extend(lines);
         }
-        let front_len = front.len();
-        cards.splice(pending_cards..pending_cards, front);
-        let card_numbers: Vec<usize> = card_numbers
-            .iter()
-            .take(pending_cards)
-            .copied()
-            .chain(std::iter::repeat_n(0, front_len))
-            .chain(card_numbers.iter().skip(pending_cards).copied())
-            .collect();
         // A words mark asked for this card: scroll it into view.
         if let Some(number) = self.pending_card_scroll.take()
             && let Some(position) = card_numbers.iter().position(|seen| *seen == number)
@@ -2159,7 +2081,7 @@ impl ChatView {
     /// an overview strip of where in the file the changes sit, and the
     /// diffs (open while it is the live item, or when the reader
     /// opened it).
-    fn render_edit_card(
+    pub(crate) fn render_edit_card(
         &self,
         indices: &[usize],
         number: usize,
@@ -2448,7 +2370,7 @@ impl ChatView {
     /// A shell card: the command, its clock, the last lines of its
     /// output, and for a check, whether it passed.
     #[allow(clippy::too_many_arguments)]
-    fn render_run_card(
+    pub(crate) fn render_run_card(
         &self,
         index: usize,
         number: usize,
@@ -2580,7 +2502,7 @@ impl ChatView {
     }
 
     /// Any other numbered step (a worker run): its label and outcome.
-    fn render_step_card(
+    pub(crate) fn render_step_card(
         &self,
         index: usize,
         number: usize,
