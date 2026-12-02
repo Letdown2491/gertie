@@ -215,6 +215,15 @@ impl ChatView {
                     // The model's view shrank; the transcript keeps
                     // every read whole, so there is nothing to redraw.
                     LoopEvent::Pruned { .. } => {}
+                    LoopEvent::Overflowed { .. } => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.push_notice(
+                                "The request was too big for this model. Compacted it and asked \
+                                 again.",
+                                cx,
+                            )
+                        });
+                    }
                     LoopEvent::Sent { request } => {
                         let _ = this.update(cx, |this, _| this.on_sent(request));
                     }

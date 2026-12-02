@@ -254,10 +254,7 @@ impl Anthropic {
         }
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
-            return Outcome::Fatal(format!(
-                "{status}: {}",
-                gertie_core::text::prefix_chars(&detail, 200)
-            ));
+            return crate::client_error(status, &detail);
         }
 
         parse_sse(response.bytes_stream(), sender).await
@@ -431,6 +428,11 @@ async fn parse_sse(
                     return Outcome::Done;
                 }
                 Some("error") => {
+                    if !produced
+                        && let Some((message, limit)) = crate::overflow::detect(payload.trim())
+                    {
+                        return Outcome::Overflow { message, limit };
+                    }
                     let message = value
                         .pointer("/error/message")
                         .and_then(|message| message.as_str())
@@ -777,5 +779,26 @@ mod tests {
                 .any(|event| matches!(event, Event::CutOff { .. }))
         );
         assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    #[test]
+    fn a_prompt_too_long_is_an_overflow_with_its_limit() {
+        let server = FakeServer::with_status(
+            "400 Bad Request",
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 208437 tokens > 200000 maximum"}}"#,
+        );
+        let provider = Anthropic::new(server.endpoint(Wire::Anthropic)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Overflow {
+                    limit: Some(200_000),
+                    ..
+                }]
+            ),
+            "{events:?}"
+        );
     }
 }

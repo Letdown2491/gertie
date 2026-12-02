@@ -1805,6 +1805,11 @@ pub enum Event {
     /// The stream failed. Retries are the provider layer's job; by the time
     /// an `Error` surfaces, the policy in DESIGN.md has been exhausted.
     Error { message: String },
+    /// The request was too big for the model's context window (#67),
+    /// before any reply. `limit` is the window the provider named, when
+    /// it named one. Terminal for the stream: the loop shrinks the
+    /// history and asks again, once.
+    Overflow { message: String, limit: Option<u64> },
     /// The provider's usage/rate limit answered every retry. Not an
     /// error to report and forget: the turn ends *limited*, the state
     /// is persisted, and the UI offers a manual Resume: the ask is

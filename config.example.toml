@@ -9,7 +9,9 @@ base_url = "https://your-provider.example/v1"   # any OpenAI-compatible server
 model = "the-model-id"                          # the id your endpoint serves
 api_key_env = "MY_API_KEY"
 # api_key = "sk-your-key"   # or inline, if you must
-# context_window = 1046576  # tokens; unset = compaction disabled
+# context_window = 1046576  # tokens; unset = compaction at the default
+#                            # ceiling (compact_at, 160k tokens). Set it for
+#                            # a smaller model, or it can overflow first
 # memory_writes = false      # memory tool's file write commands; unset =
 #                            # on for Claude models, off for the rest
 #                            # (view only, remember writes)

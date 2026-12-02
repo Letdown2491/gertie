@@ -111,6 +111,12 @@ pub enum LoopEvent {
     Sent {
         request: Arc<crate::sent::SentRequest>,
     },
+    /// The request was too big for the model (#67): history was just
+    /// compacted (a `Compacted` came first) and the request goes out
+    /// again, once. `limit` is the window the provider named.
+    Overflowed {
+        limit: Option<u64>,
+    },
     /// The provider's rate limit answered every retry: the turn ends
     /// limited. The UI persists the state and offers a manual Resume,
     /// a fresh turn that continues from history without a new user
@@ -384,6 +390,15 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         // Observed prompt size from the last request's usage events, if
         // the provider reported any; the chars/4 estimate covers the rest.
         let mut last_input_tokens: Option<u64> = None;
+        // How long history was when that count was taken (#67): what was
+        // added since (a big tool result) is estimated on top.
+        let mut observed_len = 0usize;
+        // The parts of every request outside history: tool definitions
+        // and framing, in tokens at the bytes/4 estimate.
+        let mut fixed_tokens = 0u64;
+        // An overflow recovered from this round (#67): a second one ends
+        // the turn instead of looping.
+        let mut overflow_retried = false;
         // The repo map (#41): the session's first turn renders it from
         // what the session holds so far (the user's words, files already
         // touched, files live memory cites); later turns reuse the
@@ -437,9 +452,19 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     // request is built, the point is to shrink what we're
                     // about to send.
                     {
-                        let prompt_tokens = match last_input_tokens {
-                            Some(observed) => observed,
-                            None => estimate_tokens(&history.lock().await),
+                        let prompt_tokens = {
+                            let current = history.lock().await;
+                            match last_input_tokens {
+                                // The count covers what was sent; what
+                                // the round added since is estimated.
+                                Some(observed) => {
+                                    observed
+                                        + estimate_tokens(
+                                            current.get(observed_len..).unwrap_or_default(),
+                                        )
+                                }
+                                None => estimate_tokens(&current) + fixed_tokens,
+                            }
                         };
                         let threshold = context_window.map(|window| window * 80 / 100);
                         if let Some(threshold) = threshold
@@ -588,17 +613,26 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     .into_iter()
                     .flatten()
                     .collect();
-                    yield LoopEvent::Sent {
-                        request: Arc::new(crate::sent::SentRequest::build(
-                            &request,
-                            &framing,
-                            &pruned_sizes,
-                        )),
-                    };
+                    let sent = Arc::new(crate::sent::SentRequest::build(
+                        &request,
+                        &framing,
+                        &pruned_sizes,
+                    ));
+                    let request_chars = sent.total_chars();
+                    let fixed_chars = sent
+                        .sections
+                        .iter()
+                        .filter(|section| section.kind != crate::sent::SectionKind::History)
+                        .map(crate::sent::SentSection::chars)
+                        .sum::<usize>();
+                    fixed_tokens = (fixed_chars / 4) as u64;
+                    yield LoopEvent::Sent { request: sent };
+                    let sent_history_len = history.lock().await.len();
                     let mut stream = provider.stream(request);
                     let mut assistant_text = String::new();
                     let mut calls: Vec<ToolCall> = Vec::new();
                     let mut cut_off: Option<crate::CutOff> = None;
+                    let mut overflow: Option<(String, Option<u64>)> = None;
 
                     while let Some(event) = stream.next().await {
                         match event {
@@ -620,6 +654,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 cached_input_tokens,
                             } => {
                                 last_input_tokens = Some(input_tokens);
+                                observed_len = sent_history_len;
                                 yield LoopEvent::Usage {
                                     input_tokens,
                                     output_tokens,
@@ -627,6 +662,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 };
                             }
                             crate::Event::CutOff { reason } => cut_off = Some(reason),
+                            crate::Event::Overflow { message, limit } => {
+                                overflow = Some((message, limit));
+                            }
                             crate::Event::Done => {}
                             crate::Event::Error { message } => {
                                 yield LoopEvent::Error { message };
@@ -638,6 +676,51 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             }
                         }
                     }
+
+                    // Too big for the model (#67): shrink the history and
+                    // ask once more. No tool runs again; their results
+                    // are already in history.
+                    if let Some((message, limit)) = overflow {
+                        if overflow_retried {
+                            yield LoopEvent::Error {
+                                message: format!(
+                                    "The request is still too big for this model after compacting \
+                                     ({message}). Check the endpoint's context_window setting, or \
+                                     start a new chat."
+                                ),
+                            };
+                            return;
+                        }
+                        overflow_retried = true;
+                        let target_chars = retry_target_chars(request_chars, fixed_chars, limit);
+                        let shrunk = match target_chars {
+                            Some(target) => {
+                                let mut current = history.lock().await;
+                                shrink_history(&mut current, target)
+                            }
+                            None => None,
+                        };
+                        match shrunk {
+                            Some((kept, total)) => {
+                                last_input_tokens = None;
+                                yield LoopEvent::Compacted { kept, total };
+                                yield LoopEvent::Overflowed { limit };
+                                continue;
+                            }
+                            None => {
+                                yield LoopEvent::Error {
+                                    message: format!(
+                                        "The request is too big for this model ({message}), and \
+                                         compacting can't make it small enough: the latest \
+                                         messages alone don't fit. Check the endpoint's \
+                                         context_window setting, or start a new chat."
+                                    ),
+                                };
+                                return;
+                            }
+                        }
+                    }
+                    overflow_retried = false;
 
                     // A reply cut off before it finished (#66): its text stays,
                     // marked, so the next turn knows it never finished; its tool
@@ -1477,6 +1560,65 @@ pub fn target_fingerprint(call: &ToolCall, root: &std::path::Path) -> Option<Str
         Ok(bytes) => format!("{:x}", sha2::Sha256::digest(&bytes)),
         Err(_) => "absent".to_string(),
     })
+}
+
+/// How big, in characters at the bytes/4 estimate, the history may be
+/// for the retry after an overflow (#67). Against the window the
+/// provider named: that window, less the request's fixed parts (tools,
+/// framing) and room for the reply, with a margin for the estimate.
+/// Without one: a quarter less than the request that failed. None when
+/// the fixed parts alone leave no room.
+fn retry_target_chars(
+    request_chars: usize,
+    fixed_chars: usize,
+    limit: Option<u64>,
+) -> Option<usize> {
+    let total = match limit {
+        Some(limit) => {
+            let reply = (limit / 4).min(8_192);
+            // Bytes/4 undercounts dense text (code runs nearer three
+            // characters a token): aim a fifth under.
+            ((limit.saturating_sub(reply)) * 4 * 4 / 5) as usize
+        }
+        None => request_chars * 3 / 4,
+    };
+    total.checked_sub(fixed_chars).filter(|room| *room > 0)
+}
+
+/// Compacts history until it fits `target_chars` (#67), keeping fewer
+/// whole recent messages each try. None when even the smallest tail is
+/// too big, and history is left as it was.
+pub(crate) fn shrink_history(
+    history: &mut Vec<WireMessage>,
+    target_chars: usize,
+) -> Option<(usize, usize)> {
+    let size = |messages: &[WireMessage]| (estimate_tokens(messages) * 4) as usize;
+    for keep in [KEEP_TAIL, 4, 2, 1] {
+        let mut trial = history.clone();
+        let tail = safe_tail_start(&trial, keep);
+        if tail == 0 {
+            continue;
+        }
+        let tail_chars = size(&trial[tail..]);
+        // The digest gets what the tail leaves, at most half the room.
+        let budget = target_chars
+            .saturating_sub(tail_chars)
+            .min(target_chars / 2);
+        if budget == 0 {
+            continue;
+        }
+        let total = trial.len();
+        let digest = select_digest(&trial[..tail], budget);
+        let kept: Vec<WireMessage> = trial.drain(tail..).collect();
+        trial = vec![selection_message(&digest)];
+        trial.extend(kept);
+        if size(&trial) <= target_chars {
+            let kept = trial.len();
+            *history = trial;
+            return Some((kept, total));
+        }
+    }
+    None
 }
 
 /// Puts a resumed round's calls (#58) back on the assistant message
@@ -2574,6 +2716,195 @@ mod tests {
         );
         let history = &sent[1].sections[2].entries;
         assert_eq!(history.len(), 3, "the question, the call, its result");
+    }
+
+    /// A history long enough to compact: earlier rounds, each sizable.
+    fn long_history() -> Vec<WireMessage> {
+        let mut history = Vec::new();
+        for round in 0..12 {
+            history.push(WireMessage::user(format!(
+                "question {round} {}",
+                "x".repeat(2_000)
+            )));
+            history.push(WireMessage::assistant(format!(
+                "answer {round} {}",
+                "y".repeat(2_000)
+            )));
+        }
+        history
+    }
+
+    fn overflow(limit: Option<u64>) -> Event {
+        Event::Overflow {
+            message: "prompt is too long".into(),
+            limit,
+        }
+    }
+
+    /// An overflow after a tool round (#67): one compaction, one smaller
+    /// request, and the tool ran once.
+    #[test]
+    fn an_overflow_compacts_once_and_retries_without_rerunning_tools() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    Event::ToolCall {
+                        id: "r1".into(),
+                        name: "stub".into(),
+                        arguments: "{}".into(),
+                    },
+                    Event::Done,
+                ],
+                vec![overflow(None)],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(long_history()));
+        let (spec, broker) = turn(
+            provider.clone(),
+            registry(&[Arc::new(StubTool::new("stub", false, "fine"))]),
+            history,
+            "go",
+        );
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        let ran = events
+            .iter()
+            .filter(|event| matches!(event, LoopEvent::ToolResult { .. }))
+            .count();
+        assert_eq!(ran, 1, "the tool ran once");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, LoopEvent::Compacted { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, LoopEvent::Overflowed { .. }))
+        );
+        assert!(matches!(events.last(), Some(LoopEvent::Done)));
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let size = |request: &crate::Request| estimate_tokens(&request.messages);
+        assert!(
+            size(&seen[2]) * 4 <= size(&seen[1]) * 3,
+            "the retry is smaller"
+        );
+        assert!(
+            seen[2]
+                .messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("r1")),
+            "the tool's result rides the retry"
+        );
+    }
+
+    /// A second overflow ends the turn with an error, not a loop.
+    #[test]
+    fn a_second_overflow_stops_with_a_clear_error() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![overflow(Some(8_000))],
+                vec![overflow(Some(8_000))],
+            ]),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(long_history()));
+        let (spec, broker) = turn(provider.clone(), registry(&[]), history, "go");
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        assert!(matches!(events.last(), Some(LoopEvent::Error { message })
+                if message.contains("still too big") && message.contains("context_window")));
+        assert_eq!(provider.seen.lock().unwrap().len(), 2);
+    }
+
+    /// Nothing left to compact: the turn stops and says why.
+    #[test]
+    fn a_history_that_cannot_shrink_stops_with_a_clear_error() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![vec![overflow(Some(1_000))]]),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (spec, broker) = turn(
+            provider.clone(),
+            registry(&[]),
+            history,
+            &"z".repeat(20_000),
+        );
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        assert!(matches!(events.last(), Some(LoopEvent::Error { message })
+                if message.contains("can't make it small enough")));
+        assert_eq!(provider.seen.lock().unwrap().len(), 1);
+    }
+
+    /// A big tool result after the last token count is counted before
+    /// the next request, and can trigger compaction on its own (#67).
+    #[test]
+    fn a_large_tool_result_since_the_last_count_triggers_compaction() {
+        let big: &'static str = Box::leak("r".repeat(40_000).into_boxed_str());
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    Event::ToolCall {
+                        id: "r1".into(),
+                        name: "stub".into(),
+                        arguments: "{}".into(),
+                    },
+                    // A small count: before the result arrived.
+                    Event::Usage {
+                        input_tokens: 100,
+                        output_tokens: 5,
+                        cached_input_tokens: 0,
+                    },
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let mut seeded = Vec::new();
+        for round in 0..6 {
+            seeded.push(WireMessage::user(format!("q{round}")));
+            seeded.push(WireMessage::assistant(format!("a{round}")));
+        }
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(seeded));
+        let (mut spec, broker) = turn(
+            provider,
+            registry(&[Arc::new(StubTool::new("stub", false, big))]),
+            history,
+            "go",
+        );
+        spec.context_window = Some(8_000);
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        let result_at = events
+            .iter()
+            .position(|event| matches!(event, LoopEvent::ToolResult { .. }))
+            .expect("the tool ran");
+        assert!(
+            events[result_at..]
+                .iter()
+                .any(|event| matches!(event, LoopEvent::Compacted { .. })),
+            "the 10k-token result pushed the next request over 80% of 8k"
+        );
+    }
+
+    #[test]
+    fn the_retry_target_leaves_room_for_the_fixed_parts_and_the_reply() {
+        // A named window: less the reply's room, a fifth of margin,
+        // less the tools and framing.
+        assert_eq!(
+            retry_target_chars(100_000, 4_000, Some(8_000)),
+            Some(((8_000 - 2_000) * 4 * 4 / 5) - 4_000)
+        );
+        // None named: a quarter under the request that failed.
+        assert_eq!(retry_target_chars(100_000, 4_000, None), Some(71_000));
+        // The fixed parts alone overflow: no target.
+        assert_eq!(retry_target_chars(100_000, 30_000, Some(8_000)), None);
     }
 
     #[test]
