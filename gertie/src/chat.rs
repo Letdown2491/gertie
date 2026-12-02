@@ -745,6 +745,14 @@ pub struct ChatView {
     /// reading yet: shown above the composer until they join, and
     /// queued if the turn ends first, so a steer is never lost.
     steers_in_flight: Vec<String>,
+    /// The round the running turn is in (#58), mirrored to the store so
+    /// a quit or a crash leaves it to resume.
+    open_round: Option<gertie_core::OpenRound>,
+    /// A resumed round's calls, handed to the next `drive_turn`.
+    resume_calls: Vec<ToolCall>,
+    /// Resumed calls whose target file changed while the app was
+    /// closed: their cards say so before anyone approves.
+    stale_calls: std::collections::HashSet<String>,
     /// The prompt-recall walk (ArrowUp in an empty composer), when the
     /// composer is riding one.
     recall: Option<Recall>,
@@ -1230,6 +1238,9 @@ impl ChatView {
             stop_tx: None,
             queued: Vec::new(),
             steers_in_flight: Vec::new(),
+            open_round: None,
+            resume_calls: Vec::new(),
+            stale_calls: std::collections::HashSet::new(),
             recall: None,
             pending_rewind: None,
             live_elsewhere,
@@ -1924,16 +1935,22 @@ impl ChatView {
                     .background_executor()
                     .spawn(async move { store.load_wire_history(session_id).unwrap_or_default() })
                     .await;
-                let _ = this.update(cx, |_this, cx| {
-                    let mut current = history.blocking_lock();
-                    if current.len() == seed_len {
-                        *current = full;
-                    } else if current.len() > seed_len {
-                        let grown = current.split_off(seed_len);
-                        let mut merged = full;
-                        merged.extend(grown);
-                        *current = merged;
+                let _ = this.update(cx, |this, cx| {
+                    {
+                        let mut current = history.blocking_lock();
+                        if current.len() == seed_len {
+                            *current = full;
+                        } else if current.len() > seed_len {
+                            let grown = current.split_off(seed_len);
+                            let mut merged = full;
+                            merged.extend(grown);
+                            *current = merged;
+                        }
                     }
+                    // Only once the whole history is in: the resume
+                    // edits its last round, which a seed replaced
+                    // wholesale would lose.
+                    this.resume_open_round(session_id, cx);
                     cx.notify();
                 });
             })

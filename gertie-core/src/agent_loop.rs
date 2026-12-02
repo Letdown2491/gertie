@@ -176,6 +176,13 @@ pub struct TurnSpec {
     /// from history as it stands (it already ends with the user's
     /// message, or a tool result from the round that got rate-limited).
     pub user_message: Option<String>,
+    /// A round to finish before anything else (#58): calls the model
+    /// chose before the app closed, which never ran (a card was still
+    /// waiting). They run first, through the same gate, each one that
+    /// would ask asking even when the mode would pre-approve it (nobody
+    /// has said yes to it), and then the turn goes on. Empty for any
+    /// turn but that resume. Needs `user_message` None.
+    pub resume_calls: Vec<ToolCall>,
     pub snapshots: Option<Arc<SnapshotStore>>,
     /// Checkpoint attribution: rows recorded for this turn's mutating
     /// tools carry this session, so the ledger's turn windows can find
@@ -283,6 +290,7 @@ impl TurnSpec {
             tools,
             history,
             user_message: None,
+            resume_calls: Vec::new(),
             snapshots: None,
             checkpoint_session: None,
             workspace_root: None,
@@ -330,6 +338,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         tools,
         history,
         user_message,
+        resume_calls,
         snapshots,
         checkpoint_session,
         workspace_root,
@@ -396,254 +405,275 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         let mut checks_run = 0usize;
         let mut checking: Option<String> = None;
 
+        // The resumed round (#58) rejoins its assistant message: a
+        // reloaded history holds only the calls that got answers.
+        let resumed_ids: std::collections::HashSet<String> =
+            resume_calls.iter().map(|call| call.id.clone()).collect();
+        let mut resumed = None;
+        if !resume_calls.is_empty() {
+            let mut guard = history.lock().await;
+            attach_resumed_calls(&mut guard, &resume_calls);
+            drop(guard);
+            resumed = Some(resume_calls);
+        }
+
         for round in 1..=(max_tool_rounds + grace_rounds) {
-            // Compaction check happens at round start, before the
-            // request is built, the point is to shrink what we're
-            // about to send.
-            {
-                let prompt_tokens = match last_input_tokens {
-                    Some(observed) => observed,
-                    None => estimate_tokens(&history.lock().await),
-                };
-                let threshold = context_window.map(|window| window * 80 / 100);
-                if let Some(threshold) = threshold
-                    && prompt_tokens > threshold
-                {
-                    // Selection, not summarization: no model call, so
-                    // there is no provider to fail, the only way this
-                    // "fails" is nothing to select, which changes
-                    // nothing.
-                    if let Some((kept, total)) =
-                        compact_history(history.clone(), compaction_budget(context_window)).await
+            // A resumed round (#58): its calls were chosen before the
+            // app closed and are already in history, so the model is
+            // not asked again; they run, then the turn goes on.
+            let calls: Vec<ToolCall> = match resumed.take() {
+                Some(calls) => calls,
+                None => {
+                    // Compaction check happens at round start, before the
+                    // request is built, the point is to shrink what we're
+                    // about to send.
                     {
-                        // The old observation describes the pre-compact
-                        // prompt; don't let it re-trigger.
-                        last_input_tokens = None;
-                        yield LoopEvent::Compacted { kept, total };
-                    }
-                }
-            }
-            // Superseded reads (#39): batched, so the cached prefix
-            // breaks once per batch, not once per re-read.
-            let pruned = crate::prune::prune_superseded(&mut history.lock().await);
-            if let Some((reads, chars)) = pruned {
-                yield LoopEvent::Pruned { reads, chars };
-            }
-            // Steering: messages the user typed mid-run join the
-            // conversation here, the model reads them with the next
-            // request, after the tool results it was working on.
-            if let Some(steer) = steer.as_mut() {
-                while let Ok(text) = steer.try_recv() {
-                    history.lock().await.push(WireMessage::user(&text));
-                    yield LoopEvent::Steered { text };
-                }
-            }
-            // The request is rebuilt per round, history grows, and
-            // the wire must see all of it. Owned into the provider:
-            // the old draft moved the request in and cloned it back
-            // out every round, a full deep copy of every message twice
-            // over. A fresh shell costs only the tool specs' clone,
-            // descriptions are framing, not payload.
-            let mut request = Request {
-                tools: specs.clone(),
-                ..Request::default()
-            };
-            request.messages = history
-                .lock()
-                .await
-                .iter()
-                .map(WireMessage::clone)
-                .collect::<Vec<_>>();
-            // System prompt is framing, not record: prepended to the
-            // request, absent from history and the DB.
-            if let Some(prompt) = &system_prompt {
-                request
-                    .messages
-                    .insert(0, WireMessage { role: Role::System, content: Some(prompt.clone()), ..WireMessage::default() });
-            }
-            // Session instructions are framing too: one user-role
-            // message after the prompt, before history, on every
-            // round. A user role because the model should treat the
-            // text as binding direction, not as its own context
-            // block; it is never persisted, so it cannot masquerade
-            // as conversation.
-            if let Some(instructions) = &instructions {
-                let at = usize::from(system_prompt.is_some());
-                request.messages.insert(
-                    at,
-                    WireMessage {
-                        role: Role::User,
-                        content: Some(format!(
-                            "[session instructions]\n{instructions}\n[end session instructions]"
-                        )),
-                        ..WireMessage::default()
-                    },
-                );
-            }
-            // The memory index rides last in the framing block, after
-            // instructions, before history. The order is the cache
-            // story: the static prompt (byte-stable), then per-session
-            // framing that never changes mid-session. Memory itself is
-            // advisory recall; the framing text says so, because an
-            // index that reads like policy gets obeyed like policy.
-            if let Some(index) = &memory_index {
-                let at = usize::from(system_prompt.is_some())
-                    + usize::from(instructions.is_some());
-                request.messages.insert(
-                    at,
-                    WireMessage {
-                        role: Role::User,
-                        content: Some(format!(
-                            "[memory index -- frozen for this session. Entries from earlier \
-                             sessions: if what you are about to do contradicts one, name it and \
-                             ask the user before acting, unless their message already addressed \
-                             it. Entries citing a file arrive when you touch it; search_memory \
-                             finds the rest; save or correct a fact with remember (supersede a \
-                             changed fact, never rewrite it)]\n{index}\n\
-                             [end memory index]"
-                        )),
-                        ..WireMessage::default()
-                    },
-                );
-            }
-
-            // The repo map closes the framing block: per-session and
-            // frozen like the index, so the cached prefix holds.
-            if let Some(body) = &repo_map_text {
-                let at = usize::from(system_prompt.is_some())
-                    + usize::from(instructions.is_some())
-                    + usize::from(memory_index.is_some());
-                request.messages.insert(
-                    at,
-                    WireMessage {
-                        role: Role::User,
-                        content: Some(crate::repo_map::framing(body)),
-                        ..WireMessage::default()
-                    },
-                );
-            }
-
-            let mut stream = provider.stream(request);
-            let mut assistant_text = String::new();
-            let mut calls: Vec<ToolCall> = Vec::new();
-            let mut cut_off: Option<crate::CutOff> = None;
-
-            while let Some(event) = stream.next().await {
-                match event {
-                    crate::Event::Started => {}
-                    crate::Event::Token { delta } => {
-                        assistant_text.push_str(&delta);
-                        yield LoopEvent::Delta { delta };
-                    }
-                    // A reasoning model's thinking: not output. The turn
-                    // ignores it, but its arrival proves the endpoint is
-                    // up and producing.
-                    crate::Event::Reasoning { .. } => {}
-                    crate::Event::ToolCall { id, name, arguments } => {
-                        calls.push(ToolCall { id, name, arguments });
-                    }
-                    crate::Event::Usage {
-                        input_tokens,
-                        output_tokens,
-                        cached_input_tokens,
-                    } => {
-                        last_input_tokens = Some(input_tokens);
-                        yield LoopEvent::Usage {
-                            input_tokens,
-                            output_tokens,
-                            cached_input_tokens,
+                        let prompt_tokens = match last_input_tokens {
+                            Some(observed) => observed,
+                            None => estimate_tokens(&history.lock().await),
                         };
+                        let threshold = context_window.map(|window| window * 80 / 100);
+                        if let Some(threshold) = threshold
+                            && prompt_tokens > threshold
+                        {
+                            // Selection, not summarization: no model call, so
+                            // there is no provider to fail, the only way this
+                            // "fails" is nothing to select, which changes
+                            // nothing.
+                            if let Some((kept, total)) =
+                                compact_history(history.clone(), compaction_budget(context_window)).await
+                            {
+                                // The old observation describes the pre-compact
+                                // prompt; don't let it re-trigger.
+                                last_input_tokens = None;
+                                yield LoopEvent::Compacted { kept, total };
+                            }
+                        }
                     }
-                    crate::Event::CutOff { reason } => cut_off = Some(reason),
-                    crate::Event::Done => {}
-                    crate::Event::Error { message } => {
-                        yield LoopEvent::Error { message };
+                    // Superseded reads (#39): batched, so the cached prefix
+                    // breaks once per batch, not once per re-read.
+                    let pruned = crate::prune::prune_superseded(&mut history.lock().await);
+                    if let Some((reads, chars)) = pruned {
+                        yield LoopEvent::Pruned { reads, chars };
+                    }
+                    // Steering: messages the user typed mid-run join the
+                    // conversation here, the model reads them with the next
+                    // request, after the tool results it was working on.
+                    if let Some(steer) = steer.as_mut() {
+                        while let Ok(text) = steer.try_recv() {
+                            history.lock().await.push(WireMessage::user(&text));
+                            yield LoopEvent::Steered { text };
+                        }
+                    }
+                    // The request is rebuilt per round, history grows, and
+                    // the wire must see all of it. Owned into the provider:
+                    // the old draft moved the request in and cloned it back
+                    // out every round, a full deep copy of every message twice
+                    // over. A fresh shell costs only the tool specs' clone,
+                    // descriptions are framing, not payload.
+                    let mut request = Request {
+                        tools: specs.clone(),
+                        ..Request::default()
+                    };
+                    request.messages = history
+                        .lock()
+                        .await
+                        .iter()
+                        .map(WireMessage::clone)
+                        .collect::<Vec<_>>();
+                    // System prompt is framing, not record: prepended to the
+                    // request, absent from history and the DB.
+                    if let Some(prompt) = &system_prompt {
+                        request
+                            .messages
+                            .insert(0, WireMessage { role: Role::System, content: Some(prompt.clone()), ..WireMessage::default() });
+                    }
+                    // Session instructions are framing too: one user-role
+                    // message after the prompt, before history, on every
+                    // round. A user role because the model should treat the
+                    // text as binding direction, not as its own context
+                    // block; it is never persisted, so it cannot masquerade
+                    // as conversation.
+                    if let Some(instructions) = &instructions {
+                        let at = usize::from(system_prompt.is_some());
+                        request.messages.insert(
+                            at,
+                            WireMessage {
+                                role: Role::User,
+                                content: Some(format!(
+                                    "[session instructions]\n{instructions}\n[end session instructions]"
+                                )),
+                                ..WireMessage::default()
+                            },
+                        );
+                    }
+                    // The memory index rides last in the framing block, after
+                    // instructions, before history. The order is the cache
+                    // story: the static prompt (byte-stable), then per-session
+                    // framing that never changes mid-session. Memory itself is
+                    // advisory recall; the framing text says so, because an
+                    // index that reads like policy gets obeyed like policy.
+                    if let Some(index) = &memory_index {
+                        let at = usize::from(system_prompt.is_some())
+                            + usize::from(instructions.is_some());
+                        request.messages.insert(
+                            at,
+                            WireMessage {
+                                role: Role::User,
+                                content: Some(format!(
+                                    "[memory index -- frozen for this session. Entries from earlier \
+                                     sessions: if what you are about to do contradicts one, name it and \
+                                     ask the user before acting, unless their message already addressed \
+                                     it. Entries citing a file arrive when you touch it; search_memory \
+                                     finds the rest; save or correct a fact with remember (supersede a \
+                                     changed fact, never rewrite it)]\n{index}\n\
+                                     [end memory index]"
+                                )),
+                                ..WireMessage::default()
+                            },
+                        );
+                    }
+
+                    // The repo map closes the framing block: per-session and
+                    // frozen like the index, so the cached prefix holds.
+                    if let Some(body) = &repo_map_text {
+                        let at = usize::from(system_prompt.is_some())
+                            + usize::from(instructions.is_some())
+                            + usize::from(memory_index.is_some());
+                        request.messages.insert(
+                            at,
+                            WireMessage {
+                                role: Role::User,
+                                content: Some(crate::repo_map::framing(body)),
+                                ..WireMessage::default()
+                            },
+                        );
+                    }
+
+                    let mut stream = provider.stream(request);
+                    let mut assistant_text = String::new();
+                    let mut calls: Vec<ToolCall> = Vec::new();
+                    let mut cut_off: Option<crate::CutOff> = None;
+
+                    while let Some(event) = stream.next().await {
+                        match event {
+                            crate::Event::Started => {}
+                            crate::Event::Token { delta } => {
+                                assistant_text.push_str(&delta);
+                                yield LoopEvent::Delta { delta };
+                            }
+                            // A reasoning model's thinking: not output. The turn
+                            // ignores it, but its arrival proves the endpoint is
+                            // up and producing.
+                            crate::Event::Reasoning { .. } => {}
+                            crate::Event::ToolCall { id, name, arguments } => {
+                                calls.push(ToolCall { id, name, arguments });
+                            }
+                            crate::Event::Usage {
+                                input_tokens,
+                                output_tokens,
+                                cached_input_tokens,
+                            } => {
+                                last_input_tokens = Some(input_tokens);
+                                yield LoopEvent::Usage {
+                                    input_tokens,
+                                    output_tokens,
+                                    cached_input_tokens,
+                                };
+                            }
+                            crate::Event::CutOff { reason } => cut_off = Some(reason),
+                            crate::Event::Done => {}
+                            crate::Event::Error { message } => {
+                                yield LoopEvent::Error { message };
+                                return;
+                            }
+                            crate::Event::Limited { message } => {
+                                yield LoopEvent::Limited { message };
+                                return;
+                            }
+                        }
+                    }
+
+                    // A reply cut off before it finished (#66): its text stays,
+                    // marked, so the next turn knows it never finished; its tool
+                    // calls never run, since the set, or an argument, may be
+                    // missing a part; and the check doesn't run on a turn that
+                    // didn't end on its own. The turn stops here, not done.
+                    if let Some(reason) = cut_off {
+                        let mut text = assistant_text;
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&reason.note());
+                        history.lock().await.push(WireMessage::assistant(text));
+                        yield LoopEvent::CutOff { reason };
                         return;
                     }
-                    crate::Event::Limited { message } => {
-                        yield LoopEvent::Limited { message };
+
+                    // The model wants to end a turn that edited files: the
+                    // project's check runs first, as a bash call riding the
+                    // model's final message, through the same permission path
+                    // as any call the model makes (the mode decides; the card,
+                    // the sandbox and the shaping all apply).
+                    if calls.is_empty()
+                        && edited
+                        && checks_run < VERIFY_RUNS
+                        && round < max_tool_rounds
+                        && let Some(command) = verify.as_deref()
+                    {
+                        let id = format!("gertie-check-{round}");
+                        calls.push(ToolCall {
+                            id: id.clone(),
+                            name: "bash".into(),
+                            arguments: serde_json::json!({
+                                "command": command,
+                                "timeout": VERIFY_TIMEOUT_SECS,
+                            })
+                            .to_string(),
+                        });
+                        checking = Some(id);
+                        checks_run += 1;
+                        edited = false;
+                    }
+
+                    if calls.is_empty() {
+                        history
+                            .lock()
+                            .await
+                            .push(WireMessage::assistant(assistant_text));
+                        // A steer landing on what would be the final round buys
+                        // another one: the message joins the history and the
+                        // loop turns back to answer it. The round budget still
+                        // bounds this, steering is not an infinite ladder.
+                        let mut steered = Vec::new();
+                        if let Some(steer) = steer.as_mut() {
+                            while let Ok(text) = steer.try_recv() {
+                                steered.push(text);
+                            }
+                        }
+                        if !steered.is_empty() {
+                            for text in steered {
+                                history.lock().await.push(WireMessage::user(&text));
+                                yield LoopEvent::Steered { text };
+                            }
+                            continue;
+                        }
+                        yield LoopEvent::Done;
                         return;
                     }
-                }
-            }
 
-            // A reply cut off before it finished (#66): its text stays,
-            // marked, so the next turn knows it never finished; its tool
-            // calls never run, since the set, or an argument, may be
-            // missing a part; and the check doesn't run on a turn that
-            // didn't end on its own. The turn stops here, not done.
-            if let Some(reason) = cut_off {
-                let mut text = assistant_text;
-                if !text.is_empty() {
-                    text.push_str("\n\n");
+                    history
+                        .lock()
+                        .await
+                        .push(WireMessage::assistant_with_tool_calls(
+                            if assistant_text.is_empty() { None } else { Some(assistant_text) },
+                            calls.clone(),
+                        ));
+                    yield LoopEvent::ToolsCalled { calls: calls.clone() };
+                    calls
                 }
-                text.push_str(&reason.note());
-                history.lock().await.push(WireMessage::assistant(text));
-                yield LoopEvent::CutOff { reason };
-                return;
-            }
-
-            // The model wants to end a turn that edited files: the
-            // project's check runs first, as a bash call riding the
-            // model's final message, through the same permission path
-            // as any call the model makes (the mode decides; the card,
-            // the sandbox and the shaping all apply).
-            if calls.is_empty()
-                && edited
-                && checks_run < VERIFY_RUNS
-                && round < max_tool_rounds
-                && let Some(command) = verify.as_deref()
-            {
-                let id = format!("gertie-check-{round}");
-                calls.push(ToolCall {
-                    id: id.clone(),
-                    name: "bash".into(),
-                    arguments: serde_json::json!({
-                        "command": command,
-                        "timeout": VERIFY_TIMEOUT_SECS,
-                    })
-                    .to_string(),
-                });
-                checking = Some(id);
-                checks_run += 1;
-                edited = false;
-            }
-
-            if calls.is_empty() {
-                history
-                    .lock()
-                    .await
-                    .push(WireMessage::assistant(assistant_text));
-                // A steer landing on what would be the final round buys
-                // another one: the message joins the history and the
-                // loop turns back to answer it. The round budget still
-                // bounds this, steering is not an infinite ladder.
-                let mut steered = Vec::new();
-                if let Some(steer) = steer.as_mut() {
-                    while let Ok(text) = steer.try_recv() {
-                        steered.push(text);
-                    }
-                }
-                if !steered.is_empty() {
-                    for text in steered {
-                        history.lock().await.push(WireMessage::user(&text));
-                        yield LoopEvent::Steered { text };
-                    }
-                    continue;
-                }
-                yield LoopEvent::Done;
-                return;
-            }
-
+            };
             let mut check_outcome: Option<CheckVerdict> = None;
-            history
-                .lock()
-                .await
-                .push(WireMessage::assistant_with_tool_calls(
-                    if assistant_text.is_empty() { None } else { Some(assistant_text) },
-                    calls.clone(),
-                ));
-            yield LoopEvent::ToolsCalled { calls: calls.clone() };
 
             for call in calls {
                 // Images a tool produced (#50): only a tool that ran
@@ -736,11 +766,15 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // (a screenshot of a workspace page).
                             let contained = (sandbox_bash && call.name == "bash")
                                 || (!tool.third_party() && tool.contained(&call.arguments));
-                            let pre_approved = permission_mode.auto_allows(
-                                checkpoint_target.is_some(),
-                                contained,
-                                tool.third_party(),
-                            );
+                            // A resumed call asks whatever the mode: it
+                            // was waiting on a person when the app
+                            // closed, and reopening a chat is no yes.
+                            let pre_approved = !resumed_ids.contains(&call.id)
+                                && permission_mode.auto_allows(
+                                    checkpoint_target.is_some(),
+                                    contained,
+                                    tool.third_party(),
+                                );
                             let decision = match (&permission_broker, pre_approved) {
                                 // The mode settled it before any ask.
                                 // The run still surfaces as a started
@@ -1384,6 +1418,43 @@ fn contained(root: &std::path::Path, path: &std::path::Path) -> Option<std::path
                 tail.push(last);
             }
         }
+    }
+}
+
+/// What a call's target file looks like now (#58): a hash of its bytes,
+/// "absent" when it doesn't exist, None when the call names no file in
+/// the workspace. Compared across a quit, it says whether the file a
+/// waiting card would change was changed meanwhile.
+pub fn target_fingerprint(call: &ToolCall, root: &std::path::Path) -> Option<String> {
+    use sha2::Digest as _;
+    let path = checkpoint_path(&call.arguments, Some(root))?;
+    Some(match std::fs::read(&path) {
+        Ok(bytes) => format!("{:x}", sha2::Sha256::digest(&bytes)),
+        Err(_) => "absent".to_string(),
+    })
+}
+
+/// Puts a resumed round's calls (#58) back on the assistant message
+/// they came from, after the ones that got answers, or on a new one when
+/// the round left nothing in history (it said nothing and none of its
+/// calls had answered). Calls already there are not doubled.
+pub(crate) fn attach_resumed_calls(history: &mut Vec<WireMessage>, calls: &[ToolCall]) {
+    let trailing_tools = history
+        .iter()
+        .rev()
+        .take_while(|message| message.role == Role::Tool)
+        .count();
+    let round = history.len().checked_sub(trailing_tools + 1);
+    match round.filter(|&at| history[at].role == Role::Assistant) {
+        Some(at) => {
+            let message = &mut history[at];
+            for call in calls {
+                if !message.tool_calls.iter().any(|known| known.id == call.id) {
+                    message.tool_calls.push(call.clone());
+                }
+            }
+        }
+        None => history.push(WireMessage::assistant_with_tool_calls(None, calls.to_vec())),
     }
 }
 
@@ -2274,6 +2345,137 @@ mod tests {
                 .count(),
             1,
             "no second user row: the resume continued the existing history"
+        );
+    }
+
+    /// A chat reopened with a card that was waiting when the app closed
+    /// (#58): the rest of the round runs first, the waiting call asks
+    /// again even in a mode that would pre-approve it, and only then is
+    /// the model asked, with the whole round in its history.
+    #[test]
+    fn a_resumed_round_runs_its_calls_then_asks_the_model() {
+        let read = ToolCall {
+            id: "r1".into(),
+            name: "stub".into(),
+            arguments: "{}".into(),
+        };
+        let write = ToolCall {
+            id: "w1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        };
+        // As a reload rebuilds it: the round's answered call only.
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(vec![
+            WireMessage::user("go"),
+            WireMessage::assistant_with_tool_calls(Some("on it".into()), vec![read.clone()]),
+            WireMessage::tool_result(&read, "read"),
+        ]));
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![vec![
+                Event::Token {
+                    delta: "written".into(),
+                },
+                Event::Done,
+            ]]),
+        });
+        let write_tool = StubTool::new("write_file", true, "wrote it");
+        let (mut spec, broker) = turn(
+            provider.clone(),
+            registry(&[Arc::new(write_tool)]),
+            history.clone(),
+            "ignored",
+        );
+        spec.user_message = None;
+        spec.resume_calls = vec![write.clone()];
+        spec.permission_mode = PermissionMode::FullAccess;
+        let asked = std::sync::Mutex::new(Vec::new());
+        let events = drain(run_turn(spec), &broker, |call| {
+            asked.lock().unwrap().push(call.id.clone());
+            PermissionDecision::Approve
+        });
+
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec!["w1".to_string()],
+            "the waiting call asks again, whatever the mode"
+        );
+        assert_eq!(tool_result(&events, "write_file"), "wrote it");
+        assert!(matches!(events.last(), Some(LoopEvent::Done)));
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the model is asked once, after the round");
+        let sent = &seen[0].messages;
+        let round = sent
+            .iter()
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .expect("the round's assistant message");
+        assert_eq!(round.tool_calls, vec![read, write.clone()]);
+        assert!(
+            sent.iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("w1"))
+        );
+    }
+
+    #[test]
+    fn resumed_calls_rejoin_their_round_or_open_one() {
+        let read = ToolCall {
+            id: "r1".into(),
+            name: "stub".into(),
+            arguments: "{}".into(),
+        };
+        let write = ToolCall {
+            id: "w1".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        };
+        // After answered calls: they join the same assistant message.
+        let mut history = vec![
+            WireMessage::user("go"),
+            WireMessage::assistant_with_tool_calls(None, vec![read.clone()]),
+            WireMessage::tool_result(&read, "read"),
+        ];
+        attach_resumed_calls(&mut history, std::slice::from_ref(&write));
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].tool_calls, vec![read.clone(), write.clone()]);
+        // Twice is the same as once.
+        attach_resumed_calls(&mut history, std::slice::from_ref(&write));
+        assert_eq!(history[1].tool_calls.len(), 2);
+        // A round that narrated, then waited on its first call.
+        let mut narrated = vec![WireMessage::user("go"), WireMessage::assistant("let me")];
+        attach_resumed_calls(&mut narrated, std::slice::from_ref(&write));
+        assert_eq!(narrated.len(), 2);
+        assert_eq!(narrated[1].tool_calls, vec![write.clone()]);
+        // A round that left nothing in history.
+        let mut bare = vec![WireMessage::user("go")];
+        attach_resumed_calls(&mut bare, std::slice::from_ref(&write));
+        assert_eq!(bare.len(), 2);
+        assert_eq!(bare[1].tool_calls, vec![write]);
+    }
+
+    #[test]
+    fn a_fingerprint_tells_a_changed_file_from_an_unchanged_one() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let call = ToolCall {
+            id: "w1".into(),
+            name: "write_file".into(),
+            arguments: r#"{"path": "notes.md"}"#.into(),
+        };
+        assert_eq!(target_fingerprint(&call, &root).as_deref(), Some("absent"));
+        std::fs::write(root.join("notes.md"), "one").unwrap();
+        let first = target_fingerprint(&call, &root);
+        assert_eq!(target_fingerprint(&call, &root), first);
+        std::fs::write(root.join("notes.md"), "two").unwrap();
+        assert_ne!(target_fingerprint(&call, &root), first);
+        let bash = ToolCall {
+            id: "b1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command": "ls"}"#.into(),
+        };
+        assert_eq!(
+            target_fingerprint(&bash, &root),
+            None,
+            "no file, no fingerprint"
         );
     }
 
