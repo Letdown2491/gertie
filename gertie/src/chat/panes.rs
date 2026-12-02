@@ -669,9 +669,8 @@ impl ChatView {
     /// it was folded, scrolls to the card and lights it briefly.
     pub(crate) fn reveal_card(&mut self, call: usize, number: usize, cx: &mut Context<Self>) {
         let (start, _) = self.span_around(call);
-        self.work_focus = Some(call);
+        self.scroll_to_call = Some(call);
         self.work_open = true;
-        self.pending_card_scroll = Some(number);
         self.flash = Some((Flash::Card { start, number }, std::time::Instant::now()));
         self.schedule_flash_end(cx);
         cx.notify();
@@ -1089,21 +1088,6 @@ impl ChatView {
     /// turn; else the latest turn when it did work; else, opened by
     /// hand from the strip, the most recent turn that did.
     pub(crate) fn work_view(&self) -> Option<WorkView> {
-        // A mark clicked in an earlier turn shows that turn's work.
-        if let Some(focus) = self.work_focus.filter(|_| !self.streaming)
-            && focus < self.turns.len()
-        {
-            let (start, end) = self.span_around(focus);
-            let shape = self.shape_of(start, end);
-            if !shape.chat_only() {
-                return Some(WorkView {
-                    start,
-                    end,
-                    running: false,
-                    shape,
-                });
-            }
-        }
         let (start, end) = self.latest_span();
         let shape = self.shape_of(start, end);
         if self.streaming || !shape.chat_only() {
@@ -1135,6 +1119,64 @@ impl ChatView {
             cursor = earlier_start;
         }
         None
+    }
+
+    /// A turn in one sentence, for the header and its separator in the
+    /// log (#98), with the files it changed and the files it read.
+    pub(crate) fn turn_summary(
+        &self,
+        start: usize,
+        end: usize,
+        shape: &Shape,
+    ) -> (String, usize, usize) {
+        let mut facts = status::StatusFacts::default();
+        for turn in &self.turns[start..end] {
+            if let Turn::Tool {
+                call,
+                status: ToolStatus::Done(result),
+                ..
+            } = turn
+            {
+                facts.fold_tool(&call.name, &call.arguments, result, &self.workspace_root);
+            }
+        }
+        let changed = facts
+            .touched
+            .iter()
+            .filter(|(_, touch)| *touch == status::Touch::Edited)
+            .count();
+        let read = facts.touched.len() - changed;
+        let plural = |count: usize, one: &str, many: &str| {
+            if count == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{count} {many}")
+            }
+        };
+        let mut parts = Vec::new();
+        if changed > 0 {
+            parts.push(format!("{} changed", plural(changed, "file", "files")));
+        }
+        match self.check_verdict(shape) {
+            Some(true) => parts.push("the check passed".to_string()),
+            Some(false) => parts.push("the check failed".to_string()),
+            None => {}
+        }
+        if parts.is_empty() {
+            let steps = shape.work().count();
+            if steps == 0 && read == 0 {
+                parts.push("a reply, no work".to_string());
+            } else if steps == 0 {
+                parts.push(format!("{} read", plural(read, "file", "files")));
+            } else {
+                parts.push(format!("{} ran", plural(steps, "step", "steps")));
+            }
+        }
+        let mut sentence = parts.join(", ");
+        if let Some(first) = sentence.get(..1) {
+            sentence = format!("{}{}.", first.to_uppercase(), &sentence[1..]);
+        }
+        (sentence, changed, read)
     }
 
     /// The sidebar's width, the rail or the full list.
@@ -1668,32 +1710,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = ink::palette(cx);
-        // The touched files, folded the column's way over this span.
-        let mut facts = status::StatusFacts::default();
-        for turn in &self.turns[view.start..view.end] {
-            if let Turn::Tool {
-                call,
-                status: ToolStatus::Done(result),
-                ..
-            } = turn
-            {
-                facts.fold_tool(&call.name, &call.arguments, result, &self.workspace_root);
-            }
-        }
-        let changed = facts
-            .touched
-            .iter()
-            .filter(|(_, touch)| *touch == status::Touch::Edited)
-            .count();
-        let read = facts.touched.len() - changed;
-        let check = self.check_verdict(&view.shape);
-        let plural = |count: usize, one: &str, many: &str| {
-            if count == 1 {
-                format!("1 {one}")
-            } else {
-                format!("{count} {many}")
-            }
-        };
+        let (sentence, changed, read) = self.turn_summary(view.start, view.end, &view.shape);
         let header_line = if view.running {
             div()
                 .font_family(ink::SERIF)
@@ -1702,25 +1719,6 @@ impl ChatView {
                 .child("the work")
                 .into_any_element()
         } else {
-            let mut parts = Vec::new();
-            if changed > 0 {
-                parts.push(format!("{} changed", plural(changed, "file", "files")));
-            }
-            match check {
-                Some(true) => parts.push("the check passed".to_string()),
-                Some(false) => parts.push("the check failed".to_string()),
-                None => {}
-            }
-            if parts.is_empty() {
-                parts.push(format!(
-                    "{} ran",
-                    plural(view.shape.work().count(), "step", "steps")
-                ));
-            }
-            let mut sentence = parts.join(", ");
-            if let Some(first) = sentence.get(..1) {
-                sentence = format!("{}{}.", first.to_uppercase(), &sentence[1..]);
-            }
             v_flex()
                 .gap_1()
                 .child(
@@ -1826,7 +1824,7 @@ impl ChatView {
         // actions after the last step.
         let waiting: std::collections::HashMap<usize, AnyElement> =
             card_indices.into_iter().zip(cards.drain(..)).collect();
-        let lines = self.render_live_lines(&view, waiting, pal, cx);
+        let lines = self.render_session_log(&view, waiting, pal, cx);
         cards.extend(lines);
         let actions = (!view.running).then(|| {
             let review_index = view.shape.work().last().map(|item| item.index);
@@ -2391,7 +2389,7 @@ impl ChatView {
                 row = row.child(div().flex_1().h(px(2.)).bg(pal.ink_line));
             }
             let index = *index;
-            let tip = format!("Return to before: {}", display_text(question));
+            let tip = format!("Find in the log: {}", display_text(question));
             row = row.child(
                 div()
                     .id(SharedString::from(format!("checkpoint-{index}")))
@@ -2401,7 +2399,7 @@ impl ChatView {
                     .justify_center()
                     .cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.begin_rewind(index, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.find_checkpoint(index, cx)))
                     .child(
                         div()
                             .size(px(11.))
@@ -2451,7 +2449,7 @@ impl ChatView {
                             .font_family(ink::SANS)
                             .text_size(px(11.5))
                             .text_color(pal.ink_muted.opacity(0.8))
-                            .child("click one to return the workspace to it"),
+                            .child("click one to find it in the log"),
                     ),
             )
             .child(row)
@@ -2536,7 +2534,7 @@ impl ChatView {
                     .mt_4()
                     .items_center()
                     .children(shown.into_iter().map(|(index, question)| {
-                        let tip = format!("Return to before: {}", display_text(&question));
+                        let tip = format!("Find in the log: {}", display_text(&question));
                         v_flex()
                             .items_center()
                             .child(div().w(px(2.)).h(px(10.)).bg(pal.ink_line))
@@ -2552,7 +2550,7 @@ impl ChatView {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.begin_rewind(index, cx)
+                                        this.find_checkpoint(index, cx)
                                     }))
                                     .child(
                                         div()

@@ -706,6 +706,129 @@ fn a_silent_reply_reads_as_no_reply_until_the_model_speaks() {
     assert!(cleared, "the next delta clears the silence");
 }
 
+/// #98: the work side is one log for the session, a separator per
+/// question; a checkpoint dot finds its place without rewinding, and
+/// returning is the separator's own button, through the confirm.
+#[test]
+fn checkpoints_are_places_in_one_log_for_the_session() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("log.toml"),
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"read_file\"\narguments = '{\"path\": \"a.rs\"}'\n\n\
+         [[steps.tool_calls]]\nname = \"write_file\"\n\
+         arguments = '{\"path\": \"b.rs\", \"content\": \"fn b() {}\"}'\n\n\
+         [[steps]]\ntext = 'read it'\n\n\
+         [[steps]]\ntext = 'just words'\n",
+    )
+    .expect("scenario file");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    std::fs::write(workspace.path().join("a.rs"), "fn a() {}\n").expect("a.rs");
+    let snapshots_dir = tempfile::tempdir().expect("snapshots dir");
+    let snapshots =
+        Arc::new(gertie_core::SnapshotStore::open(snapshots_dir.path()).expect("snapshot store"));
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "log".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        Some(snapshots),
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios, workspace, snapshots_dir];
+    let settle_turn = |fixture: &mut Fixture| {
+        for _ in 0..4000 {
+            pump(fixture, 1);
+            let streaming = fixture.cx.update(|cx| {
+                fixture
+                    .view
+                    .upgrade()
+                    .expect("view alive")
+                    .read(cx)
+                    .streaming_state_for_test()
+            });
+            if !streaming {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the turn never settled");
+    };
+    // Edits run unasked, so each turn settles on its own.
+    fixture.act(|window, cx| {
+        window.click("mode-chip", cx);
+        window.click("mode-menu-accept-edits", cx);
+    });
+    for message in ["look at a", "thanks"] {
+        fixture.act(|window, cx| {
+            window.input(message, cx);
+            window.press("enter", cx);
+        });
+        pump(&mut fixture, 3);
+        settle_turn(&mut fixture);
+    }
+    // The work side holds what the session did: open it if folded.
+    fixture.act(|window, cx| {
+        if window.try_find("work-pane").is_none() {
+            window.click("work-open", cx);
+        }
+    });
+    let (log, questions) = fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        let chat = view.read(cx);
+        (chat.session_log_for_test(), chat.log_questions_for_test())
+    });
+    assert_eq!(
+        log,
+        vec![
+            "§ look at a".to_string(),
+            "Read a.rs".to_string(),
+            "1. Wrote b.rs: +1 −0".to_string(),
+            "§ thanks".to_string(),
+        ]
+    );
+    let first = questions[0];
+    // A dot finds the place; nothing rewinds. (The dots sit under the
+    // log, past the test window's edge: the click's own call.)
+    let view = fixture.view.clone();
+    fixture.act(|_window, cx| {
+        view.upgrade()
+            .expect("view alive")
+            .update(cx, |chat, cx| chat.find_checkpoint(first, cx));
+    });
+    fixture.act(|window, _| {
+        assert!(window.try_find(format!("log-question-{first}")).is_some());
+        assert!(
+            window.try_find("rewind-cancel").is_none(),
+            "a dot never rewinds"
+        );
+    });
+    // Returning is the separator's button, and it asks first.
+    fixture.act(|window, cx| window.click(format!("return-{first}"), cx));
+    fixture.act(|window, _| {
+        assert!(
+            window.try_find("rewind-cancel").is_some(),
+            "returning goes through the confirm"
+        );
+    });
+}
+
 /// #101: while the turn runs, the work side is a now line and a list,
 /// oldest first: the reads folded into one line, then the write, its
 /// line saying it waits on the user, and the now line saying so too.

@@ -856,11 +856,12 @@ pub struct ChatView {
     /// The rail's open popover: which project (None: Other) and the
     /// height it opened at.
     rail_popover: Option<(Option<i64>, f32)>,
-    /// A mark clicked in an earlier turn: the work side shows that
-    /// turn (a row index inside it) until the next turn starts.
-    work_focus: Option<usize>,
-    /// The card a words mark asked for, scrolled to on the next render.
-    pending_card_scroll: Option<usize>,
+    /// The step a words mark asked for (its call's row): the log opens
+    /// its card and scrolls to it on the next render (#98).
+    pub(crate) scroll_to_call: Option<usize>,
+    /// The checkpoint a dot asked for (its question's row): the log
+    /// scrolls to its separator on the next render (#98).
+    pub(crate) scroll_to_checkpoint: Option<usize>,
     /// What a clicked mark lit, and when.
     flash: Option<(crate::chat::panes::Flash, std::time::Instant)>,
     /// The folded work side, opened by hand from its strip.
@@ -1308,8 +1309,8 @@ impl ChatView {
             status_collapsed: false,
             call_kinds: Default::default(),
             work_open: false,
-            work_focus: None,
-            pending_card_scroll: None,
+            scroll_to_call: None,
+            scroll_to_checkpoint: None,
             flash: None,
             rail_popover: None,
             work_scroll: gpui_kit::ScrollHandle::new(),
@@ -1956,7 +1957,6 @@ impl ChatView {
         self.markdown_cache.borrow_mut().clear();
         self.tool_face.borrow_mut().clear();
         self.change_spans.borrow_mut().clear();
-        self.work_focus = None;
         self.flash = None;
         self.tool_starts.clear();
         // Pending writes' before-content (whole files) belongs to the
@@ -2096,7 +2096,6 @@ impl ChatView {
         self.markdown_cache.borrow_mut().clear();
         self.tool_face.borrow_mut().clear();
         self.change_spans.borrow_mut().clear();
-        self.work_focus = None;
         self.flash = None;
         cx.notify();
     }
