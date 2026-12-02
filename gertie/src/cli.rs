@@ -24,7 +24,9 @@ USAGE:
                                      --endpoint NAME limits it, repeatable;
                                      --set KEY=VALUE tries a profile
                                      (memory_writes, tool_guidance, repo_map,
-                                     workspace_state)
+                                     workspace_state); --baselines also runs
+                                     each model with no memory and with the
+                                     files only (three times the calls)
     gertie eval nav                  score each model on finding code, with
                                      the repo map and without (live calls);
                                      --endpoint NAME limits it, repeatable
@@ -85,6 +87,8 @@ pub enum Command {
     /// `endpoints` empty means every configured endpoint.
     Eval {
         config: Option<PathBuf>,
+        /// Also run the no-memory and files-only arms (#46).
+        baselines: bool,
         endpoints: Vec<String>,
         /// `--set key=value`: a profile to try, not saved.
         settings: Vec<String>,
@@ -136,6 +140,7 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
     let mut eval = false;
     let mut endpoints: Vec<String> = Vec::new();
     let mut settings: Vec<String> = Vec::new();
+    let mut baselines = false;
 
     let mut index = 0;
     while index < arguments.len() {
@@ -157,6 +162,7 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 };
                 endpoints.push(value.clone());
             }
+            "--baselines" if eval => baselines = true,
             "--set" if eval => {
                 index += 1;
                 let Some(value) = arguments.get(index) else {
@@ -194,10 +200,18 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
         return match positional.as_slice() {
             [suite] if suite == "memory" => Ok(Command::Eval {
                 config,
+                baselines,
                 endpoints,
                 settings,
             }),
             [suite] if suite == "nav" => {
+                if baselines {
+                    return Err(UsageError(
+                        "--baselines belongs to eval memory (eval nav compares with and \
+                         without the repo map already)"
+                            .into(),
+                    ));
+                }
                 if !settings.is_empty() {
                     return Err(UsageError(
                         "eval nav varies the repo map itself; --set belongs to eval memory".into(),
@@ -439,6 +453,7 @@ mod tests {
             parse_arguments(&["eval", "memory"]).unwrap(),
             Command::Eval {
                 config: None,
+                baselines: false,
                 endpoints: Vec::new(),
                 settings: Vec::new()
             }
@@ -447,6 +462,7 @@ mod tests {
             parse_arguments(&["eval", "memory", "--endpoint", "a", "--endpoint", "b"]).unwrap(),
             Command::Eval {
                 config: None,
+                baselines: false,
                 endpoints: vec!["a".into(), "b".into()],
                 settings: Vec::new()
             }
@@ -455,6 +471,7 @@ mod tests {
             parse_arguments(&["eval", "memory", "--set", "tool_guidance=terse"]).unwrap(),
             Command::Eval {
                 config: None,
+                baselines: false,
                 endpoints: Vec::new(),
                 settings: vec!["tool_guidance=terse".into()]
             }
@@ -489,6 +506,16 @@ mod tests {
             }
         );
         assert!(parse_arguments(&["eval", "handoff", "--set", "repo_map=false"]).is_err());
+        assert_eq!(
+            parse_arguments(&["eval", "memory", "--baselines"]).unwrap(),
+            Command::Eval {
+                config: None,
+                baselines: true,
+                endpoints: Vec::new(),
+                settings: Vec::new()
+            }
+        );
+        assert!(parse_arguments(&["eval", "nav", "--baselines"]).is_err());
         assert!(parse_arguments(&["eval"]).is_err());
         assert!(parse_arguments(&["eval", "speed"]).is_err());
         assert!(parse_arguments(&["run", "--endpoint", "a", "hi"]).is_err());
