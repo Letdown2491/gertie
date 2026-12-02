@@ -16,6 +16,7 @@ pub mod provider;
 pub mod prune;
 pub mod repo_map;
 pub mod request;
+pub mod sent;
 pub mod snapshot;
 #[doc(hidden)]
 pub mod testing;
@@ -366,6 +367,9 @@ impl SessionStore {
             // turn runs them. Cleared when the turn ends; one that
             // outlives the app is a round to resume on reopen.
             ("open_round", "TEXT"),
+            // What the last turn sent (#59), as JSON: the one request
+            // a chat keeps across restarts.
+            ("last_sent", "TEXT"),
         ] {
             if !session_columns.contains(&column.to_string()) {
                 connection.execute(
@@ -648,6 +652,36 @@ impl SessionStore {
             rusqlite::params![session_id.0 as i64, round.to_json()],
         )?;
         Ok(())
+    }
+
+    /// Keeps what the session's latest turn sent (#59), replacing the
+    /// one before.
+    pub fn save_last_sent(
+        &self,
+        session_id: SessionId,
+        sent: &sent::LastSent,
+    ) -> Result<(), rusqlite::Error> {
+        let text = serde_json::to_string(sent).unwrap_or_default();
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE sessions SET last_sent = ?2 WHERE id = ?1",
+            rusqlite::params![session_id.0 as i64, text],
+        )?;
+        Ok(())
+    }
+
+    /// What the session's latest turn sent, if it was kept.
+    pub fn last_sent(&self, session_id: SessionId) -> Option<sent::LastSent> {
+        let connection = self.connection.lock().unwrap();
+        let text: Option<String> = connection
+            .query_row(
+                "SELECT last_sent FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.0 as i64],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        serde_json::from_str(&text?).ok()
     }
 
     /// The turn ended (done, stopped, errored, cut off): no round is
@@ -2678,5 +2712,34 @@ mod tests {
         assert_eq!(loaded.unanswered(&answered), vec![call("w1")]);
         store.clear_open_round(session).unwrap();
         assert_eq!(store.open_round(session), None);
+    }
+
+    /// The last turn's request outlives the app (#59).
+    #[test]
+    fn the_last_request_sent_survives_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("store.db");
+        let kept = sent::LastSent {
+            anchor: 7,
+            request: sent::SentRequest::build(
+                &request::Request {
+                    messages: vec![request::WireMessage::user("hi")],
+                    ..request::Request::default()
+                },
+                &[],
+                &sent::PrunedSizes::new(),
+            ),
+            input_tokens: Some(12),
+            cached_tokens: 4,
+        };
+        let session = {
+            let store = SessionStore::open(&path).unwrap();
+            let session = store.create_session("t").unwrap();
+            assert_eq!(store.last_sent(session), None);
+            store.save_last_sent(session, &kept).unwrap();
+            session
+        };
+        let store = SessionStore::open(&path).unwrap();
+        assert_eq!(store.last_sent(session), Some(kept));
     }
 }

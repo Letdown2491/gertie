@@ -191,6 +191,7 @@ impl ChatView {
                             // restarts even though the activity string
                             // may not change.
                             this.last_event_at = Instant::now();
+                            this.on_sent_usage(input_tokens, cached_input_tokens);
                             this.usage.0 += input_tokens;
                             this.usage.1 += output_tokens;
                             // The last request's prompt + completion is
@@ -214,6 +215,9 @@ impl ChatView {
                     // The model's view shrank; the transcript keeps
                     // every read whole, so there is nothing to redraw.
                     LoopEvent::Pruned { .. } => {}
+                    LoopEvent::Sent { request } => {
+                        let _ = this.update(cx, |this, _| this.on_sent(request));
+                    }
                     // The check's bash card and result are already in
                     // the transcript; the verdict needs no extra row.
                     LoopEvent::Checked { passed } => {
@@ -280,6 +284,8 @@ impl ChatView {
                 // The turn ended while the app was up: no round is
                 // left to resume (#58).
                 this.close_open_round();
+                // Its last request is the one the chat keeps (#59).
+                this.keep_last_sent();
                 this.streaming_assistant = None;
                 // The run's clock closes here. A queued follow-up
                 // reopens it (accumulated); a plain completion leaves

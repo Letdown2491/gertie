@@ -380,6 +380,7 @@ pub(crate) fn pump(
                         if passed { "passed" } else { "failed" }
                     );
                 }
+                LoopEvent::Sent { .. } => {}
                 LoopEvent::Pruned { reads, chars } => {
                     eprintln!(
                         "· {reads} superseded read{} collapsed, about {} tokens no longer re-sent",
