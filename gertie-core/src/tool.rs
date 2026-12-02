@@ -180,6 +180,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether the model is told about the tool this turn. A tool that
+    /// can't do anything yet (nostr before the user logs in) stays out
+    /// of the tool list, so it costs no tokens; the list is read at
+    /// each turn's start.
+    fn offered(&self) -> bool {
+        true
+    }
+
     /// Whether the capability comes from outside gertie, an MCP server,
     /// whose path handling and side effects gertie cannot vouch for.
     /// Third-party tools face the prompt in every mode except the one

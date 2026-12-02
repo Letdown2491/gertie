@@ -36,6 +36,9 @@ fn main() {
         Ok(gertie::cli::Command::EvalState { config, endpoints }) => {
             std::process::exit(gertie::eval_state::run(config, endpoints))
         }
+        Ok(gertie::cli::Command::EvalNostr { config, endpoints }) => {
+            std::process::exit(gertie::eval_nostr::run(config, endpoints))
+        }
         Ok(gertie::cli::Command::EvalHandoff { config, endpoints }) => {
             std::process::exit(gertie::eval_handoff::run(config, endpoints))
         }

@@ -186,6 +186,7 @@ pub type ToolRegistry = Arc<BTreeMap<String, Arc<dyn Tool>>>;
 pub fn tool_specs(tools: &ToolRegistry, guidance: crate::tool::ToolGuidance) -> Vec<ToolSpec> {
     tools
         .values()
+        .filter(|tool| tool.offered())
         .map(|tool| match guidance {
             crate::tool::ToolGuidance::Standard => ToolSpec {
                 name: tool.name().to_string(),
