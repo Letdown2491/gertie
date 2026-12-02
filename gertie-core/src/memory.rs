@@ -253,7 +253,8 @@ pub fn review_stats(store: &crate::SessionStore, window: usize) -> Vec<ReviewSta
         .with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT proposer, \
-                            SUM(verdict = 'approved'), COUNT(*) FROM ( \
+                            SUM(verdict IN ('approved', 'edited')), COUNT(*), \
+                            SUM(verdict = 'edited') FROM ( \
                          SELECT proposer, verdict, ROW_NUMBER() OVER ( \
                              PARTITION BY proposer ORDER BY id DESC) AS n \
                          FROM memory_reviews) \
@@ -265,6 +266,7 @@ pub fn review_stats(store: &crate::SessionStore, window: usize) -> Vec<ReviewSta
                         proposer: row.get(0)?,
                         approved: row.get::<_, i64>(1)? as usize,
                         reviewed: row.get::<_, i64>(2)? as usize,
+                        edited: row.get::<_, i64>(3)? as usize,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -380,8 +382,30 @@ pub fn project_label(workspace: &Path, project: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewStats {
     pub proposer: String,
+    /// Kept, edited ones included: an edited fact was still accepted.
     pub approved: usize,
     pub reviewed: usize,
+    /// Of the approved, how many the human kept only after fixing.
+    pub edited: usize,
+}
+
+/// The human's answer on a memory card (#49): keep, keep and fix the
+/// wording in the panel, or let go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    Edited,
+    Rejected,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Approved => "approved",
+            Verdict::Edited => "edited",
+            Verdict::Rejected => "rejected",
+        }
+    }
 }
 
 impl ReviewStats {
@@ -1260,7 +1284,7 @@ impl MemoryStore {
         proposer: &str,
         ops: &[Op],
         flagged: bool,
-        approved: bool,
+        verdict: Verdict,
     ) -> rusqlite::Result<()> {
         self.store.with_connection(|connection| {
             for op in ops {
@@ -1268,12 +1292,7 @@ impl MemoryStore {
                 connection.execute(
                     "INSERT INTO memory_reviews (proposer, op, origin, verdict) \
                      VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![
-                        proposer,
-                        kind,
-                        origin,
-                        if approved { "approved" } else { "rejected" }
-                    ],
+                    rusqlite::params![proposer, kind, origin, verdict.as_str()],
                 )?;
             }
             Ok(())
@@ -4221,16 +4240,21 @@ mod tests {
                     "ppq/cheap",
                     &[add(None), Op::Archive { id: "p1".into() }],
                     false,
-                    true,
+                    Verdict::Edited,
                 )
                 .unwrap();
             for _ in 0..10 {
                 store
-                    .record_review("ppq/cheap", &[add(None)], false, false)
+                    .record_review("ppq/cheap", &[add(None)], false, Verdict::Rejected)
                     .unwrap();
             }
             store
-                .record_review("gertie", &[add(Some(VERIFIED_SOURCE))], false, true)
+                .record_review(
+                    "gertie",
+                    &[add(Some(VERIFIED_SOURCE))],
+                    false,
+                    Verdict::Approved,
+                )
                 .unwrap();
         }
         let store = open();
@@ -4241,12 +4265,14 @@ mod tests {
                 ReviewStats {
                     proposer: "ppq/cheap".into(),
                     approved: 2,
-                    reviewed: 12
+                    reviewed: 12,
+                    edited: 2
                 },
                 ReviewStats {
                     proposer: "gertie".into(),
                     approved: 1,
-                    reviewed: 1
+                    reviewed: 1,
+                    edited: 0
                 },
             ]
         );
