@@ -1,6 +1,7 @@
-//! The provider log (#91): stalls, retries and failures, one line each,
-//! so a turn that went quiet can be explained afterwards. Off until the
-//! app names a file; never holds a key, a prompt or a reply.
+//! The provider log (#91): stalls, retries and failures, and each
+//! reply's timing, one line each, so a turn that went quiet or slow
+//! can be explained afterwards. Off until the app names a file; never
+//! holds a key, a prompt or a reply.
 
 use crate::Endpoint;
 use std::io::Write as _;
@@ -41,6 +42,72 @@ pub(crate) fn record(endpoint: &Endpoint, what: &str) {
         .open(path)
     {
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Where a reply's time went, as the log line says it: how long until
+/// the endpoint first said anything, how long it spent reasoning, when
+/// the answer (text or a tool call) began, and when it ended. A slow
+/// turn reads as the endpoint queueing, the model thinking, or a long
+/// answer, each with its number.
+pub(crate) struct Timing {
+    started: std::time::Instant,
+    first_heard: Option<std::time::Duration>,
+    reasoning: Option<(std::time::Duration, std::time::Duration)>,
+    answer: Option<std::time::Duration>,
+    usage: Option<(u64, u64, u64)>,
+}
+
+impl Timing {
+    pub(crate) fn start() -> Self {
+        Timing {
+            started: std::time::Instant::now(),
+            first_heard: None,
+            reasoning: None,
+            answer: None,
+            usage: None,
+        }
+    }
+
+    pub(crate) fn saw(&mut self, event: &gertie_core::Event) {
+        use gertie_core::Event;
+        let now = self.started.elapsed();
+        match event {
+            Event::Started => return,
+            Event::Reasoning { .. } if self.answer.is_none() => {
+                let (from, _) = self.reasoning.unwrap_or((now, now));
+                self.reasoning = Some((from, now));
+            }
+            Event::Token { .. } | Event::ToolCall { .. } => {
+                self.answer.get_or_insert(now);
+            }
+            Event::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+            } => self.usage = Some((*input_tokens, *cached_input_tokens, *output_tokens)),
+            _ => {}
+        }
+        self.first_heard.get_or_insert(now);
+    }
+
+    pub(crate) fn line(&self) -> String {
+        let secs = |at: std::time::Duration| format!("{:.1}s", at.as_secs_f64());
+        let mut parts = vec![format!(
+            "first byte {}",
+            self.first_heard.map_or("never".into(), secs)
+        )];
+        if let Some((from, to)) = self.reasoning {
+            parts.push(format!("reasoning {}", secs(to.saturating_sub(from))));
+        }
+        if let Some(answer) = self.answer {
+            parts.push(format!("answer began {}", secs(answer)));
+        }
+        parts.push(format!("done {}", secs(self.started.elapsed())));
+        if let Some((input, cached, output)) = self.usage {
+            parts.push(format!("{input} in ({cached} cached), {output} out"));
+        }
+        format!("reply: {}", parts.join(", "))
     }
 }
 
@@ -127,5 +194,38 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_422), (2025, 11, 30));
         assert_eq!(civil(11_016), (2000, 2, 29));
+    }
+
+    /// A reply's line names each phase it had, and only those.
+    #[test]
+    fn a_reply_says_where_its_time_went() {
+        use gertie_core::Event;
+        let mut timing = Timing::start();
+        timing.saw(&Event::Started);
+        assert!(timing.line().contains("first byte never"));
+        timing.saw(&Event::Heard);
+        timing.saw(&Event::Reasoning { delta: "hm".into() });
+        timing.saw(&Event::Token { delta: "ok".into() });
+        timing.saw(&Event::Reasoning {
+            delta: "late".into(),
+        });
+        timing.saw(&Event::Usage {
+            input_tokens: 57_015,
+            output_tokens: 12,
+            cached_input_tokens: 51_776,
+        });
+        let line = timing.line();
+        for part in [
+            "reply: first byte ",
+            "reasoning ",
+            "answer began ",
+            "done ",
+            "57015 in (51776 cached), 12 out",
+        ] {
+            assert!(line.contains(part), "{part} missing: {line}");
+        }
+        let mut plain = Timing::start();
+        plain.saw(&Event::Token { delta: "ok".into() });
+        assert!(!plain.line().contains("reasoning"), "{}", plain.line());
     }
 }
