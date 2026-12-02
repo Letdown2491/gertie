@@ -1239,7 +1239,11 @@ impl ChatView {
         };
         let errored = ended_on("[error]");
         let cut_off = ended_on("[cut off]");
-        let sad = failed_check || errored || cut_off;
+        let stuck = ended_on(&format!(
+            "[paused] {}",
+            gertie_core::failures::STUCK_OPENING
+        ));
+        let sad = failed_check || errored || cut_off || stuck;
         SeamState {
             mood: if sad { Mood::Sad } else { Mood::Happy },
             fill: 1.,
@@ -1248,6 +1252,8 @@ impl ChatView {
                 "stopped"
             } else if cut_off {
                 "cut off"
+            } else if stuck {
+                "stuck"
             } else if failed_check {
                 "check failed"
             } else {
@@ -1564,6 +1570,7 @@ impl ChatView {
             let done = match self.seam_state().verb {
                 "stopped" => "Stopped short.",
                 "cut off" => "Cut off before the reply finished.",
+                "stuck" => "Stuck: the same failure five times.",
                 "check failed" => "Done, but the check failed.",
                 _ => "Done.",
             };

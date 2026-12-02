@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod agent_loop;
 pub mod directory_instructions;
+pub mod failures;
 pub mod memory;
 pub mod memory_extract;
 pub mod memory_recall;

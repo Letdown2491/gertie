@@ -61,8 +61,10 @@ struct Read {
     truncated: bool,
 }
 
-/// Collapses superseded reads once enough has accumulated. Returns
-/// (reads collapsed, characters recovered), None when nothing changed.
+/// Collapses superseded reads, and failures a later call resolved
+/// (#56), once enough has accumulated: one rewrite for both, so the
+/// cache pays once. Returns (results collapsed, characters recovered),
+/// None when nothing changed.
 pub fn prune_superseded(history: &mut [WireMessage]) -> Option<(usize, usize)> {
     let reads = reads_in(history);
     let superseded: Vec<&Read> = reads
@@ -80,9 +82,23 @@ pub fn prune_superseded(history: &mut [WireMessage]) -> Option<(usize, usize)> {
         })
         .map(|(_, read)| read)
         .collect();
-    let recoverable: usize = superseded.iter().map(|read| read.body).sum();
+    let resolved = crate::failures::resolved_in(history);
+    let recoverable: usize = superseded.iter().map(|read| read.body).sum::<usize>()
+        + resolved
+            .iter()
+            .map(|item| {
+                history[item.index]
+                    .content
+                    .as_deref()
+                    .map_or(0, str::len)
+                    .saturating_sub(item.replacement.len())
+            })
+            .sum::<usize>();
     if recoverable < BATCH_CHARS {
         return None;
+    }
+    for item in &resolved {
+        history[item.index].content = Some(item.replacement.clone());
     }
     for read in &superseded {
         let message = &mut history[read.index];
@@ -95,7 +111,7 @@ pub fn prune_superseded(history: &mut [WireMessage]) -> Option<(usize, usize)> {
             read.path
         ));
     }
-    Some((superseded.len(), recoverable))
+    Some((superseded.len() + resolved.len(), recoverable))
 }
 
 /// Where a result's own text ends and the attached blocks begin.
@@ -289,5 +305,71 @@ mod tests {
             read("2", r#"{"path": "a.rs"}"#, "error: read_file: gone"),
         ]);
         assert!(prune_superseded(&mut messages).is_none());
+    }
+
+    fn bash(id: &str, content: &str) -> [WireMessage; 2] {
+        let call = ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: r#"{"command": "cargo test"}"#.into(),
+        };
+        [
+            WireMessage::assistant_with_tool_calls(None, vec![call.clone()]),
+            WireMessage::tool_result(&call, content),
+        ]
+    }
+
+    fn failed_log() -> String {
+        format!(
+            "exit 101:\ntest a ... FAILED\n{}",
+            "trace\n".repeat(BATCH_CHARS / 6)
+        )
+    }
+
+    /// A test that failed twice, then passed (#56): the failures
+    /// collapse to one line each in the batch, and the request shrinks
+    /// by their size.
+    #[test]
+    fn failures_a_later_call_resolved_collapse() {
+        let mut messages = history(vec![
+            bash("1", &failed_log()),
+            bash("2", &failed_log()),
+            bash("3", "test result: ok"),
+        ]);
+        let before: usize = messages
+            .iter()
+            .map(|message| message.content.as_deref().map_or(0, str::len))
+            .sum();
+        let (collapsed, recovered) = prune_superseded(&mut messages).unwrap();
+        assert_eq!(collapsed, 2);
+        let after: usize = messages
+            .iter()
+            .map(|message| message.content.as_deref().map_or(0, str::len))
+            .sum();
+        assert_eq!(before - after, recovered);
+        let first = messages[1].content.as_deref().unwrap();
+        assert!(
+            first.starts_with(
+                "[gertie: this call failed with: test a ... FAILED; it failed 2 times"
+            ),
+            "{first}"
+        );
+        assert_eq!(messages[5].content.as_deref(), Some("test result: ok"));
+        // Pure and idempotent: a second pass finds nothing.
+        assert_eq!(prune_superseded(&mut messages), None);
+    }
+
+    /// No repeated failure, nothing collapses: one failure then a fix,
+    /// or failures never resolved, stay as they were.
+    #[test]
+    fn single_or_unresolved_failures_stay() {
+        let mut once = history(vec![bash("1", &failed_log().repeat(2)), bash("2", "ok")]);
+        let copy = once.clone();
+        assert_eq!(prune_superseded(&mut once), None);
+        assert_eq!(once, copy);
+        let mut open = history(vec![bash("1", &failed_log()), bash("2", &failed_log())]);
+        let copy = open.clone();
+        assert_eq!(prune_superseded(&mut open), None);
+        assert_eq!(open, copy);
     }
 }
