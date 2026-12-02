@@ -166,11 +166,11 @@ impl ChatView {
                     LoopEvent::CallWriting {
                         index,
                         name,
-                        path,
+                        detail,
                         chars,
                     } => {
                         let _ = this.update(cx, |this, cx| {
-                            this.on_call_writing(index, name, path, chars, cx)
+                            this.on_call_writing(index, name, detail, chars, cx)
                         });
                     }
                     LoopEvent::WritingDropped => {
@@ -463,20 +463,20 @@ impl ChatView {
         &mut self,
         index: usize,
         name: String,
-        path: Option<String>,
+        detail: Option<(String, String)>,
         chars: usize,
         cx: &mut Context<Self>,
     ) {
         match self.writing.iter_mut().find(|call| call.index == index) {
             Some(call) => {
                 call.name = name;
-                call.path = path.or(call.path.take());
+                call.detail = detail.or(call.detail.take());
                 call.chars = chars;
             }
             None => self.writing.push(Writing {
                 index,
                 name,
-                path,
+                detail,
                 chars,
                 written: false,
             }),
@@ -1077,36 +1077,114 @@ pub(crate) struct Writing {
     /// Its place among the reply's calls.
     pub index: usize,
     pub name: String,
-    pub path: Option<String>,
+    /// What it's about (the path, the command, the search) once its
+    /// arguments say: the argument's key and value.
+    pub detail: Option<(String, String)>,
     pub chars: usize,
     /// The reply is complete and the call waits its turn to run.
     pub written: bool,
 }
 
 impl Writing {
-    /// The arguments a card would read the call from: just the path.
+    /// The file it's about, when its detail is a path.
+    pub fn path(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .filter(|(key, _)| key == "path" || key == "file_path")
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The arguments a label reads the call from: just its detail.
     pub fn arguments(&self) -> String {
-        match &self.path {
-            Some(path) => serde_json::json!({ "path": path }).to_string(),
+        match &self.detail {
+            Some((key, value)) => serde_json::json!({ key: value }).to_string(),
             None => "{}".into(),
         }
     }
 
-    pub fn label(&self) -> String {
-        let doing = match &self.path {
-            Some(_) => {
-                crate::tools_ui::action_label(&self.name, &self.arguments(), true).replace('`', "")
+    /// What the call will do, in words, before it has run: the tool's
+    /// own label once its detail is known, a plain placeholder until
+    /// then, never the tool's name.
+    pub fn doing(&self) -> String {
+        if self.detail.is_some() {
+            return crate::tools_ui::action_label(&self.name, &self.arguments(), true)
+                .replace('`', "")
+                .trim_end_matches('…')
+                .to_string();
+        }
+        let thing = match self.name.as_str() {
+            "bash" => "a command".to_string(),
+            "edit_file" => "an edit".to_string(),
+            "write_file" => "a file".to_string(),
+            "read_file" => "a read".to_string(),
+            "grep" | "glob" | "search_history" | "search_memory" | "repo_map" => {
+                "a search".to_string()
             }
-            None => format!("A call to {}", self.name),
+            "web_fetch" => "a page to fetch".to_string(),
+            "web_search" => "a web search".to_string(),
+            name => match name.strip_prefix("agent_") {
+                Some(agent) => format!("the {agent} agent"),
+                None => "the next step".to_string(),
+            },
         };
+        format!("Preparing {thing}")
+    }
+
+    pub fn label(&self) -> String {
         if self.written {
-            return format!("Next: {doing}");
+            return format!("Next: {}", self.doing());
         }
         let size = if self.chars >= 1000 {
             format!("{:.1}k characters", self.chars as f64 / 1000.)
         } else {
             format!("{} characters", self.chars)
         };
-        format!("Writing the call: {doing}, {size} so far")
+        format!("{}, {size} so far", self.doing())
+    }
+}
+
+#[cfg(test)]
+mod writing_tests {
+    use super::Writing;
+
+    fn writing(name: &str, detail: Option<(&str, &str)>) -> Writing {
+        Writing {
+            index: 0,
+            name: name.into(),
+            detail: detail.map(|(key, value)| (key.into(), value.into())),
+            chars: 40,
+            written: false,
+        }
+    }
+
+    /// #97: a call says what it will do in words, never its tool's name:
+    /// a placeholder until its detail arrives, then the tool's label.
+    #[test]
+    fn a_call_being_written_is_named_in_words() {
+        assert_eq!(writing("bash", None).doing(), "Preparing a command");
+        assert_eq!(writing("edit_file", None).doing(), "Preparing an edit");
+        assert_eq!(
+            writing("agent_explore", None).doing(),
+            "Preparing the explore agent"
+        );
+        assert_eq!(
+            writing("mystery_tool", None).doing(),
+            "Preparing the next step"
+        );
+        let command = writing("bash", Some(("command", "cargo test")));
+        assert!(
+            command.doing().contains("cargo test"),
+            "{}",
+            command.doing()
+        );
+        assert!(!command.doing().contains("bash"), "{}", command.doing());
+        let edit = writing("edit_file", Some(("path", "src/chat.rs")));
+        assert_eq!(edit.path(), Some("src/chat.rs"));
+        assert_eq!(command.path(), None, "a command is not a file");
+        assert!(
+            edit.label().ends_with("40 characters so far"),
+            "{}",
+            edit.label()
+        );
     }
 }

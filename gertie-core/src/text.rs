@@ -36,22 +36,26 @@ mod tests {
     }
 }
 
-/// The path a tool call's arguments name (`path` or `file_path`), read
-/// from arguments still being streamed (#97): None until the value's
-/// closing quote has arrived, so a half-written path is never shown.
-pub fn partial_path(arguments: &str) -> Option<String> {
-    for key in ["\"path\"", "\"file_path\""] {
-        let Some(at) = arguments.find(key) else {
-            continue;
-        };
-        let rest = arguments[at + key.len()..].trim_start();
+/// The keys whose value says what a call is about, in the order a
+/// writing call is described by (#97): a file, a command, a search, a
+/// page.
+pub const DETAIL_KEYS: [&str; 6] = ["path", "file_path", "command", "pattern", "query", "url"];
+
+/// The first detail a tool call's arguments name, read from arguments
+/// still being streamed (#97): the key and its value, once the value's
+/// closing quote has arrived, so a half-written one is never shown.
+pub fn partial_detail(arguments: &str) -> Option<(String, String)> {
+    DETAIL_KEYS.iter().find_map(|key| {
+        let quoted = format!("\"{key}\"");
+        let at = arguments.find(&quoted)?;
+        let rest = arguments[at + quoted.len()..].trim_start();
         let rest = rest.strip_prefix(':')?.trim_start();
         let rest = rest.strip_prefix('"')?;
         let mut value = String::new();
         let mut chars = rest.chars();
         while let Some(c) = chars.next() {
             match c {
-                '"' => return Some(value),
+                '"' => return Some((key.to_string(), value)),
                 '\\' => match chars.next()? {
                     'n' => value.push('\n'),
                     't' => value.push('\t'),
@@ -60,27 +64,35 @@ pub fn partial_path(arguments: &str) -> Option<String> {
                 c => value.push(c),
             }
         }
-        return None;
-    }
-    None
+        None
+    })
 }
 
 #[cfg(test)]
-mod partial_path_tests {
-    use super::partial_path;
+mod partial_detail_tests {
+    use super::partial_detail;
+
+    fn detail(key: &str, value: &str) -> Option<(String, String)> {
+        Some((key.into(), value.into()))
+    }
 
     #[test]
-    fn a_path_is_read_once_its_closing_quote_arrives() {
-        assert_eq!(partial_path(r#"{"pa"#), None);
-        assert_eq!(partial_path(r#"{"path": "src/ch"#), None);
+    fn a_detail_is_read_once_its_closing_quote_arrives() {
+        assert_eq!(partial_detail(r#"{"pa"#), None);
+        assert_eq!(partial_detail(r#"{"path": "src/ch"#), None);
         assert_eq!(
-            partial_path(r#"{"path": "src/chat.rs", "old"#).as_deref(),
-            Some("src/chat.rs")
+            partial_detail(r#"{"path": "src/chat.rs", "old"#),
+            detail("path", "src/chat.rs")
         );
         assert_eq!(
-            partial_path(r#"{"file_path":"a \"b\".rs"}"#).as_deref(),
-            Some(r#"a "b".rs"#)
+            partial_detail(r#"{"file_path":"a \"b\".rs"}"#),
+            detail("file_path", r#"a "b".rs"#)
         );
-        assert_eq!(partial_path(r#"{"command":"ls"}"#), None);
+        assert_eq!(
+            partial_detail(r#"{"command":"cargo test"}"#),
+            detail("command", "cargo test")
+        );
+        assert_eq!(partial_detail(r#"{"pattern":"fn ma"#), None);
+        assert_eq!(partial_detail(r#"{"content":"x"}"#), None);
     }
 }

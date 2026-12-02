@@ -73,7 +73,7 @@ pub enum LoopEvent {
     CallWriting {
         index: usize,
         name: String,
-        path: Option<String>,
+        detail: Option<(String, String)>,
         chars: usize,
     },
     /// The reply restarted after calls were shown being written (a
@@ -725,13 +725,13 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             crate::Event::CallWriting {
                                 index,
                                 name,
-                                path,
+                                detail,
                                 chars,
                             } => {
                                 yield LoopEvent::CallWriting {
                                     index,
                                     name,
-                                    path,
+                                    detail,
                                     chars,
                                 }
                             }

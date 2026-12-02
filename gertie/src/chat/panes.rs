@@ -570,7 +570,10 @@ impl ChatView {
     /// The live turn's calls still being written (#97), each with the
     /// number its card will carry (None for looking, which has chips,
     /// not cards).
-    fn writing_numbers(&self, view: &WorkView) -> Vec<(super::turn::Writing, Option<usize>)> {
+    pub(crate) fn writing_numbers(
+        &self,
+        view: &WorkView,
+    ) -> Vec<(super::turn::Writing, Option<usize>)> {
         if !view.running {
             return Vec::new();
         }
@@ -584,75 +587,10 @@ impl ChatView {
                     arguments: call.arguments(),
                 };
                 let kind = self.kind_of_call(&probe);
-                let number = kind
-                    .numbered()
-                    .then(|| numbering.next(kind, call.path.as_deref()));
+                let number = kind.numbered().then(|| numbering.next(kind, call.path()));
                 (call.clone(), number)
             })
             .collect()
-    }
-
-    /// A call being written, as a card: its mark live, what it will do,
-    /// how far along the writing is. Not clickable: there is nothing to
-    /// open yet.
-    fn render_writing_card(
-        &self,
-        call: &super::turn::Writing,
-        number: Option<usize>,
-        pal: Palette,
-    ) -> AnyElement {
-        v_flex()
-            .id(SharedString::from(format!("writing-{}", call.index)))
-            .test_support()
-            .flex_shrink_0()
-            .px_4()
-            .py_3()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(pal.ink_line)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .children(number.map(|number| {
-                        pulsing(
-                            mark(number, true, true, pal),
-                            SharedString::from(format!("writing-blink-{}", call.index)),
-                            1100,
-                        )
-                    }))
-                    .child(
-                        div()
-                            .font_family(ink::SANS)
-                            .text_size(px(13.))
-                            .text_color(pal.ink_muted)
-                            .child(call.label()),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// The live turn with nothing running, waiting or being written:
-    /// the model is thinking, and the work side says so rather than
-    /// sitting blank (#97).
-    fn render_thinking_line(&self, pal: Palette) -> AnyElement {
-        div()
-            .id("work-thinking")
-            .test_support()
-            .flex_shrink_0()
-            .font_family(ink::SERIF)
-            .text_size(px(15.))
-            .text_color(pal.ink_muted)
-            .child(pulsing(
-                div().child(if self.streaming_assistant.is_some() {
-                    "The model is writing its reply…"
-                } else {
-                    "The model is thinking about the next step…"
-                }),
-                SharedString::from("work-thinking-blink"),
-                1600,
-            ))
-            .into_any_element()
     }
 
     /// The paragraph a call's mark sits on: the last assistant paragraph
@@ -773,7 +711,7 @@ impl ChatView {
     }
 
     /// Whether a card is lit by a words mark.
-    fn card_flashing(&self, start: usize, number: usize) -> bool {
+    pub(crate) fn card_flashing(&self, start: usize, number: usize) -> bool {
         matches!(
             self.flash,
             Some((Flash::Card { start: at, number: lit }, _)) if at == start && lit == number
@@ -1804,66 +1742,6 @@ impl ChatView {
         };
         let counts = format!("{} changed · {} read", changed, read);
         let learned = self.learned_line(view.start, view.end, pal, cx);
-        // One line of chips, changed files first, the rest counted:
-        // the header has a fixed height and never clips its sentence.
-        const CHIPS: usize = 4;
-        let mut touched: Vec<_> = facts
-            .touched
-            .iter()
-            .filter(|(path, _)| path.chars().any(char::is_alphanumeric))
-            .collect();
-        touched.sort_by_key(|(_, touch)| *touch != status::Touch::Edited);
-        let hidden = touched.len().saturating_sub(CHIPS);
-        let hidden_list = touched
-            .iter()
-            .skip(CHIPS)
-            .map(|(path, _)| path.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let chips = h_flex()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .gap_2()
-            .children(touched.into_iter().take(CHIPS).map(|(path, touch)| {
-                let edited = *touch == status::Touch::Edited;
-                let short = path.rsplit('/').take(2).collect::<Vec<_>>();
-                let short = short.into_iter().rev().collect::<Vec<_>>().join("/");
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .px_2p5()
-                    .py(px(4.))
-                    .rounded_full()
-                    .font_family(ink::MONO)
-                    .text_size(px(11.5))
-                    .when(edited, |chip| {
-                        chip.bg(pal.ink_raised).text_color(pal.ink_text)
-                    })
-                    .when(!edited, |chip| {
-                        chip.border_1()
-                            .border_color(pal.ink_line)
-                            .text_color(pal.ink_muted)
-                    })
-                    .child(short)
-                    .when(edited, |chip| {
-                        chip.child(div().text_color(pal.added).child("changed"))
-                    })
-            }))
-            .when(hidden > 0, |chips| {
-                chips.child(
-                    div()
-                        .id("chips-more")
-                        .flex_shrink_0()
-                        .font_family(ink::SANS)
-                        .text_size(px(11.5))
-                        .text_color(pal.ink_muted)
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(hidden_list.clone()).build(window, cx)
-                        })
-                        .child(format!("and {hidden} more")),
-                )
-            });
         let header = v_flex()
             .flex_shrink_0()
             .h(px(HEADER_HEIGHT))
@@ -1889,47 +1767,22 @@ impl ChatView {
                     })
                     .children(learned),
             )
-            .child(chips);
+            // The list names every file, so the header carries no chips
+            // (#101): the now line while running, nothing more when done.
+            .when(view.running, |header| {
+                header.child(self.render_now_line(&view, pal))
+            });
 
-        // The cards, newest first: what is happening now sits at the
-        // top, under the header. Looking (reads, searches) lives in the
-        // chips above; asks live in the words.
+        // Cards waiting on the human (#101): drawn whole, their diff and
+        // buttons edged in vermilion, each in its own line's place.
+        // Asks and memory proposals are answered in the words.
         let mut cards: Vec<AnyElement> = Vec::new();
-        let last_numbered = view.shape.work().last().map(|item| item.index);
-        // What waits on the human comes before everything: the decision
-        // is never below the scroll.
-        let mut ordered = view.shape.items.clone();
-        ordered.sort_by_key(|item| {
-            let pending = matches!(
-                self.turns.get(item.index),
-                Some(Turn::Tool {
-                    status: ToolStatus::Pending(_),
-                    ..
-                })
-            );
-            (!pending, std::cmp::Reverse(item.index))
-        });
-        let mut carded: Vec<usize> = Vec::new();
-        let mut card_numbers: Vec<usize> = Vec::new();
-        for item in ordered {
+        let mut card_indices: Vec<usize> = Vec::new();
+        for item in &view.shape.items {
             let Some(number) = item.number else { continue };
-            let pending_item = matches!(
-                self.turns.get(item.index),
-                Some(Turn::Tool {
-                    status: ToolStatus::Pending(_),
-                    ..
-                })
-            );
-            // One card per mark: a file's later edits join its card.
-            if !pending_item {
-                if carded.contains(&number) {
-                    continue;
-                }
-                carded.push(number);
-            }
             let Some(Turn::Tool {
                 call,
-                status,
+                status: status @ ToolStatus::Pending(_),
                 worker,
                 auto_approved,
                 ..
@@ -1938,140 +1791,43 @@ impl ChatView {
                 continue;
             };
             let call = call.clone();
-
             let (worker, auto_approved) = (*worker, *auto_approved);
-            let card = match (&status, item.kind) {
-                (ToolStatus::Pending(_), _) => {
-                    // Waiting on the human: the full card, its diff and
-                    // its buttons, edged in vermilion.
-                    let face = self.render_tool(
-                        item.index,
-                        &call,
-                        status,
-                        auto_approved,
-                        worker,
-                        window,
-                        cx,
-                    );
-                    v_flex()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .p_4()
-                        .rounded(px(14.))
-                        .border_1()
-                        .border_color(pal.vermilion)
-                        .bg(pal.ink_raised)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    self.mark_link(number, true, true, item.index, "pending", cx),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(ink::SANS)
-                                        .text_size(px(12.5))
-                                        .text_color(pal.vermilion)
-                                        .child("waiting on you"),
-                                ),
-                        )
-                        .child(face)
-                        .into_any_element()
-                }
-                (_, Kind::Edit) => {
-                    let group: Vec<usize> = view
-                        .shape
-                        .group(number)
-                        .iter()
-                        .map(|item| item.index)
-                        .filter(|index| {
-                            !matches!(
-                                self.turns.get(*index),
-                                Some(Turn::Tool {
-                                    status: ToolStatus::Pending(_),
-                                    ..
-                                })
-                            )
-                        })
-                        .collect();
-                    let open =
-                        view.running && last_numbered.is_some_and(|last| group.contains(&last));
-                    self.render_edit_card(&group, number, open, pal, cx)
-                }
-                (_, Kind::Check | Kind::Run) => {
-                    self.render_run_card(item.index, number, item.kind, &call, status, pal, cx)
-                }
-                _ => self.render_step_card(item.index, number, &call, status, pal, cx),
-            };
-            // A words mark lit this card: ring it for a moment.
-            let card = if self.card_flashing(view.start, number) {
-                div()
+            let face =
+                self.render_tool(item.index, &call, status, auto_approved, worker, window, cx);
+            card_indices.push(item.index);
+            cards.push(
+                v_flex()
                     .flex_shrink_0()
-                    .rounded(px(17.))
-                    .border_2()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(14.))
+                    .border_1()
                     .border_color(pal.vermilion)
-                    .child(card)
-                    .into_any_element()
-            } else {
-                card
-            };
-            card_numbers.push(number);
-            cards.push(card);
-        }
-        // Calls still being written (#97) are the newest work: above
-        // every card but one waiting on the human. With nothing live at
-        // all, the model is thinking, and the side says so.
-        let pending_cards = view
-            .shape
-            .items
-            .iter()
-            .filter(|item| {
-                item.number.is_some()
-                    && matches!(
-                        self.turns.get(item.index),
-                        Some(Turn::Tool {
-                            status: ToolStatus::Pending(_),
-                            ..
-                        })
+                    .bg(pal.ink_raised)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(self.mark_link(number, true, true, item.index, "pending", cx))
+                            .child(
+                                div()
+                                    .font_family(ink::SANS)
+                                    .text_size(px(12.5))
+                                    .text_color(pal.vermilion)
+                                    .child("waiting on you"),
+                            ),
                     )
-            })
-            .count()
-            .min(cards.len());
-        let writing = self.writing_numbers(&view);
-        let live_tool = view.running
-            && self.turns[view.start..view.end].iter().any(|turn| {
-                matches!(
-                    turn,
-                    Turn::Tool {
-                        status: ToolStatus::Running | ToolStatus::Pending(_),
-                        ..
-                    }
-                )
-            });
-        let mut front: Vec<AnyElement> = writing
-            .iter()
-            .rev()
-            .map(|(call, number)| self.render_writing_card(call, *number, pal))
-            .collect();
-        if view.running && writing.is_empty() && !live_tool {
-            front.push(self.render_thinking_line(pal));
+                    .child(face)
+                    .into_any_element(),
+            );
         }
-        let front_len = front.len();
-        cards.splice(pending_cards..pending_cards, front);
-        let card_numbers: Vec<usize> = card_numbers
-            .iter()
-            .take(pending_cards)
-            .copied()
-            .chain(std::iter::repeat_n(0, front_len))
-            .chain(card_numbers.iter().skip(pending_cards).copied())
-            .collect();
-        // A words mark asked for this card: scroll it into view.
-        if let Some(number) = self.pending_card_scroll.take()
-            && let Some(position) = card_numbers.iter().position(|seen| *seen == number)
-        {
-            self.work_scroll.scroll_to_item(position);
-        }
+        // One view, running or done (#101): the step list, oldest
+        // first, a card waiting on the human in its own place, and the
+        // actions after the last step.
+        let waiting: std::collections::HashMap<usize, AnyElement> =
+            card_indices.into_iter().zip(cards.drain(..)).collect();
+        let lines = self.render_live_lines(&view, waiting, pal, cx);
+        cards.extend(lines);
         let actions = (!view.running).then(|| {
             let review_index = view.shape.work().last().map(|item| item.index);
             let has_commit = self
@@ -2159,7 +1915,7 @@ impl ChatView {
     /// an overview strip of where in the file the changes sit, and the
     /// diffs (open while it is the live item, or when the reader
     /// opened it).
-    fn render_edit_card(
+    pub(crate) fn render_edit_card(
         &self,
         indices: &[usize],
         number: usize,
@@ -2448,7 +2204,7 @@ impl ChatView {
     /// A shell card: the command, its clock, the last lines of its
     /// output, and for a check, whether it passed.
     #[allow(clippy::too_many_arguments)]
-    fn render_run_card(
+    pub(crate) fn render_run_card(
         &self,
         index: usize,
         number: usize,
@@ -2580,7 +2336,7 @@ impl ChatView {
     }
 
     /// Any other numbered step (a worker run): its label and outcome.
-    fn render_step_card(
+    pub(crate) fn render_step_card(
         &self,
         index: usize,
         number: usize,

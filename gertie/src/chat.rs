@@ -3,6 +3,7 @@
 
 pub mod aux;
 pub mod composer;
+pub mod live;
 pub mod memory_panel;
 pub mod panes;
 pub mod pill;
@@ -487,6 +488,11 @@ pub struct ChatView {
     proposal_edit: bool,
     /// Calls the model is still writing this round (#97).
     pub(crate) writing: Vec<turn::Writing>,
+    /// The running list's length at the last draw, for following its
+    /// bottom (#101).
+    pub(crate) live_seen: usize,
+    /// Steps whose card the user opened from the running list.
+    pub(crate) live_open: std::collections::HashSet<usize>,
     pending_memory_apply: std::collections::HashMap<
         String,
         (
@@ -1180,6 +1186,8 @@ impl ChatView {
             memory_drift: std::collections::HashMap::new(),
             proposal_edit: false,
             writing: Vec::new(),
+            live_seen: 0,
+            live_open: std::collections::HashSet::new(),
             pending_memory_apply: std::collections::HashMap::new(),
             pending_mode_confirm: None,
             find: None,
@@ -1999,6 +2007,7 @@ impl ChatView {
         self.recall = None;
         self.streaming = false;
         self.writing.clear();
+        self.live_open.clear();
         self.streaming_assistant = None;
         self.expanded_tools.clear();
         self.expanded_runs.clear();

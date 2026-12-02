@@ -609,13 +609,13 @@ mod tests {
                 Event::CallWriting {
                     index: 0,
                     name: "read_file".into(),
-                    path: None,
+                    detail: None,
                     chars: 0,
                 },
                 Event::CallWriting {
                     index: 0,
                     name: "read_file".into(),
-                    path: Some("x".into()),
+                    detail: Some(("path".into(), "x".into())),
                     chars: 12,
                 },
                 Event::Usage {

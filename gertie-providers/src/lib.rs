@@ -329,7 +329,7 @@ struct PartialToolCall {
 #[derive(Default)]
 pub(crate) struct Announced {
     name_len: usize,
-    path: bool,
+    detail: bool,
     chars: usize,
 }
 
@@ -350,20 +350,20 @@ pub(crate) fn announce_writing(
     if name.is_empty() {
         return;
     }
-    let path = gertie_core::text::partial_path(arguments);
+    let detail = gertie_core::text::partial_detail(arguments);
     let changed = name.len() != announced.name_len
-        || (path.is_some() && !announced.path)
+        || (detail.is_some() && !announced.detail)
         || arguments.len() >= announced.chars + WRITING_STEP;
     if !changed {
         return;
     }
     announced.name_len = name.len();
-    announced.path |= path.is_some();
+    announced.detail |= detail.is_some();
     announced.chars = arguments.len();
     let _ = sender.send(Event::CallWriting {
         index,
         name: name.to_string(),
-        path,
+        detail,
         chars: arguments.len(),
     });
 }
@@ -1454,13 +1454,13 @@ mod tests {
                 Event::CallWriting {
                     index: 0,
                     name: "rea".into(),
-                    path: None,
+                    detail: None,
                     chars: 4,
                 },
                 Event::CallWriting {
                     index: 0,
                     name: "read_file".into(),
-                    path: Some("x".into()),
+                    detail: Some(("path".into(), "x".into())),
                     chars: 12,
                 },
                 Event::ToolCall {
@@ -1741,7 +1741,7 @@ mod tests {
         }
         assert_eq!(sent.len(), 4, "{sent:?}");
         assert!(
-            matches!(&sent[0], Event::CallWriting { path: Some(path), .. } if path == "src/a.rs")
+            matches!(&sent[0], Event::CallWriting { detail: Some((_, path)), .. } if path == "src/a.rs")
         );
     }
 
