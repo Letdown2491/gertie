@@ -583,7 +583,28 @@ fn a_memory_proposal_is_a_seal_kept_or_let_go() {
         "let it go writes nothing"
     );
 
-    // Both verdicts are recorded against the proposer (#49).
+    // Edit keeps the fact and opens the panel to fix it.
+    propose(&mut fixture, "the release script lives in scripts/");
+    let card = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .pending_card_index_for_test("memory_proposal")
+            .expect("a pending proposal")
+    });
+    fixture.act(|window, cx| window.click(format!("edit-memory-{card}"), cx));
+    pump(&mut fixture, 5);
+    assert!(
+        entries(&mut fixture)
+            .iter()
+            .any(|text| text.contains("release script")),
+        "edit keeps the entry"
+    );
+
+    // Every verdict is recorded against the proposer (#49), an edit
+    // as its own.
     let stats = fixture.cx.update(|cx| {
         let view = fixture.view.upgrade().expect("view alive");
         view.read(cx)
@@ -595,8 +616,9 @@ fn a_memory_proposal_is_a_seal_kept_or_let_go() {
         stats,
         vec![gertie_core::memory::ReviewStats {
             proposer: "test".into(),
-            approved: 1,
-            reviewed: 2,
+            approved: 2,
+            reviewed: 3,
+            edited: 1,
         }]
     );
 }

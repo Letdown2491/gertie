@@ -482,6 +482,9 @@ pub struct ChatView {
     grace_rounds: Option<usize>,
     /// Proposals awaiting their card's answer: the call id routes the
     /// decision to the store apply (approve) or the consumed mark (deny).
+    /// The memory card being answered was answered with Edit (#49):
+    /// set around the decision so the review record can say so.
+    proposal_edit: bool,
     pending_memory_apply: std::collections::HashMap<
         String,
         (
@@ -1173,6 +1176,7 @@ impl ChatView {
             last_memory_extract: std::collections::HashMap::new(),
             memory_rows: Vec::new(),
             memory_drift: std::collections::HashMap::new(),
+            proposal_edit: false,
             pending_memory_apply: std::collections::HashMap::new(),
             pending_mode_confirm: None,
             find: None,
@@ -4971,11 +4975,21 @@ impl ChatView {
                     {
                         let digest_hash = proposal.digest_hash.clone();
                         // Every verdict judges the proposer (#49).
+                        let edited = std::mem::take(&mut self.proposal_edit);
+                        let verdict = match decision {
+                            PermissionDecision::Approve if edited => {
+                                gertie_core::memory::Verdict::Edited
+                            }
+                            PermissionDecision::Approve => gertie_core::memory::Verdict::Approved,
+                            PermissionDecision::Deny { .. } => {
+                                gertie_core::memory::Verdict::Rejected
+                            }
+                        };
                         let _ = store.record_review(
                             &proposal.proposer,
                             &proposal.ops,
                             proposal.flagged,
-                            matches!(decision, PermissionDecision::Approve),
+                            verdict,
                         );
                         match decision {
                             PermissionDecision::Approve => {

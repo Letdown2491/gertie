@@ -1021,7 +1021,11 @@ impl ChatView {
             ProposalAnswer::Keep | ProposalAnswer::Edit => PermissionDecision::Approve,
             ProposalAnswer::LetGo => PermissionDecision::Deny { feedback: None },
         };
+        // Edit keeps the facts to fix in the panel: recorded as its own
+        // verdict, it says something about the proposer (#49).
+        self.proposal_edit = answer == ProposalAnswer::Edit;
         self.decide_tool(index, decision, cx);
+        self.proposal_edit = false;
         if answer == ProposalAnswer::Edit && self.panel != Panel::Memory {
             self.toggle_memory(cx);
         }

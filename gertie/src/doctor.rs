@@ -279,8 +279,13 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         // Memory review verdicts per proposer (#49).
         let reviews = crate::eval::recorded_reviews();
         for stats in &reviews {
+            let edited = if stats.edited > 0 {
+                format!(", {} only after editing", stats.edited)
+            } else {
+                String::new()
+            };
             println!(
-                "reviews     {}: {} of the last {} memory proposals approved ({}%)",
+                "reviews     {}: {} of the last {} memory proposals approved ({}%){edited}",
                 stats.proposer,
                 stats.approved,
                 stats.reviewed,

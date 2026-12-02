@@ -1162,6 +1162,7 @@ mod tests {
             proposer: proposer.into(),
             approved,
             reviewed,
+            edited: 0,
         };
         let advice = review_advice(&[
             stats("ppq/cheap", 3, 12),
