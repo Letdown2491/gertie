@@ -233,6 +233,25 @@ pub struct SettingsPanelView {
     /// The section the two-pane page shows; the nav on the page's
     /// left switches it.
     section: SettingsSection,
+    /// The endpoint form's model finder (#68): what it is doing or
+    /// what it found. Nothing is saved until a model is picked and the
+    /// form is saved.
+    discovery: Discovery,
+    /// The window the form's base url and model reported, once checked.
+    form_window: Option<(String, String, Reported)>,
+}
+
+use gertie_providers::discover::{Found, Window as Reported};
+
+/// The model finder's state.
+#[derive(Clone, Default)]
+enum Discovery {
+    #[default]
+    Idle,
+    Busy(&'static str),
+    Servers(Vec<Found>),
+    Models(String, Vec<String>),
+    Failed(String),
 }
 
 /// The settings page's sections, in nav order. One shows at a time:
@@ -305,6 +324,8 @@ impl SettingsPanelView {
             mcp_command: None,
             status: None,
             section: SettingsSection::Endpoints,
+            discovery: Discovery::Idle,
+            form_window: None,
         };
         panel.reset_pending(config);
         panel
@@ -515,6 +536,8 @@ impl SettingsPanelView {
         let wire = draft.wire.clone().unwrap_or_default();
         let api_key_env = draft.api_key_env.clone().unwrap_or_default();
         let api_key = draft.api_key.clone().unwrap_or_default();
+        self.discovery = Discovery::Idle;
+        self.form_window = None;
         self.form = Some(EndpointForm {
             editing: index,
             name: field(draft.name.clone(), "name", false),
@@ -535,6 +558,152 @@ impl SettingsPanelView {
             ),
         });
         cx.notify();
+    }
+
+    /// "Find local models" (#68): the usual ports on 127.0.0.1, off the
+    /// UI thread, no key sent. Only ever on this click.
+    fn find_local_models(&mut self, cx: &mut Context<Self>) {
+        self.discovery = Discovery::Busy("Looking on 127.0.0.1…");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { gertie_providers::discover::scan() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.discovery = Discovery::Servers(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The form's endpoint as typed, key resolved the usual way, for
+    /// asking its own server.
+    fn form_endpoint(&self, cx: &App) -> Option<gertie_providers::Endpoint> {
+        let form = self.form.as_ref()?;
+        let read = |entity: &Entity<InputState>| entity.read(cx).value().trim().to_string();
+        let option_field = |raw: String| (!raw.is_empty()).then_some(raw);
+        let base_url = read(&form.base_url);
+        (!base_url.is_empty()).then(|| {
+            EndpointConfig {
+                name: read(&form.name),
+                base_url,
+                model: read(&form.model),
+                wire: option_field(read(&form.wire)),
+                api_key: option_field(read(&form.api_key)),
+                api_key_env: option_field(read(&form.api_key_env)),
+                context_window: None,
+                memory_writes: None,
+                tool_guidance: None,
+                vision: None,
+                workspace_state: None,
+            }
+            .resolve()
+        })
+    }
+
+    /// "List models": the base url's own list, asked with its key, to
+    /// that host only.
+    fn list_form_models(&mut self, cx: &mut Context<Self>) {
+        let Some(endpoint) = self.form_endpoint(cx) else {
+            self.discovery = Discovery::Failed("Enter the server's base url first.".into());
+            cx.notify();
+            return;
+        };
+        self.discovery = Discovery::Busy("Asking the server for its models…");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let base_url = endpoint.base_url.clone();
+            let listed = cx
+                .background_executor()
+                .spawn(async move {
+                    gertie_providers::discover::list_models(
+                        &endpoint.base_url,
+                        endpoint.api_key.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.discovery = match listed {
+                    Ok(models) => Discovery::Models(base_url, models),
+                    Err(error) => Discovery::Failed(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fills the form from a found model. Saves nothing: the form's
+    /// Save does.
+    fn pick_model(
+        &mut self,
+        base_url: String,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &self.form else { return };
+        form.base_url.update(cx, |state, cx| {
+            state.set_value(base_url.clone(), window, cx)
+        });
+        form.model
+            .update(cx, |state, cx| state.set_value(model.clone(), window, cx));
+        if form.name.read(cx).value().trim().is_empty() {
+            let name: String = model
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+                .split('-')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            form.name.update(cx, |state, cx| {
+                state.set_value(format!("local-{name}"), window, cx)
+            });
+        }
+        if form.wire.read(cx).value().trim().is_empty() {
+            form.wire.update(cx, |state, cx| {
+                state.set_value("openai".to_string(), window, cx)
+            });
+        }
+        self.check_form_window(cx);
+    }
+
+    /// Asks the form's server what window it loaded the model with.
+    fn check_form_window(&mut self, cx: &mut Context<Self>) {
+        let Some(endpoint) = self
+            .form_endpoint(cx)
+            .filter(|endpoint| !endpoint.model.is_empty())
+        else {
+            return;
+        };
+        self.form_window = None;
+        cx.spawn(async move |this, cx| {
+            let (base_url, model) = (endpoint.base_url.clone(), endpoint.model.clone());
+            let window = cx
+                .background_executor()
+                .spawn(async move {
+                    gertie_providers::discover::detect_and_remember(
+                        &endpoint.base_url,
+                        &endpoint.model,
+                        endpoint.api_key.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.form_window = Some((base_url, model, window));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Reads the form fields back into the pending list.
@@ -878,6 +1047,16 @@ fn endpoint_row(
         Some(false) => "no key",
         None => "unsaved",
     };
+    let window_note = match gertie_providers::WindowSource::of(&draft.to_config().resolve()) {
+        gertie_providers::WindowSource::Set(window) => format!(" · {} set", grouped(window)),
+        gertie_providers::WindowSource::Detected(window) => {
+            format!(" · {} detected", grouped(window))
+        }
+        gertie_providers::WindowSource::Advertised(window) => {
+            format!(" · max {} (not used)", grouped(window))
+        }
+        gertie_providers::WindowSource::Unknown => String::new(),
+    };
     h_flex()
         .w_full()
         .gap_0p5()
@@ -914,7 +1093,7 @@ fn endpoint_row(
                         .truncate()
                         .text_size(px(11.))
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} · {key_note}", draft.model)),
+                        .child(format!("{} · {key_note}{window_note}", draft.model)),
                 ),
         )
         .child(
@@ -1133,10 +1312,12 @@ impl Render for SettingsPanelView {
                 .child(labeled("name", &form.name))
                 .child(labeled("base url", &form.base_url))
                 .child(labeled("model", &form.model))
+                .child(self.render_finder(cx))
                 .child(labeled("wire", &form.wire))
                 .child(labeled("key env var", &form.api_key_env))
                 .child(labeled("literal key (written to file)", &form.api_key))
                 .child(labeled("context window", &form.context_window))
+                .child(self.render_window_note(form, cx))
                 .child(
                     h_flex()
                         .gap_1()
@@ -1861,6 +2042,179 @@ impl Render for SettingsPanelView {
 /// Where a switch's value comes from, under the switch: the label
 /// stays the setting, the provenance reads as a note. Shown only when
 /// it is not the built-in default.
+/// 32768 → "32,768".
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The most models one server's list shows as buttons.
+const MODELS_SHOWN: usize = 30;
+
+impl SettingsPanelView {
+    /// The model finder under the model field (#68): its buttons, then
+    /// what it is doing or what it found. A found model is a button
+    /// that fills the form.
+    fn render_finder(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let note = |text: String, warn: bool| {
+            div()
+                .text_size(px(11.))
+                .text_color(if warn {
+                    theme.warning
+                } else {
+                    theme.muted_foreground
+                })
+                .child(text)
+                .into_any_element()
+        };
+        let chips = |prefix: String, base_url: &str, models: &[String]| {
+            let mut row = h_flex().flex_wrap().gap_1();
+            for (index, model) in models.iter().take(MODELS_SHOWN).enumerate() {
+                let (base_url, model) = (base_url.to_string(), model.clone());
+                row = row.child(
+                    Button::new(SharedString::from(format!("{prefix}-{index}")))
+                        .label(model.clone())
+                        .xsmall()
+                        .outline()
+                        .tooltip("Use this model: fills the form, saves nothing yet")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_model(base_url.clone(), model.clone(), window, cx);
+                        })),
+                );
+            }
+            if models.len() > MODELS_SHOWN {
+                row = row.child(note(
+                    format!("and {} more: type the name", models.len() - MODELS_SHOWN),
+                    false,
+                ));
+            }
+            row.into_any_element()
+        };
+        let mut body = v_flex().gap_1();
+        match &self.discovery {
+            Discovery::Idle => {}
+            Discovery::Busy(text) => body = body.child(note(text.to_string(), false)),
+            Discovery::Failed(error) => body = body.child(note(error.clone(), true)),
+            Discovery::Servers(found) if found.is_empty() => {
+                let ports: Vec<String> = gertie_providers::discover::LOCAL_PORTS
+                    .iter()
+                    .map(|(port, _)| port.to_string())
+                    .collect();
+                body = body.child(note(
+                    format!(
+                        "Nothing answered on 127.0.0.1 at {}. Start your model server, or type \
+                         its address.",
+                        ports.join(", ")
+                    ),
+                    false,
+                ));
+            }
+            Discovery::Servers(found) => {
+                for (index, server) in found.iter().enumerate() {
+                    let who = match server.server {
+                        Some(name) => name.to_string(),
+                        None => format!("the port {} uses by default", server.usual),
+                    };
+                    body = body.child(note(format!("127.0.0.1:{} · {who}", server.port), false));
+                    body = body.child(if server.models.is_empty() {
+                        note(
+                            "No models listed: load one in the server first.".into(),
+                            false,
+                        )
+                    } else {
+                        chips(format!("found-{index}"), &server.base_url, &server.models)
+                    });
+                }
+            }
+            Discovery::Models(_, models) if models.is_empty() => {
+                body = body.child(note("The server lists no models.".into(), false));
+            }
+            Discovery::Models(base_url, models) => {
+                body = body.child(chips("listed".into(), base_url, models));
+            }
+        }
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("find-local-models")
+                            .label("Find local models")
+                            .xsmall()
+                            .outline()
+                            .tooltip("Look for model servers on this computer (127.0.0.1 only, no keys sent)")
+                            .on_click(cx.listener(|this, _, _, cx| this.find_local_models(cx))),
+                    )
+                    .child(
+                        Button::new("list-models")
+                            .label("List models")
+                            .xsmall()
+                            .ghost()
+                            .tooltip("Ask the base url above for its models, with its key")
+                            .on_click(cx.listener(|this, _, _, cx| this.list_form_models(cx))),
+                    )
+                    .child(
+                        Button::new("check-window")
+                            .label("Check window")
+                            .xsmall()
+                            .ghost()
+                            .tooltip("Ask the server what context window it loaded the model with")
+                            .on_click(cx.listener(|this, _, _, cx| this.check_form_window(cx))),
+                    ),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Under the context window field: whether the window is the
+    /// user's, detected, only a maximum, or unknown.
+    fn render_window_note(&self, form: &EndpointForm, cx: &Context<Self>) -> AnyElement {
+        let read = |entity: &Entity<InputState>| entity.read(cx).value().trim().to_string();
+        let (base_url, model) = (read(&form.base_url), read(&form.model));
+        let text = if !read(&form.context_window).is_empty() {
+            Some("Set by you: compaction uses this, whatever the server reports.".to_string())
+        } else {
+            let checked = self
+                .form_window
+                .as_ref()
+                .filter(|(url, name, _)| *url == base_url && *name == model)
+                .map(|(_, _, window)| *window);
+            match checked.or_else(|| gertie_providers::discover::detected(&base_url, &model)) {
+                Some(Reported::Loaded(window)) => Some(format!(
+                    "Detected: {} tokens, what the server loaded the model with. Leave this \
+                     empty to use it; Gertie checks again when the model or server changes.",
+                    grouped(window)
+                )),
+                Some(Reported::Advertised(window)) => Some(format!(
+                    "The server only reports the model's maximum, {} tokens. Gertie doesn't \
+                     use it, since the server may load less: set the window here if you know it.",
+                    grouped(window)
+                )),
+                Some(Reported::Unknown) => Some(
+                    "Not detected. Leave empty for the default ceiling, or set the window your \
+                     server loads."
+                        .to_string(),
+                ),
+                None => None,
+            }
+        };
+        div()
+            .text_size(px(11.))
+            .text_color(cx.theme().muted_foreground)
+            .children(text)
+            .into_any_element()
+    }
+}
+
 fn origin_note(origin: crate::config::Origin, cx: &App) -> impl IntoElement {
     div()
         .pl(px(36.))

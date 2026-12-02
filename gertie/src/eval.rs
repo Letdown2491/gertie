@@ -339,6 +339,7 @@ pub(crate) fn run_fixture(
     let Some(provider) = boot.provider() else {
         return failed(root, "no endpoint".into());
     };
+    provider.refresh_window();
     let context_window = boot.compaction_window(provider.context_window());
     let provider: std::sync::Arc<dyn gertie_core::Provider> = provider;
     let session = match boot.store.create_session(name) {

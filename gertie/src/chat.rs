@@ -1301,6 +1301,7 @@ impl ChatView {
             answered_from_column: Default::default(),
         };
         view.reload_session(cx);
+        view.refresh_window(cx);
         window.focus(&view.input.read(cx).focus_handle(cx), cx);
         view
     }
@@ -5663,12 +5664,39 @@ pub enum ChatViewEvent {
 impl EventEmitter<ChatViewEvent> for ChatView {}
 
 impl ChatView {
+    /// Checks the local server's context window off the UI thread
+    /// (#68), when the user set none, then moves the gauge to it. The
+    /// next turn compacts against what was found; a failed check
+    /// leaves everything as it was.
+    pub(crate) fn refresh_window(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.provider.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let checked = provider.clone();
+            cx.background_executor()
+                .spawn(async move { checked.refresh_window() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.streaming {
+                    this.context_window = gertie_core::agent_loop::compaction_window(
+                        provider.context_window(),
+                        this.compact_at,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Applies a fresh bootstrap snapshot, what a settings save
     /// triggers. The provider swap takes effect on the next turn's
     /// send (a running turn keeps the provider it started with).
     pub fn apply_provider(&mut self, update: Reloaded, cx: &mut Context<Self>) {
         self.provider = update.provider;
         self.endpoint_label = update.model_label;
+        self.refresh_window(cx);
         self.templates = update.templates;
         let config = update.config.clone();
         let summary = (*update.settings).clone();

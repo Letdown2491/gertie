@@ -21,14 +21,14 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8192;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub struct Anthropic {
-    endpoints: Vec<Endpoint>,
+    pub(crate) endpoints: Vec<Endpoint>,
 }
 
 impl Anthropic {
     pub fn context_window(&self) -> Option<u64> {
         self.endpoints
             .first()
-            .and_then(|endpoint| endpoint.context_window)
+            .and_then(crate::Endpoint::window_in_force)
     }
 }
 

@@ -84,6 +84,8 @@ pub fn run(
     {
         return 1;
     }
+    // A local server's loaded window (#68), when the config sets none.
+    provider.refresh_window();
     let context_window = boot.compaction_window(provider.context_window());
     let provider: Arc<dyn gertie_core::Provider> = provider;
 

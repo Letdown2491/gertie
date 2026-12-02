@@ -86,6 +86,7 @@ pub(crate) const MAX_ATTEMPTS: u32 = 3;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 pub mod anthropic;
+pub mod discover;
 mod envelope;
 mod overflow;
 pub mod replay;
@@ -102,11 +103,47 @@ pub enum AnyProvider {
 }
 
 impl AnyProvider {
+    /// The window compaction runs on: the one the user set, else the
+    /// one the server reported loading (#68), else none.
     pub fn context_window(&self) -> Option<u64> {
         match self {
             Self::OpenAI(provider) => provider.context_window(),
             Self::Anthropic(provider) => provider.context_window(),
             Self::Replay(provider) => provider.context_window(),
+        }
+    }
+
+    /// The preferred endpoint.
+    pub fn endpoint(&self) -> Option<&Endpoint> {
+        match self {
+            Self::OpenAI(provider) => provider.endpoints.first(),
+            Self::Anthropic(provider) => provider.endpoints.first(),
+            Self::Replay(_) => None,
+        }
+    }
+
+    /// Where the window comes from, for the settings page and the
+    /// sent panel.
+    pub fn window_source(&self) -> WindowSource {
+        self.endpoint()
+            .map_or(WindowSource::Unknown, WindowSource::of)
+    }
+
+    /// Checks the server's window again when the user set none, the
+    /// endpoint is local, and the last check is missing or stale.
+    /// Blocking: call it off the UI thread. A failed check changes
+    /// nothing.
+    pub fn refresh_window(&self) {
+        if let Some(endpoint) = self.endpoint()
+            && endpoint.context_window.is_none()
+            && discover::is_local(&endpoint.base_url)
+            && discover::needs_detection(&endpoint.base_url, &endpoint.model)
+        {
+            discover::detect_and_remember(
+                &endpoint.base_url,
+                &endpoint.model,
+                endpoint.api_key.as_deref(),
+            );
         }
     }
 
@@ -140,16 +177,54 @@ pub struct OpenAICompatible {
     /// endpoint dies before producing any content. Once an endpoint
     /// streams content the turn is committed to it. A model switch
     /// mid-reply would orphan what the user already saw.
-    endpoints: Vec<Endpoint>,
+    pub(crate) endpoints: Vec<Endpoint>,
 }
 
 impl OpenAICompatible {
     /// Configured context window (the preferred endpoint's), for the
     /// loop's compaction trigger.
     pub fn context_window(&self) -> Option<u64> {
-        self.endpoints
-            .first()
-            .and_then(|endpoint| endpoint.context_window)
+        self.endpoints.first().and_then(Endpoint::window_in_force)
+    }
+}
+
+/// Where an endpoint's context window comes from (#68).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSource {
+    /// The user set it: it always wins.
+    Set(u64),
+    /// The server reported loading the model with it.
+    Detected(u64),
+    /// Only the model's advertised maximum is known: shown, not used.
+    Advertised(u64),
+    Unknown,
+}
+
+impl WindowSource {
+    pub fn of(endpoint: &Endpoint) -> Self {
+        if let Some(window) = endpoint.context_window {
+            return Self::Set(window);
+        }
+        match discover::detected(&endpoint.base_url, &endpoint.model) {
+            Some(discover::Window::Loaded(window)) => Self::Detected(window),
+            Some(discover::Window::Advertised(window)) => Self::Advertised(window),
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The window compaction uses: set or detected, never advertised.
+    pub fn in_force(self) -> Option<u64> {
+        match self {
+            Self::Set(window) | Self::Detected(window) => Some(window),
+            Self::Advertised(_) | Self::Unknown => None,
+        }
+    }
+}
+
+impl Endpoint {
+    /// The user's window, else the detected loaded one.
+    pub fn window_in_force(&self) -> Option<u64> {
+        WindowSource::of(self).in_force()
     }
 }
 
@@ -1544,5 +1619,43 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    /// #68: the window compaction runs on is the user's when set, else
+    /// the detected loaded one; an advertised maximum is never used.
+    #[test]
+    fn a_detected_window_counts_and_a_set_one_wins() {
+        let endpoint = |model: &str, window: Option<u64>| Endpoint {
+            name: "local".into(),
+            base_url: "http://127.0.0.1:65001/v1".into(),
+            model: model.into(),
+            api_key: None,
+            context_window: window,
+            vision: true,
+            wire: Wire::OpenAI,
+        };
+        discover::remember(
+            "http://127.0.0.1:65001/v1",
+            "loaded",
+            discover::Window::Loaded(8192),
+        );
+        discover::remember(
+            "http://127.0.0.1:65001/v1",
+            "maximum",
+            discover::Window::Advertised(131_072),
+        );
+        let window = |endpoint: Endpoint| {
+            AnyProvider::with_endpoints(vec![endpoint])
+                .unwrap()
+                .context_window()
+        };
+        assert_eq!(window(endpoint("loaded", None)), Some(8192));
+        assert_eq!(window(endpoint("loaded", Some(4096))), Some(4096));
+        assert_eq!(window(endpoint("maximum", None)), None);
+        assert_eq!(
+            WindowSource::of(&endpoint("maximum", None)),
+            WindowSource::Advertised(131_072)
+        );
+        assert_eq!(window(endpoint("never-checked", None)), None);
     }
 }
