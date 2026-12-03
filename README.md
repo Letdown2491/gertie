@@ -165,9 +165,7 @@ version of this whole list.
 
 ## Status
 
-**2.0.0**: the two-panes window (#54). Words and work side by side, Gertie's face on
-the seam, the composer carrying its own controls, and memory you can read and correct
-from the chat. Earlier releases brought the memory
+**2.1.0**: the work you can follow. Each step shows on the work side as soon as the model starts it, numbered in the chat at the end of the paragraph that announced it, and the whole session's work is one log with its checkpoints. Memory says where every entry came from and what supports it, nested projects keep their own, and Gertie can find local models, recover from a request that's too big, and read and post to nostr through your own signer. 2.0.0 brought the two-panes window (#54): words and work side by side, Gertie's face on the seam, and memory you can read and correct from the chat. Earlier releases brought the memory
 trust arc (superseded entries point at their replacement, recall fires on touch,
 corrections flag what rested on them), the repo map, the project check before a turn
 ends, and screenshots the agent can look at. Feature-complete against
