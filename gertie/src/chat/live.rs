@@ -429,6 +429,28 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Keeps the log at its bottom while the user is there: as lines
+    /// arrive, when the turn's summary and actions join, and when the
+    /// column itself changes height (the header growing back as the
+    /// conversation returns to its end moves the bottom a frame after
+    /// any one-off scroll, which left the last lines below the fold).
+    /// Scrolling up lets go; scrolling back to the bottom holds again.
+    fn follow_work_bottom(&mut self) {
+        // Last frame's layout: the offset and how far it could go.
+        let offset = self.work_scroll.offset().y;
+        let max = self.work_scroll.max_offset().y;
+        let (last_offset, last_max) = self.work_last;
+        // Only the user moves the offset while the extent stays put;
+        // a layout change moves both, and must not let go.
+        if max == last_max && offset != last_offset {
+            self.work_stuck = offset <= -max + px(2.);
+        }
+        if self.work_stuck {
+            self.work_scroll.scroll_to_bottom();
+        }
+        self.work_last = (offset, max);
+    }
+
     /// The whole log: a separator per question, the lines under it, a
     /// card waiting on the human in its own line's place, and an opened
     /// card under its line.
@@ -440,24 +462,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let log = self.session_log(live);
-        let total: usize = log.iter().map(|turn| turn.lines.len() + 1).sum();
-        // While a turn runs, follow the bottom as lines are added,
-        // unless the user has scrolled up to read.
-        let at_bottom = {
-            let offset = self.work_scroll.offset().y;
-            let max = self.work_scroll.max_offset().y;
-            offset <= -max + px(24.)
-        };
-        if live.running && total != self.live_seen && at_bottom {
-            self.work_scroll.scroll_to_bottom();
-        }
-        // The turn just ended: its summary and its actions join the
-        // bottom, so follow once more, or they sit below the fold.
-        if !live.running && self.log_was_running && at_bottom {
-            self.work_scroll.scroll_to_bottom();
-        }
-        self.log_was_running = live.running;
-        self.live_seen = total;
+        self.follow_work_bottom();
         // A mark in the words asked for a step: open its card.
         let wanted_call = self.scroll_to_call.take();
         if let Some(call) = wanted_call {
@@ -503,6 +508,7 @@ impl ChatView {
             }
         }
         if let Some(position) = scroll_to {
+            self.work_stuck = false;
             self.work_scroll.scroll_to_item(position);
         }
         elements
@@ -683,6 +689,9 @@ impl ChatView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !this.live_open.remove(&index) {
                         this.live_open.insert(index);
+                        // Reading a step: its card opens where it is,
+                        // the log doesn't jump to the bottom under it.
+                        this.work_stuck = false;
                     }
                     cx.notify();
                 }));
