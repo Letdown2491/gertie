@@ -1613,6 +1613,21 @@ impl ChatView {
         });
     }
 
+    /// The work log's scroll: how far down, and how far it could go.
+    pub fn work_scroll_for_test(&self) -> (f32, f32) {
+        (
+            f32::from(-self.work_scroll.offset().y),
+            f32::from(self.work_scroll.max_offset().y),
+        )
+    }
+
+    /// The user scrolling the work log up by `by` pixels.
+    pub fn scroll_work_up_for_test(&mut self, by: f32) {
+        let mut offset = self.work_scroll.offset();
+        offset.y += px(by);
+        self.work_scroll.set_offset(offset);
+    }
+
     /// Whether the header is its slim row (#105).
     pub fn header_slim_for_test(&self) -> bool {
         self.header_slim

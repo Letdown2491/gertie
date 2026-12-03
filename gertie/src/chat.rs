@@ -488,12 +488,11 @@ pub struct ChatView {
     proposal_edit: bool,
     /// Calls the model is still writing this round (#97).
     pub(crate) writing: Vec<turn::Writing>,
-    /// The running list's length at the last draw, for following its
-    /// bottom (#101).
-    pub(crate) live_seen: usize,
-    /// The log was following a running turn at the last draw, so the
-    /// turn's end follows it once more (#101).
-    pub(crate) log_was_running: bool,
+    /// The log holds its bottom while the user is there (see
+    /// `follow_work_bottom`), and last frame's offset and extent, to
+    /// tell the user's scrolling from a layout change.
+    pub(crate) work_stuck: bool,
+    pub(crate) work_last: (gpui_kit::Pixels, gpui_kit::Pixels),
     /// Scrolled up into the conversation: the header is its slim row
     /// (#105).
     pub(crate) header_slim: bool,
@@ -875,7 +874,7 @@ pub struct ChatView {
     /// Where each edit sits in its file, memoized by row (#54).
     change_spans: std::cell::RefCell<std::collections::HashMap<usize, Vec<(f32, f32)>>>,
     /// The work pane's own scroll.
-    work_scroll: gpui_kit::ScrollHandle,
+    pub(crate) work_scroll: gpui_kit::ScrollHandle,
     /// The project check's verdict this turn (#40's Checked event).
     turn_checked: Option<bool>,
     /// Boot profiling: the view's clock, and whether the first
@@ -1193,8 +1192,8 @@ impl ChatView {
             memory_drift: std::collections::HashMap::new(),
             proposal_edit: false,
             writing: Vec::new(),
-            live_seen: 0,
-            log_was_running: false,
+            work_stuck: true,
+            work_last: (px(0.), px(0.)),
             header_slim: false,
             live_open: std::collections::HashSet::new(),
             pending_memory_apply: std::collections::HashMap::new(),
@@ -2039,6 +2038,8 @@ impl ChatView {
         // Jump to the end AND re-engage tail-following (a session switch
         // or a fresh chat starts following again).
         self.list_state.scroll_to_end();
+        // The work column starts at its latest too.
+        self.work_stuck = true;
         cx.notify();
     }
 

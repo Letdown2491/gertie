@@ -2980,6 +2980,131 @@ fn a_chat_only_turn_keeps_the_last_work_in_view() {
     );
 }
 
+/// The work log keeps its latest line in view: through the header
+/// growing back as the conversation returns to its end (which used to
+/// leave the last lines below the fold), and on switching chats. The
+/// user scrolling up lets go of the bottom.
+#[test]
+fn the_work_log_keeps_its_bottom_in_view() {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("a long talk").expect("session");
+    // Three questions, each with forty steps: the log runs well past
+    // its column.
+    for turn in 0..3 {
+        let mut parent = Some(
+            store
+                .append_message(
+                    session,
+                    None,
+                    gertie_core::Role::User,
+                    &format!("question {turn}"),
+                )
+                .expect("row"),
+        );
+        for step in 0..40 {
+            parent = Some(
+                store
+                    .append_tool_result(
+                        session,
+                        parent,
+                        &format!("call-{turn}-{step}"),
+                        "bash",
+                        &format!(r#"{{"command": "echo step {turn} {step}"}}"#),
+                        "step",
+                    )
+                    .expect("tool row"),
+            );
+        }
+        parent = Some(
+            store
+                .append_message(
+                    session,
+                    parent,
+                    gertie_core::Role::Assistant,
+                    &format!(
+                        "answer {turn}: {}",
+                        "words to fill the line.\n\n".repeat(30)
+                    ),
+                )
+                .expect("row"),
+        );
+    }
+    store.create_session("another").expect("session");
+    let mut fixture = fixture_with_store(store.clone());
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 10);
+    // The test window is narrow: the log opens over the words.
+    fixture.act(|window, cx| {
+        if window.try_find("work-pane").is_none() {
+            window.click("work-open", cx);
+        }
+    });
+    pump(&mut fixture, 10);
+    let work = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .work_scroll_for_test()
+        })
+    };
+    let at_bottom = |(offset, max): (f32, f32)| max > 0. && (max - offset).abs() < 1.;
+    assert!(
+        at_bottom(work(&mut fixture)),
+        "opened at its latest: {:?}",
+        work(&mut fixture)
+    );
+
+    // Read back in the conversation (slim header), then return to now
+    // (the header grows back, the log's column gets shorter).
+    let view = fixture.view.clone();
+    let update = |fixture: &mut Fixture, f: fn(&mut gertie::chat::ChatView)| {
+        let view = view.clone();
+        fixture.act(move |_window, cx| {
+            view.upgrade().expect("view alive").update(cx, |chat, cx| {
+                f(chat);
+                cx.notify();
+            });
+        });
+        pump(fixture, 5);
+    };
+    update(&mut fixture, |chat| {
+        chat.scroll_transcript_to_top_for_test()
+    });
+    fixture.act(|window, cx| window.click("back-to-now", cx));
+    pump(&mut fixture, 5);
+    assert!(
+        at_bottom(work(&mut fixture)),
+        "still at its latest: {:?}",
+        work(&mut fixture)
+    );
+
+    // Scrolled up to read: the log stays where the user put it, even
+    // as the header changes.
+    update(&mut fixture, |chat| chat.scroll_work_up_for_test(200.));
+    update(&mut fixture, |chat| {
+        chat.scroll_transcript_to_top_for_test()
+    });
+    let (offset, max) = work(&mut fixture);
+    assert!(
+        max - offset > 100.,
+        "left where the user read: {offset} of {max}"
+    );
+
+    // Another chat and back: each opens at its latest.
+    fixture.act(|window, cx| window.click("session-2", cx));
+    pump(&mut fixture, 10);
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 10);
+    assert!(
+        at_bottom(work(&mut fixture)),
+        "back at its latest: {:?}",
+        work(&mut fixture)
+    );
+}
+
 /// A question waiting in another open chat shows under its row in the
 /// rail popover and is answered there: the answer goes to the window,
 /// which applies it on the owning chat's own card. An approval only
