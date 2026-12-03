@@ -11,7 +11,6 @@
 use crate::envelope;
 use crate::{Endpoint, Outcome, RequestScoped};
 use futures_core::stream::BoxStream;
-use futures_util::StreamExt;
 use gertie_core::Event;
 use gertie_core::request::Request;
 
@@ -299,29 +298,17 @@ async fn parse_sse(
     let mut stop_reason: Option<String> = None;
     let mut produced = false;
     let mut transport_error: Option<String> = None;
-    let mut heard = std::time::Instant::now();
     let mut input_tokens: Option<u64> = None;
     let mut cache_read: Option<u64> = None;
     loop {
-        // A silence past the stall limit is a dead stream (#91).
-        let Ok(chunk) = tokio::time::timeout(endpoint.stall_limit(), stream.next()).await else {
-            return crate::stalled(endpoint);
-        };
-        let Some(chunk) = chunk else { break };
-        if heard.elapsed() >= crate::HEARD_EVERY {
-            heard = std::time::Instant::now();
-            let _ = sender.send(Event::Heard);
-        }
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                transport_error = Some(error.to_string());
+        match lines.read(&mut stream, endpoint, sender).await {
+            envelope::Read::Lines => {}
+            envelope::Read::Closed => break,
+            envelope::Read::Dropped(error) => {
+                transport_error = Some(error);
                 break;
             }
-        };
-        if let Err(message) = lines.push(&chunk) {
-            let _ = sender.send(Event::Error { message });
-            return Outcome::Done;
+            envelope::Read::Finished(outcome) => return outcome,
         }
         while let Some(line) = lines.next_line() {
             let Some(payload) = line.trim().strip_prefix("data:") else {

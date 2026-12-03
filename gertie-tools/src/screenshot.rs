@@ -288,17 +288,7 @@ fn page_url(root: &Path, url: &str) -> Result<(String, Option<PathBuf>), String>
 /// non-ASCII included, goes hex, so `my page.html` survives the trip
 /// through the browser's argv and URL parser.
 fn file_url_path(path: &Path) -> String {
-    let raw = path.as_os_str().to_string_lossy();
-    let mut encoded = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                encoded.push(byte as char)
-            }
-            other => encoded.push_str(&format!("%{other:02X}")),
-        }
-    }
-    encoded
+    crate::percent_encode(&path.as_os_str().to_string_lossy(), b"/")
 }
 
 /// Whether an http(s) URL's host is this machine: localhost, a

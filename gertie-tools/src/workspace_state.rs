@@ -55,13 +55,35 @@ pub fn gather(root: &Path, last_check: Option<LastCheck>) -> Option<String> {
     Some(capped(&lines.join("\n")))
 }
 
+/// The biggest workspace file the state reads: pins and AGENTS.md are
+/// small, anything larger is not what it looks for.
+const SMALL_FILE: u64 = 256 * 1024;
+
+/// A workspace file the state reads (a pin, AGENTS.md, a containerfile
+/// it names), under the read tools' rules: inside the workspace, a
+/// regular file, and small. This runs unasked at every turn start, so
+/// a FIFO or a link to /dev/zero under one of these names in a cloned
+/// repo must not hang the turn or fill memory.
+fn small_file(root: &Path, name: &str) -> Option<String> {
+    let path = crate::resolve(root, name).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > SMALL_FILE {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()
+}
+
 /// Runs git in the workspace, quietly and without taking the index
-/// lock; None for any failure.
+/// lock; None for any failure. It runs unasked at every turn start, so
+/// the repo's own config must not be able to run a program through it:
+/// core.fsmonitor is the one `git status` would start, and the command
+/// line's setting beats the repo's.
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
         .arg("--no-optional-locks")
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -168,7 +190,7 @@ fn commits_line(tag: &str, log: &str) -> String {
 /// The toolchain pins the project declares: file names and values.
 fn pins(root: &Path) -> Vec<String> {
     let first_line = |name: &str| {
-        let text = std::fs::read_to_string(root.join(name)).ok()?;
+        let text = small_file(root, name)?;
         let line = text
             .lines()
             .map(str::trim)
@@ -179,7 +201,7 @@ fn pins(root: &Path) -> Vec<String> {
         ))
     };
     let mut pins = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(root.join("rust-toolchain.toml")) {
+    if let Some(text) = small_file(root, "rust-toolchain.toml") {
         let channel = text.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
             (key.trim() == "channel").then(|| value.trim().trim_matches('"').to_string())
@@ -200,7 +222,7 @@ fn pins(root: &Path) -> Vec<String> {
             pins.push(pin);
         }
     }
-    if let Ok(text) = std::fs::read_to_string(root.join(".tool-versions")) {
+    if let Some(text) = small_file(root, ".tool-versions") {
         let tools: Vec<&str> = text
             .lines()
             .map(str::trim)
@@ -217,7 +239,7 @@ fn pins(root: &Path) -> Vec<String> {
 
 /// Containerfiles AGENTS.md names, with the image each builds from.
 fn named_containerfiles(root: &Path) -> Vec<String> {
-    let Ok(agents) = std::fs::read_to_string(root.join("AGENTS.md")) else {
+    let Some(agents) = small_file(root, "AGENTS.md") else {
         return Vec::new();
     };
     let mut found: Vec<String> = Vec::new();
@@ -239,7 +261,7 @@ fn named_containerfiles(root: &Path) -> Vec<String> {
         .into_iter()
         .take(2)
         .filter_map(|name| {
-            let text = std::fs::read_to_string(root.join(&name)).ok()?;
+            let text = small_file(root, &name)?;
             let from = text
                 .lines()
                 .map(str::trim)
@@ -287,6 +309,34 @@ fn capped(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin that isn't a small regular file is skipped, never read: a
+    /// FIFO would block the turn, a link out of the workspace or to a
+    /// device is not the project's pin.
+    #[test]
+    fn pins_read_only_small_regular_files_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".nvmrc"), "20\n").unwrap();
+        assert_eq!(small_file(root, ".nvmrc").as_deref(), Some("20\n"));
+        std::fs::write(
+            root.join(".tool-versions"),
+            "x".repeat(SMALL_FILE as usize + 1),
+        )
+        .unwrap();
+        assert_eq!(small_file(root, ".tool-versions"), None, "too big");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/dev/zero", root.join(".python-version")).unwrap();
+            assert_eq!(small_file(root, ".python-version"), None, "a device");
+            let fifo = root.join(".ruby-version");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if made.is_ok_and(|status| status.success()) {
+                assert_eq!(small_file(root, ".ruby-version"), None, "a FIFO");
+            }
+        }
+        assert_eq!(small_file(root, "../outside"), None, "outside");
+    }
 
     #[test]
     fn porcelain_reads_as_a_branch_line_and_dirty_files() {

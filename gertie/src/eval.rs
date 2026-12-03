@@ -1176,6 +1176,43 @@ pub(crate) fn targets(
         .map(|targets| (raw, targets))
 }
 
+/// A suite's command: the config (or the default one), every task
+/// against the named endpoints, then the table and the record in
+/// `<data dir>/eval/<file>`. The exit code: 0, or 1 with the error.
+pub(crate) fn run_suite<R>(
+    config_path: Option<PathBuf>,
+    endpoints: &[String],
+    file: &str,
+    evaluate: fn(&Path, &[String]) -> Result<Vec<R>, String>,
+    render: fn(&[R], &[String]) -> String,
+    record: fn(&[R], &str) -> Vec<String>,
+) -> i32 {
+    let Some(config_path) = config_path.or_else(crate::config::Config::path) else {
+        eprintln!("error: no config file (pass --config)");
+        return 1;
+    };
+    match evaluate(&config_path, endpoints) {
+        Ok(rows) => {
+            publish(file, &rows, render, record);
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+/// How many recorded runs a suite's history holds for one endpoint and
+/// model, this one included.
+pub(crate) fn recorded_runs(history: &[String], endpoint: &str, model: &str) -> usize {
+    1 + history
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value["endpoint"] == endpoint && value["model"] == model)
+        .count()
+}
+
 /// Every suite's ending: print the table (against the recorded runs in
 /// `<data dir>/eval/<file>`), then append this run's lines there.
 pub(crate) fn publish<R>(

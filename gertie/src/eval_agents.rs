@@ -9,7 +9,7 @@
 //! quality: the check is the contract's markers (`not found:`,
 //! `verdict:`, `P1 path:line` and so on) plus the shared envelope.
 
-use crate::eval::{Outcome, Overrides, config_for, publish, run_fixture, targets};
+use crate::eval::{Outcome, Overrides, config_for, run_fixture, targets};
 use std::path::{Path, PathBuf};
 
 /// One type's brief.
@@ -330,20 +330,14 @@ pub fn record(rows: &[Row], date: &str) -> Vec<String> {
 
 /// `gertie eval agents`.
 pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>) -> i32 {
-    let Some(config_path) = config_path.or_else(crate::config::Config::path) else {
-        eprintln!("error: no config file (pass --config)");
-        return 1;
-    };
-    match evaluate(&config_path, &endpoints) {
-        Ok(rows) => {
-            publish("agents.jsonl", &rows, render, record);
-            0
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            1
-        }
-    }
+    crate::eval::run_suite(
+        config_path,
+        &endpoints,
+        "agents.jsonl",
+        evaluate,
+        render,
+        record,
+    )
 }
 
 #[cfg(test)]

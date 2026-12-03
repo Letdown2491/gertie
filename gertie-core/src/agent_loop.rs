@@ -702,7 +702,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         .sum::<usize>();
                     fixed_tokens = (fixed_chars / 4) as u64;
                     yield LoopEvent::Sent { request: sent };
-                    let sent_history_len = history.lock().await.len();
+                    let (sent_history_len, mut seen_ids) = {
+                        let current = history.lock().await;
+                        (current.len(), call_ids(&current))
+                    };
                     let mut stream = provider.stream(request);
                     let mut assistant_text = String::new();
                     let mut calls: Vec<ToolCall> = Vec::new();
@@ -737,6 +740,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 }
                             }
                             crate::Event::ToolCall { id, name, arguments } => {
+                                let id = unique_call_id(id, &mut seen_ids);
                                 calls.push(ToolCall { id, name, arguments });
                             }
                             crate::Event::Usage {
@@ -1596,6 +1600,38 @@ struct AskUserQuestion {
     call: ToolCall,
 }
 
+/// Every tool call id the history holds.
+fn call_ids(history: &[WireMessage]) -> std::collections::HashSet<String> {
+    history
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().map(|call| call.id.clone()))
+        .collect()
+}
+
+/// The call's own id, or a stand-in when it's empty or already used.
+/// Results pair with their calls by id, here and in the UI, so an
+/// endpoint that sends no id, or the same one every turn (some
+/// OpenAI-compatible servers number each response's calls from zero),
+/// would pair a result with the wrong call. The stand-in is the id
+/// from then on: the history sent back carries it too.
+fn unique_call_id(id: String, seen: &mut std::collections::HashSet<String>) -> String {
+    let id = if id.trim().is_empty() || seen.contains(&id) {
+        let base = if id.trim().is_empty() {
+            "call"
+        } else {
+            id.trim()
+        };
+        (1..)
+            .map(|n| format!("{base}-gertie-{n}"))
+            .find(|candidate| !seen.contains(candidate))
+            .unwrap_or_default()
+    } else {
+        id
+    };
+    seen.insert(id.clone());
+    id
+}
+
 fn role_name(role: &Role) -> &'static str {
     match role {
         Role::System => "system",
@@ -1862,6 +1898,25 @@ pub fn close_unanswered_calls(history: &mut Vec<WireMessage>, result: &str) -> u
 
 #[cfg(test)]
 mod tests {
+
+    /// Empty and repeated call ids get stand-ins, so every result pairs
+    /// with its own call.
+    #[test]
+    fn call_ids_are_made_unique() {
+        let mut seen: std::collections::HashSet<String> = ["call_0".to_string()].into();
+        assert_eq!(unique_call_id("call_1".into(), &mut seen), "call_1");
+        assert_eq!(
+            unique_call_id("call_0".into(), &mut seen),
+            "call_0-gertie-1"
+        );
+        assert_eq!(
+            unique_call_id("call_0".into(), &mut seen),
+            "call_0-gertie-2"
+        );
+        assert_eq!(unique_call_id(String::new(), &mut seen), "call-gertie-1");
+        assert_eq!(unique_call_id(" ".into(), &mut seen), "call-gertie-2");
+        assert_eq!(seen.len(), 6);
+    }
     use super::*;
     #[test]
     fn checkpoint_paths_stay_inside_the_workspace() {

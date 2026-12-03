@@ -50,6 +50,8 @@ const READ_WAIT: Duration = Duration::from_secs(8);
 const MAX_NOTES: usize = 50;
 /// One note's text, at most, in a read.
 const NOTE_CAP: usize = 1500;
+/// A relay connection unused this long sleeps until the next read.
+const RELAY_IDLE: Duration = Duration::from_secs(300);
 
 /// The keyring entry's attributes: what finds the login again.
 const KEYRING_ATTRIBUTES: [(&str, &str); 2] =
@@ -149,17 +151,7 @@ const APP_PERMS: &str = "get_public_key,sign_event:1,sign_event:6,sign_event:7";
 /// that only know it.
 fn pairing_link(uri: &NostrConnectUri) -> String {
     let link = uri.to_string();
-    let encode = |value: &str| {
-        value
-            .bytes()
-            .map(|byte| match byte {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    (byte as char).to_string()
-                }
-                _ => format!("%{byte:02X}"),
-            })
-            .collect::<String>()
-    };
+    let encode = |value: &str| crate::percent_encode(value, b"");
     format!(
         "{link}&name={}&url={}&image={}&perms={}",
         encode(APP_NAME),
@@ -444,7 +436,16 @@ impl Nostr {
         self.inner
             .reader
             .get_or_try_init(|| async {
-                let client = Client::default();
+                // Every answer is checked against what was asked (a
+                // relay can't hand back another validly signed note
+                // for the one named), and relays nobody has used for
+                // a while drop their connections until the next read.
+                let client = nostr_sdk::prelude::ClientBuilder::new()
+                    .verify_subscriptions(true)
+                    .sleep_when_idle(nostr_sdk::prelude::SleepWhenIdle::Enabled {
+                        timeout: RELAY_IDLE,
+                    })
+                    .build();
                 for relay in &self.inner.config.relays {
                     let _ = client.add_relay(relay.as_str()).await;
                 }
@@ -798,10 +799,11 @@ impl Nostr {
                 .as_deref()
                 .ok_or_else(|| format!("{} needs the note it answers (to)", args.action))?;
             let id = parse_event_id(raw)?;
+            // The note named, by its id: never whatever a relay sent.
             fetch(client, Filter::new().id(id))
                 .await
                 .into_iter()
-                .next()
+                .find(|event| event.id == id)
                 .ok_or_else(|| format!("{raw} wasn't found on the relays"))
         };
         let text = || {
@@ -821,7 +823,7 @@ impl Nostr {
                     Some(root) => fetch(client, Filter::new().id(root))
                         .await
                         .into_iter()
-                        .next(),
+                        .find(|event| event.id == root),
                     None => None,
                 };
                 let reply = TextNoteReplyBuilder::new(text()?, &parent);
@@ -1063,6 +1065,24 @@ impl Tool for NostrPost {
 }
 
 #[cfg(test)]
+impl Nostr {
+    /// A client that never touches the keyring or the network.
+    fn detached() -> Self {
+        let (status, _) = tokio::sync::watch::channel(Status::Out);
+        Self {
+            inner: Arc::new(Inner {
+                config: NostrConfig::default(),
+                status,
+                signer: Mutex::new(None),
+                outbox: Mutex::new(Vec::new()),
+                reader: tokio::sync::OnceCell::new(),
+                attempt: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nostr::prelude::FinalizeEvent;
@@ -1194,23 +1214,5 @@ mod tests {
         let tool = NostrPost::new(Nostr::detached());
         assert!(tool.always_asks());
         assert!(!NostrRead::new(Nostr::detached()).always_asks());
-    }
-}
-
-#[cfg(test)]
-impl Nostr {
-    /// A client that never touches the keyring or the network.
-    fn detached() -> Self {
-        let (status, _) = tokio::sync::watch::channel(Status::Out);
-        Self {
-            inner: Arc::new(Inner {
-                config: NostrConfig::default(),
-                status,
-                signer: Mutex::new(None),
-                outbox: Mutex::new(Vec::new()),
-                reader: tokio::sync::OnceCell::new(),
-                attempt: std::sync::atomic::AtomicU64::new(0),
-            }),
-        }
     }
 }

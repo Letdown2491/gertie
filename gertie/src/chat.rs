@@ -430,6 +430,9 @@ type MentionListing = std::cell::RefCell<
 /// How long a mention listing is reused before the next walk.
 const MENTION_LISTING_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A turn's files changed and read, with the span end and finished
+/// call count they were folded at: `((end, done), (changed, read))`.
+type TouchCounts = ((usize, usize), (usize, usize));
 pub struct ChatView {
     store: Arc<SessionStore>,
     provider: Option<Arc<AnyProvider>>,
@@ -858,6 +861,13 @@ pub struct ChatView {
     status_collapsed: bool,
     /// Each call's kind for the panes (#54), memoized by call id.
     call_kinds: std::cell::RefCell<std::collections::HashMap<String, shape::Kind>>,
+    /// A finished call's one-line result summary, by row: the work log
+    /// redraws every frame, and a summary reads the whole result.
+    done_summaries: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// Each turn's files changed and read, by its first row, with the
+    /// span's end and finished calls it was folded at: the fold reads
+    /// every result and checks every path on disk, once per change.
+    touch_counts: std::cell::RefCell<std::collections::HashMap<usize, TouchCounts>>,
     /// The rail's open popover: which project (None: Other) and the
     /// height it opened at.
     rail_popover: Option<(Option<i64>, f32)>,
@@ -1315,6 +1325,8 @@ impl ChatView {
             status_ground: Default::default(),
             status_collapsed: false,
             call_kinds: Default::default(),
+            done_summaries: Default::default(),
+            touch_counts: Default::default(),
             work_open: false,
             scroll_to_call: None,
             scroll_to_checkpoint: None,
@@ -1967,9 +1979,7 @@ impl ChatView {
         // The turn indexes name different turns now, no cached parse
         // or card face may survive the reload. The running clocks go
         // with them: a reloaded transcript has no live cards.
-        self.markdown_cache.borrow_mut().clear();
-        self.tool_face.borrow_mut().clear();
-        self.change_spans.borrow_mut().clear();
+        self.forget_rows();
         self.flash = None;
         self.tool_starts.clear();
         // Pending writes' before-content (whole files) belongs to the
@@ -2031,6 +2041,19 @@ impl ChatView {
         self.load_last_sent();
         self.rebuild_status_facts(cx);
         self.sync_list(cx);
+    }
+
+    /// Drops everything cached per row: the rows were replaced, shifted
+    /// or cut, so an index (or a reused call id) names another row now.
+    /// A new chat, a deleted one and a rewind used to keep these, and
+    /// the next rows could show the old ones' faces.
+    fn forget_rows(&mut self) {
+        self.markdown_cache.borrow_mut().clear();
+        self.tool_face.borrow_mut().clear();
+        self.change_spans.borrow_mut().clear();
+        self.call_kinds.borrow_mut().clear();
+        self.done_summaries.borrow_mut().clear();
+        self.touch_counts.borrow_mut().clear();
     }
 
     fn sync_list(&mut self, cx: &mut Context<Self>) {
@@ -2108,9 +2131,7 @@ impl ChatView {
         self.expanded_tools.clear();
         self.expanded_runs.clear();
         self.approval_replies.clear();
-        self.markdown_cache.borrow_mut().clear();
-        self.tool_face.borrow_mut().clear();
-        self.change_spans.borrow_mut().clear();
+        self.forget_rows();
         self.flash = None;
         cx.notify();
     }
@@ -2287,6 +2308,7 @@ impl ChatView {
         self.usage = (0, 0, 0);
         self.context_used = 0;
         self.turns.clear();
+        self.forget_rows();
         self.rebuild_status_facts(cx);
         self.approval_replies.clear();
         self.last_db_id = None;
@@ -3589,6 +3611,7 @@ impl ChatView {
             self.swap_draft(None, window, cx);
             self.session_id = None;
             self.turns.clear();
+            self.forget_rows();
             self.rebuild_status_facts(cx);
             self.approval_replies.clear();
             self.last_db_id = None;
@@ -5349,6 +5372,9 @@ impl ChatView {
         self.pending_rewind = None;
         self.last_db_id = keep_point;
         self.turns.truncate(turn_index);
+        // The rows after the cut are gone, and the next turn's rows
+        // take their indexes: nothing cached for them may survive.
+        self.forget_rows();
         // The kept prefix, rebuilt as the loop's wire history. Rows at
         // or before the keep point are identical on every branch, so
         // filtering the canonical path by id is branch-independent.
