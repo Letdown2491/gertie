@@ -74,6 +74,20 @@ An entry is one line, with its markers in brackets at the end:
 - `[superseded by: p31; valid until: ...]` says what replaced an entry and when. An
   entry retired with nothing to replace it says only `[valid until: ...]`.
 
+## Where an entry came from
+
+Every entry the model sees says how it got there, so it can weigh it: `[from: correction]` is your own rule, from a denial where you said why; `[from: verified]` is a check Gertie saw pass; `[from: extracted]` came from an earlier session's proposals; `[from: web, verify]` came from a session that read web content, and the model is told to check it against the code before acting on it. Unmarked entries were saved directly. The memory panel says the same in words.
+
+Proposals have to show their source. Each fact the session-end model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved.
+
+## Checks that passed
+
+When a turn's edits pass the project's check, Gertie offers to remember the procedure: "after edits to src/parser/, `cargo test parser` and the project check `cargo check` passed", built from what it saw run, not from the model's words. It arrives on the review card like any proposal, and one you deny is never offered again. The next time the same procedure passes, the entry gets a vote instead of a duplicate.
+
+## Projects inside the folder
+
+Open Gertie in a folder of projects (`~/projects`, each with its own `.gertie/memory`) and memory follows the files. When the agent reads or edits a file in one of those projects, that project's entries about the file arrive with the result, labelled with the project's name. A new entry whose evidence all lies in one project is saved to that project's memory, and the review card shows where it will go before you approve it. Anything else stays in the folder's own memory, and facts about you stay in the global tier.
+
 Because these live in the file, they travel with the repo and survive a rebuilt
 database. The memory panel shows what replaced an entry and what each entry links to, in the
 other entries' own words; replaced and forgotten entries fold into a section at its end. Edit them by hand like anything else in the file.
