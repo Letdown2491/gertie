@@ -16,6 +16,7 @@
 
 use std::ops::Range;
 
+use crate::selectable::Runs;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
@@ -621,20 +622,7 @@ fn emphasis_close(rest: &str, marker: u8) -> Option<usize> {
 /// room between them, a wall of flush paragraphs reads like a log, not
 /// prose.
 pub fn render(text: &str, cx: &App) -> AnyElement {
-    let blocks = parse_blocks(text)
-        .iter()
-        .filter(|block| !matches!(block, Block::Paragraph(p) if p.trim().is_empty()))
-        .map(|block| render_block(block, cx))
-        .collect::<Vec<_>>();
-    if blocks.is_empty() {
-        div().into_any_element()
-    } else {
-        v_flex()
-            .w_full()
-            .gap_2()
-            .children(blocks)
-            .into_any_element()
-    }
+    render_parsed(&parse_blocks(text), None, &Runs::new(0), cx)
 }
 
 /// Per-row parse memoization for the transcript. The view re-renders
@@ -678,7 +666,9 @@ impl ParseCache {
                 blocks
             }
         };
-        render_parsed(&blocks, footnotes, cx)
+        // The row's key is its place in the transcript, which orders
+        // its text among every other row's for copying.
+        render_parsed(&blocks, footnotes, &Runs::new(key), cx)
     }
 
     /// A reload replaces every turn, no cached parse can survive it.
@@ -689,7 +679,12 @@ impl ParseCache {
 
 /// The element-building half of [`render`], over an already-parsed
 /// block list.
-fn render_parsed(blocks: &[Block], footnotes: Option<Footnotes>, cx: &App) -> AnyElement {
+fn render_parsed(
+    blocks: &[Block],
+    footnotes: Option<Footnotes>,
+    runs: &Runs,
+    cx: &App,
+) -> AnyElement {
     let shown: Vec<&Block> = blocks
         .iter()
         .filter(|block| !matches!(block, Block::Paragraph(p) if p.trim().is_empty()))
@@ -702,15 +697,15 @@ fn render_parsed(blocks: &[Block], footnotes: Option<Footnotes>, cx: &App) -> An
             && let Block::Paragraph(text) = block
             && let Some(notes) = footnotes.take()
         {
-            elements.push(paragraph_with_footnotes(text, notes, cx));
+            elements.push(paragraph_with_footnotes(text, notes, runs, cx));
             continue;
         }
-        elements.push(render_block(block, cx));
+        elements.push(render_block(block, runs, cx));
     }
     // A message ending in a list, a table or code: the markers follow
     // it on a line of their own.
     if let Some(notes) = footnotes {
-        elements.push(paragraph_with_footnotes("", notes, cx));
+        elements.push(paragraph_with_footnotes("", notes, runs, cx));
     }
     if elements.is_empty() {
         div().into_any_element()
@@ -723,10 +718,10 @@ fn render_parsed(blocks: &[Block], footnotes: Option<Footnotes>, cx: &App) -> An
     }
 }
 
-fn render_block(block: &Block, cx: &App) -> AnyElement {
+fn render_block(block: &Block, runs: &Runs, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {
-        Block::Paragraph(text) => inline_element(text, cx),
+        Block::Paragraph(text) => prose(text, runs, cx),
         Block::Heading { level, text } => {
             // Above the serif body (17.5 in the words pane, #54), so a
             // heading never reads smaller than the prose under it.
@@ -741,10 +736,10 @@ fn render_block(block: &Block, cx: &App) -> AnyElement {
                 .w_full()
                 .text_size(px(size))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(inline_element(text, cx))
+                .child(prose(text, runs, cx))
                 .into_any_element()
         }
-        Block::Code { language, body } => code_block(language.as_deref(), body, cx),
+        Block::Code { language, body } => code_block(language.as_deref(), body, runs, cx),
         Block::Quote(inner) => v_flex()
             .w_full()
             .gap_1()
@@ -752,14 +747,14 @@ fn render_block(block: &Block, cx: &App) -> AnyElement {
             .border_l_2()
             .border_color(theme.border)
             .text_color(theme.muted_foreground)
-            .child(render(inner, cx))
+            .child(render_parsed(&parse_blocks(inner), None, runs, cx))
             .into_any_element(),
         Block::List(items) => v_flex()
             .w_full()
             .gap_1()
-            .children(items.iter().map(|item| render_list_item(item, cx)))
+            .children(items.iter().map(|item| render_list_item(item, runs, cx)))
             .into_any_element(),
-        Block::Table { header, rows } => render_table(header, rows, cx),
+        Block::Table { header, rows } => render_table(header, rows, runs, cx),
         Block::Rule => div()
             .w_full()
             .my_1()
@@ -770,7 +765,7 @@ fn render_block(block: &Block, cx: &App) -> AnyElement {
     }
 }
 
-fn render_list_item(item: &ListItem, cx: &App) -> AnyElement {
+fn render_list_item(item: &ListItem, runs: &Runs, cx: &App) -> AnyElement {
     let marker = match item.task {
         Some(TaskMark::Done) => "✓".to_string(),
         Some(TaskMark::Open) => "○".to_string(),
@@ -793,16 +788,11 @@ fn render_list_item(item: &ListItem, cx: &App) -> AnyElement {
                 .text_color(cx.theme().muted_foreground)
                 .child(marker),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(inline_element(&item.text, cx)),
-        )
+        .child(div().flex_1().min_w_0().child(prose(&item.text, runs, cx)))
         .into_any_element()
 }
 
-fn render_table(header: &[String], rows: &[Vec<String>], cx: &App) -> AnyElement {
+fn render_table(header: &[String], rows: &[Vec<String>], runs: &Runs, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let columns = header
         .len()
@@ -826,7 +816,7 @@ fn render_table(header: &[String], rows: &[Vec<String>], cx: &App) -> AnyElement
                         cell.font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .bg(theme.muted.opacity(0.5))
                     })
-                    .child(inline_element(&text, cx))
+                    .child(prose(&text, runs, cx))
             })
             .collect::<Vec<_>>()
     };
@@ -931,7 +921,7 @@ pub fn circled(number: usize) -> String {
 
 /// A paragraph ending in footnote markers (#99), each clickable, each
 /// with its tip on hover. An empty paragraph is the markers alone.
-fn paragraph_with_footnotes(text: &str, notes: Footnotes, cx: &App) -> AnyElement {
+fn paragraph_with_footnotes(text: &str, notes: Footnotes, runs: &Runs, cx: &App) -> AnyElement {
     let pal = crate::ink::palette(cx);
     let (mut clean, spans) = if text.is_empty() {
         (String::new(), Vec::new())
@@ -968,20 +958,23 @@ fn paragraph_with_footnotes(text: &str, notes: Footnotes, cx: &App) -> AnyElemen
     }
     let on_click = notes.on_click;
     let hovered = ranges.clone();
-    let text = gpui_kit::InteractiveText::new(
-        gpui_kit::SharedString::from(format!("{}-text", notes.id)),
-        StyledText::new(clean).with_highlights(highlights),
-    )
-    .on_click(ranges, move |marker, window, cx| {
-        on_click(marker, window, cx)
-    })
-    .tooltip(move |at, window, cx| {
-        let marker = hovered.iter().position(|range| range.contains(&at))?;
-        let tip = tips[marker].clone();
-        Some(
-            Tooltip::element(move |_, _| crate::ink::with_marks(div()).child(tip.clone()))
-                .build(window, cx),
-        )
+    let id = gpui_kit::SharedString::from(format!("{}-text", notes.id));
+    let (_, order) = runs.next();
+    let clean = gpui_kit::SharedString::from(clean);
+    let styled = StyledText::new(clean.clone()).with_highlights(highlights);
+    let text = crate::selectable::SelectableInteractive::new(clean, styled, order, |styled| {
+        gpui_kit::InteractiveText::new(id, styled)
+            .on_click(ranges, move |marker, window, cx| {
+                on_click(marker, window, cx)
+            })
+            .tooltip(move |at, window, cx| {
+                let marker = hovered.iter().position(|range| range.contains(&at))?;
+                let tip = tips[marker].clone();
+                Some(
+                    Tooltip::element(move |_, _| crate::ink::with_marks(div()).child(tip.clone()))
+                        .build(window, cx),
+                )
+            })
     });
     // Its own element, so tests can find the footnoted paragraph.
     gpui_kit::TestSupportExt::test_support(crate::ink::with_marks(div()).id(notes.id))
@@ -995,12 +988,7 @@ pub fn inline_element(text: &str, cx: &App) -> AnyElement {
     if text.is_empty() {
         return div().into_any_element();
     }
-    let (clean, spans) = scan_inline(text);
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = spans
-        .into_iter()
-        .filter_map(|(range, kind)| span_style(kind, cx).map(|style| (range, style)))
-        .collect();
-
+    let (clean, highlights) = styled_inline(text, cx);
     if highlights.is_empty() {
         div().child(clean).into_any_element()
     } else {
@@ -1010,8 +998,30 @@ pub fn inline_element(text: &str, cx: &App) -> AnyElement {
     }
 }
 
+/// A line's text with inline markers resolved, and the styles they
+/// leave on it.
+fn styled_inline(text: &str, cx: &App) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let (clean, spans) = scan_inline(text);
+    let highlights = spans
+        .into_iter()
+        .filter_map(|(range, kind)| span_style(kind, cx).map(|style| (range, style)))
+        .collect();
+    (clean, highlights)
+}
+
+/// [`inline_element`] for a message's prose: the same text and styles,
+/// and the window's selection reaches it, so it can be selected and
+/// copied as shown.
+fn prose(text: &str, runs: &Runs, cx: &App) -> AnyElement {
+    if text.is_empty() {
+        return div().into_any_element();
+    }
+    let (clean, highlights) = styled_inline(text, cx);
+    crate::selectable::text(clean, highlights, runs)
+}
+
 /// A fenced code block: mono, boxed, with the language tag when given.
-fn code_block(language: Option<&str>, body: &str, cx: &App) -> AnyElement {
+fn code_block(language: Option<&str>, body: &str, runs: &Runs, cx: &App) -> AnyElement {
     v_flex()
         .rounded_md()
         .border_1()
@@ -1034,7 +1044,11 @@ fn code_block(language: Option<&str>, body: &str, cx: &App) -> AnyElement {
                 .py_1p5()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(cx.theme().mono_font_size)
-                .child(body.trim_end_matches('\n').to_string()),
+                .child(crate::selectable::text(
+                    body.trim_end_matches('\n').to_string(),
+                    Vec::new(),
+                    runs,
+                )),
         )
         .into_any_element()
 }

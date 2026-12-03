@@ -373,7 +373,13 @@ impl ChatView {
                                     .text_color(pal.text_muted)
                                     .child("you ·"),
                             )
-                            .child(display_text(text)),
+                            // What the row shows (cleaned of invisible
+                            // tricks) is what a selection copies.
+                            .child(crate::selectable::text(
+                                display_text(text),
+                                Vec::new(),
+                                &crate::selectable::Runs::new(key),
+                            )),
                     )
                     .into_any_element()
             }
@@ -387,7 +393,11 @@ impl ChatView {
                         div()
                             .text_size(px(12.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(text.to_string()),
+                            .child(crate::selectable::text(
+                                gertie_core::strip_invisible(text),
+                                Vec::new(),
+                                &crate::selectable::Runs::new(key),
+                            )),
                     )
                     .into_any_element()
             }
@@ -412,7 +422,11 @@ impl ChatView {
                     .when(is_error, |row| {
                         // Error text is for the human, verbatim, don't
                         // run it through the markdown parser.
-                        row.child(text.to_string())
+                        row.child(crate::selectable::text(
+                            gertie_core::strip_invisible(text),
+                            Vec::new(),
+                            &crate::selectable::Runs::new(key),
+                        ))
                     })
                     .when(!is_error, |row| {
                         // The memoized parse: settled rows parse once,

@@ -15,6 +15,7 @@ pub mod ink;
 pub mod keymap;
 pub mod markdown;
 pub mod palette;
+pub mod selectable;
 pub mod settings;
 pub mod settings_edit;
 pub mod tabs;

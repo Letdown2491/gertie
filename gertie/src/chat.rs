@@ -5387,6 +5387,34 @@ impl ChatView {
     /// "Copy" on an assistant turn: the raw markdown rides the
     /// clipboard, out of the transcript and into wherever the user
     /// actually needs it (a PR description, a commit body, a ticket).
+    /// Ctrl+C on its way to `Root`, which copies the window's text
+    /// selection (what the transcript shows, as it shows it). With a
+    /// selection it goes on. Without one, a press that copied nothing
+    /// would be silent, so the chat says how to select instead; the
+    /// clipboard is left alone (guessing what to copy would overwrite
+    /// whatever the user had there), and the hint isn't repeated.
+    fn copy_or_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !gpui_kit::base::TextSelection::selected_text(window, cx)
+            .trim()
+            .is_empty()
+        {
+            cx.propagate();
+            return;
+        }
+        if !matches!(self.panel, Panel::None) {
+            // A settings or memory field's own Ctrl+C: not the chat's.
+            cx.propagate();
+            return;
+        }
+        let already = matches!(
+            self.turns.last(),
+            Some(Turn::Message { role: Role::System, text, .. }) if text == NOTHING_SELECTED
+        );
+        if !already {
+            self.push_notice(NOTHING_SELECTED, cx);
+        }
+    }
+
     fn copy_turn_to_clipboard(&mut self, text: std::sync::Arc<str>, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.to_string()));
         self.push_notice("copied", cx);
@@ -6321,6 +6349,13 @@ impl Render for ChatView {
                     this.open_palette(window, cx);
                 },
             ))
+            // Ctrl+C that nothing below took (the composer has no
+            // selection of its own): see copy_or_hint.
+            .on_action(cx.listener(
+                |this, _: &gpui_kit::base::input::Copy, window, cx| {
+                    this.copy_or_hint(window, cx);
+                },
+            ))
             // Prompt recall: ArrowUp/Down in an empty composer walks
             // the session's sent prompts (see recall_step).
             .on_action(cx.listener(|this, _: &RecallUp, window, cx| {
@@ -7178,6 +7213,10 @@ fn mode_tooltip(mode: PermissionMode) -> &'static str {
 /// boundary too: stored text predating the tool-seam strip (or from a
 /// provider gone strange) renders without bidi or zero-width tricks.
 /// File names, not paths: the dir is gertie's own.
+/// What Ctrl+C says when nothing is selected.
+const NOTHING_SELECTED: &str =
+    "nothing selected: drag across the words to select them, or use a turn's Copy button";
+
 fn display_text(text: &str) -> String {
     let (clean, images) = gertie_core::extract_image_markers(&gertie_core::strip_invisible(text));
     if images.is_empty() {
