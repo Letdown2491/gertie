@@ -8,6 +8,7 @@ pub mod eval;
 pub mod eval_agents;
 pub mod eval_handoff;
 pub mod eval_nav;
+pub mod eval_nostr;
 pub mod eval_state;
 pub mod headless;
 pub mod ink;

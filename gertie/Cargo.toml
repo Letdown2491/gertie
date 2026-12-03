@@ -54,6 +54,8 @@ assets = [
 # (requires: none beyond glibc; gertie links the client libs only on GUI builds)
 
 [dependencies]
+# The nostr pairing link as a QR code a signer app can scan (#108).
+qrcode = { version = "0.14", default-features = false }
 gertie-core = { workspace = true }
 gertie-providers = { workspace = true }
 gertie-tools = { workspace = true }

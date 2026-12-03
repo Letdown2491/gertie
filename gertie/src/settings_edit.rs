@@ -10,6 +10,7 @@
 //! every open chat); MCP, sandbox, and agents are load-time setup and
 //! say "restart to apply" instead of pretending.
 
+mod nostr;
 use crate::config::{
     AgentConfig, Config, ConfigEdits, EndpointConfig, Invocation, McpServerConfig,
 };
@@ -223,6 +224,11 @@ pub struct SettingsPanelView {
     grace_rounds_draft: String,
     mcp_servers: Vec<McpDraft>,
     agents: Vec<AgentDraft>,
+    /// The Nostr page (#108): the pasted bunker link, the last error,
+    /// and whether the page follows the login's status yet.
+    nostr_bunker_input: Option<Entity<InputState>>,
+    nostr_error: Option<String>,
+    nostr_watching: bool,
     form: Option<EndpointForm>,
     agent_form: Option<AgentForm>,
     /// The turn budget fields' inputs, created once.
@@ -267,6 +273,7 @@ pub enum SettingsSection {
     Endpoints,
     Memory,
     Tools,
+    Nostr,
 }
 
 impl SettingsSection {
@@ -277,6 +284,7 @@ impl SettingsSection {
             SettingsSection::Endpoints => "endpoints",
             SettingsSection::Memory => "memory",
             SettingsSection::Tools => "tools",
+            SettingsSection::Nostr => "nostr",
         }
     }
 
@@ -287,6 +295,7 @@ impl SettingsSection {
             SettingsSection::Endpoints => "Endpoints",
             SettingsSection::Memory => "Memory & search",
             SettingsSection::Tools => "Tools & agents",
+            SettingsSection::Nostr => "Nostr",
         }
     }
 }
@@ -312,6 +321,9 @@ impl SettingsPanelView {
             repo_map_budget_input: None,
             search_backend: "none".into(),
             search_base_url_draft: String::new(),
+            nostr_bunker_input: None,
+            nostr_error: None,
+            nostr_watching: false,
             search_base_url_input: None,
             search_key_env_draft: String::new(),
             search_key_env_input: None,
@@ -1271,6 +1283,7 @@ impl Render for SettingsPanelView {
                     SettingsSection::Endpoints,
                     SettingsSection::Memory,
                     SettingsSection::Tools,
+                    SettingsSection::Nostr,
                 ]
                 .map(|id| {
                     let active = section == id;
@@ -1794,6 +1807,10 @@ impl Render for SettingsPanelView {
                     )
                     .into_any_element(),
             );
+        }
+
+        if self.section == SettingsSection::Nostr {
+            content.push(self.render_nostr(_window, cx));
         }
 
         if self.section == SettingsSection::Tools {

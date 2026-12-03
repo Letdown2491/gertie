@@ -37,6 +37,10 @@ USAGE:
                                      its output contract, with the contracts
                                      and without (live calls); --endpoint
                                      NAME as above
+    gertie eval nostr                check each model posts to nostr only when
+                                     asked, in plain text, and short, with
+                                     stand-in tools that post nothing (live
+                                     calls); --endpoint NAME as above
     gertie eval handoff              run one long task three ways per model:
                                      as is, with early compaction, and handed
                                      to a fresh session with a brief (live
@@ -108,6 +112,12 @@ pub enum Command {
     /// `gertie eval state` (#55): answering workspace questions with the
     /// workspace state at turn start and without, per model.
     EvalState {
+        config: Option<PathBuf>,
+        endpoints: Vec<String>,
+    },
+    /// `gertie eval nostr` (#108): posting only when asked, and posting
+    /// well, per model.
+    EvalNostr {
         config: Option<PathBuf>,
         endpoints: Vec<String>,
     },
@@ -238,6 +248,14 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 }
                 Ok(Command::EvalState { config, endpoints })
             }
+            [suite] if suite == "nostr" => {
+                if !settings.is_empty() {
+                    return Err(UsageError(
+                        "eval nostr has no profile to vary; --set belongs to eval memory".into(),
+                    ));
+                }
+                Ok(Command::EvalNostr { config, endpoints })
+            }
             [suite] if suite == "handoff" => {
                 if !settings.is_empty() {
                     return Err(UsageError(
@@ -250,12 +268,12 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
             }
             [] => Err(UsageError(
                 "eval needs a suite: `gertie eval memory`, `gertie eval nav`, `gertie eval \
-                 state`, `gertie eval agents` or `gertie eval handoff`"
+                 state`, `gertie eval agents`, `gertie eval nostr` or `gertie eval handoff`"
                     .into(),
             )),
             [other, ..] => Err(UsageError(format!(
                 "unknown eval suite: {other} (the suites are `memory`, `nav`, `state`, \
-                 `agents` and `handoff`)"
+                 `agents`, `nostr` and `handoff`)"
             ))),
         };
     }
@@ -494,6 +512,13 @@ mod tests {
         assert_eq!(
             parse_arguments(&["eval", "state"]).unwrap(),
             Command::EvalState {
+                config: None,
+                endpoints: Vec::new()
+            }
+        );
+        assert_eq!(
+            parse_arguments(&["eval", "nostr"]).unwrap(),
+            Command::EvalNostr {
                 config: None,
                 endpoints: Vec::new()
             }

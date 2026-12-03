@@ -1120,6 +1120,8 @@ impl Writing {
                 "a search".to_string()
             }
             "web_fetch" => "a page to fetch".to_string(),
+            "nostr_post" => "a nostr post".to_string(),
+            "nostr_read" => "a nostr read".to_string(),
             "web_search" => "a web search".to_string(),
             name => match name.strip_prefix("agent_") {
                 Some(agent) => format!("the {agent} agent"),

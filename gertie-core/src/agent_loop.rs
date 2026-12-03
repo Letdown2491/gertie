@@ -186,6 +186,7 @@ pub type ToolRegistry = Arc<BTreeMap<String, Arc<dyn Tool>>>;
 pub fn tool_specs(tools: &ToolRegistry, guidance: crate::tool::ToolGuidance) -> Vec<ToolSpec> {
     tools
         .values()
+        .filter(|tool| tool.offered())
         .map(|tool| match guidance {
             crate::tool::ToolGuidance::Standard => ToolSpec {
                 name: tool.name().to_string(),
@@ -969,7 +970,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         // card without mutating anything (web_fetch),
                         // its effect is not a file the checkpoint
                         // could restore.
-                        else if tool.mutates() || tool.asks() {
+                        else if tool.mutates() || tool.asks() || tool.always_asks() {
                             let checkpoint_target = checkpoint_path(
                                 &call.arguments,
                                 workspace_root.as_deref(),
@@ -987,7 +988,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // A resumed call asks whatever the mode: it
                             // was waiting on a person when the app
                             // closed, and reopening a chat is no yes.
+                            // A tool that speaks for the user (a post)
+                            // asks in every mode (#108).
                             let pre_approved = !resumed_ids.contains(&call.id)
+                                && !tool.always_asks()
                                 && permission_mode.auto_allows(
                                     checkpoint_target.is_some(),
                                     contained,
@@ -2250,6 +2254,58 @@ mod tests {
             "full access means no card"
         );
         assert_eq!(tool_result(&events, "watch"), "spied");
+    }
+
+    /// A tool that speaks for the user (#108, a nostr post).
+    struct Speaker;
+
+    impl Tool for Speaker {
+        fn name(&self) -> &'static str {
+            "speak"
+        }
+
+        fn description(&self) -> String {
+            "stub".into()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn always_asks(&self) -> bool {
+            true
+        }
+
+        fn run<'a>(
+            &'a self,
+            _arguments: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async { Ok("posted".to_string()) })
+        }
+    }
+
+    /// #108: full access pre-approves everything else, but a tool that
+    /// speaks for the user still faces its card.
+    #[test]
+    fn full_access_still_asks_before_speaking_for_the_user() {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(one_call_then_text("speak")),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (mut spec, broker) = turn(provider, registry(&[Arc::new(Speaker)]), history, "go");
+        spec.permission_mode = PermissionMode::FullAccess;
+        let flag = asked.clone();
+        let events = drain(run_turn(spec), &broker, move |_| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            PermissionDecision::Approve
+        });
+        assert!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            "a post asks even in full access"
+        );
+        assert_eq!(tool_result(&events, "speak"), "posted");
     }
 
     /// The containment flag is per-call, not turn-wide: a gated

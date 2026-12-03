@@ -17,6 +17,16 @@ pub fn run() {
 pub fn run_with(config_path: Option<std::path::PathBuf>) {
     // The bootstrap carries config errors in its label; a GUI user
     // never sees stderr, so the window reports them.
+    // The app's nostr login (#108), before the tools are built: only
+    // the desktop app has one, never headless runs or evals.
+    let nostr = match config_path.as_deref() {
+        Some(path) => crate::config::Config::load_from(path).ok(),
+        None => crate::config::Config::load().ok(),
+    }
+    .and_then(|config| config.nostr)
+    .map(|section| section.to_config())
+    .unwrap_or_default();
+    gertie_tools::nostr::Nostr::install(nostr);
     let boot = Arc::new(crate::bootstrap::Bootstrap::load(
         config_path.as_deref(),
         false,

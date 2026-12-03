@@ -519,6 +519,7 @@ fn run_scenario(scenario: &Scenario, config: &Path, arm: Arm) -> Outcome {
         scenario.prompt,
         config,
         arm,
+        Vec::new(),
     )
 }
 
@@ -530,7 +531,19 @@ pub(crate) fn run_fixture(
     prompt: &str,
     config: &Path,
 ) -> Outcome {
-    run_fixture_in(name, lay, prompt, config, Arm::Memory)
+    run_fixture_in(name, lay, prompt, config, Arm::Memory, Vec::new())
+}
+
+/// `run_fixture`, with tools added to the booted set: a suite's
+/// stand-ins for tools a headless run doesn't have (nostr, #108).
+pub(crate) fn run_fixture_with(
+    name: &str,
+    lay: impl FnOnce(&Path) -> std::io::Result<()>,
+    prompt: &str,
+    config: &Path,
+    tools: Vec<std::sync::Arc<dyn gertie_core::Tool>>,
+) -> Outcome {
+    run_fixture_in(name, lay, prompt, config, Arm::Memory, tools)
 }
 
 /// Takes memory away from a booted run for a baseline arm (#46). The
@@ -562,6 +575,7 @@ fn run_fixture_in(
     prompt: &str,
     config: &Path,
     arm: Arm,
+    extra: Vec<std::sync::Arc<dyn gertie_core::Tool>>,
 ) -> Outcome {
     let dir = tempfile::tempdir().expect("a temp dir");
     let root = dir.path().join("repo");
@@ -591,6 +605,13 @@ fn run_fixture_in(
     // scores with it.
     let scoring_memory = boot.memory.clone();
     strip_memory(&mut boot, arm);
+    if !extra.is_empty() {
+        let mut tools = (*boot.tools).clone();
+        for tool in extra {
+            tools.insert(tool.name().to_string(), tool);
+        }
+        boot.tools = std::sync::Arc::new(tools);
+    }
     if arm != Arm::Memory {
         boot.memory = None;
     }

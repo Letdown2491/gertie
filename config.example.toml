@@ -101,6 +101,14 @@ api_key_env = "MY_API_KEY"
 # api_key_env = "BRAVE_API_KEY"
 # base_url = "https://searx.example"   # searxng only; must allow format=json
 
+# Nostr (desktop app only). Log in from Settings > Nostr by pairing with
+# a NIP-46 signer; Gertie never holds your key. Every post asks first,
+# in every permission mode. All three keys are optional.
+# [nostr]
+# pairing_relay = "wss://relay.nip46.com"
+# relays = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net"]
+# search_relays = ["wss://relay.nostr.band", "wss://search.nos.today"]
+
 # Subagent types. Each model-invoked type becomes an agent_{name} tool
 # the leader can spawn (depth 1, workers never get agent tools).
 # Dispatch is by brief file: the leader writes a self-contained brief

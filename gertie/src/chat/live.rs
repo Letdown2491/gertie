@@ -726,7 +726,8 @@ impl ChatView {
                     .collect();
                 self.render_edit_card(&group, number, true, pal, cx)
             }
-            Kind::Check | Kind::Run => {
+            // A post is a numbered step, not a command (#108).
+            Kind::Check | Kind::Run if call.name != "nostr_post" => {
                 self.render_run_card(index, number, item.kind, call, status, pal, cx)
             }
             _ => self.render_step_card(index, number, call, status, pal, cx),

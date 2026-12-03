@@ -25,6 +25,9 @@ pub struct Config {
     /// it instead of failing mysteriously.
     #[serde(default)]
     pub search: Option<SearchConfig>,
+    /// Nostr relays (#108). Absent = the defaults.
+    #[serde(default)]
+    pub nostr: Option<NostrSection>,
     /// Security posture. Absent = defaults (sandbox off).
     #[serde(default)]
     pub security: SecurityConfig,
@@ -313,6 +316,40 @@ pub struct Origins {
     pub default_mode: Option<Origin>,
     pub auto_settle_days: Option<Origin>,
     pub settle_command: Option<Origin>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct NostrSection {
+    /// Where pairing with the signer happens.
+    #[serde(default)]
+    pub pairing_relay: Option<String>,
+    /// Relays read from and posted to until the user's own list is
+    /// known.
+    #[serde(default)]
+    pub relays: Option<Vec<String>>,
+    /// Relays that answer search (NIP-50).
+    #[serde(default)]
+    pub search_relays: Option<Vec<String>>,
+}
+
+impl NostrSection {
+    /// The client's settings, the defaults filling what's unset.
+    pub fn to_config(&self) -> gertie_tools::nostr::NostrConfig {
+        let defaults = gertie_tools::nostr::NostrConfig::default();
+        gertie_tools::nostr::NostrConfig {
+            pairing_relay: self.pairing_relay.clone().unwrap_or(defaults.pairing_relay),
+            relays: self
+                .relays
+                .clone()
+                .filter(|relays| !relays.is_empty())
+                .unwrap_or(defaults.relays),
+            search_relays: self
+                .search_relays
+                .clone()
+                .filter(|relays| !relays.is_empty())
+                .unwrap_or(defaults.search_relays),
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]

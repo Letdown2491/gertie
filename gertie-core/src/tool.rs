@@ -153,6 +153,15 @@ pub trait Tool: Send + Sync {
         self.mutates()
     }
 
+    /// Whether every call faces the human, whatever the mode, full
+    /// access included (#108). For acts in the user's own name that
+    /// nothing can take back, a public post: no mode's trust covers
+    /// speaking for them, and text the model read elsewhere must never
+    /// be able to publish on its own.
+    fn always_asks(&self) -> bool {
+        false
+    }
+
     /// Hard policy vet, consulted *before* the permission prompt: an Err
     /// blocks the call outright, no approve button exists for it. This is
     /// for things no user should have to see a card for (fork bombs,
@@ -169,6 +178,14 @@ pub trait Tool: Send + Sync {
     /// dev server on this machine, never the screen).
     fn contained(&self, _arguments: &str) -> bool {
         false
+    }
+
+    /// Whether the model is told about the tool this turn. A tool that
+    /// can't do anything yet (nostr before the user logs in) stays out
+    /// of the tool list, so it costs no tokens; the list is read at
+    /// each turn's start.
+    fn offered(&self) -> bool {
+        true
     }
 
     /// Whether the capability comes from outside gertie, an MCP server,

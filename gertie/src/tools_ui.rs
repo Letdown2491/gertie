@@ -103,6 +103,30 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                     format!("Took a screenshot of {what}"),
                 )
             }
+            "nostr_read" => {
+                let what = match field("action").as_str() {
+                    "profile" => "a nostr profile".to_string(),
+                    "notes" => "nostr notes".to_string(),
+                    "thread" => "a nostr thread".to_string(),
+                    "mentions" => "your nostr mentions".to_string(),
+                    "feed" => "your nostr feed".to_string(),
+                    "search" => {
+                        let query = short(&field("query"), 72);
+                        return tense(
+                            format!("Searching nostr for \u{201c}{query}\u{201d}"),
+                            format!("Searched nostr for \u{201c}{query}\u{201d}"),
+                        );
+                    }
+                    _ => "nostr".to_string(),
+                };
+                tense(format!("Reading {what}"), format!("Read {what}"))
+            }
+            "nostr_post" => match field("action").as_str() {
+                "reply" => tense("Replying on nostr".into(), "Replied on nostr".into()),
+                "react" => tense("Reacting on nostr".into(), "Reacted on nostr".into()),
+                "repost" => tense("Reposting on nostr".into(), "Reposted on nostr".into()),
+                _ => tense("Posting to nostr".into(), "Posted to nostr".into()),
+            },
             "search_history" => {
                 let query = short(&field("query"), 96);
                 tense(
@@ -325,6 +349,27 @@ mod tests {
         assert_eq!(action_label("read_file", "", true), "Running read file…");
         assert_eq!(action_label("bash", "not json", false), "Ran bash");
         assert_eq!(action_label("web_fetch", "{}", false), "Ran web fetch");
+        // #108: nostr in words, by what the call does.
+        assert_eq!(
+            action_label(
+                "nostr_read",
+                r#"{"action":"search","query":"gertie"}"#,
+                false
+            ),
+            "Searched nostr for \u{201c}gertie\u{201d}"
+        );
+        assert_eq!(
+            action_label("nostr_read", r#"{"action":"feed"}"#, true),
+            "Reading your nostr feed…"
+        );
+        assert_eq!(
+            action_label("nostr_post", r#"{"action":"reply"}"#, false),
+            "Replied on nostr"
+        );
+        assert_eq!(
+            action_label("nostr_post", r#"{"action":"note"}"#, true),
+            "Posting to nostr…"
+        );
         assert_eq!(
             action_label("screenshot", r#"{"url":"http://localhost:5173"}"#, true),
             "Taking a screenshot of http://localhost:5173…"

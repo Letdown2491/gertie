@@ -602,6 +602,20 @@ impl Bootstrap {
             Arc::new(gertie_tools::web::SearchHistory::new(store.clone())),
         );
         root_independent.push("search_history".into());
+        // Nostr (#108), in the desktop app only: reading runs freely,
+        // posting asks every time.
+        if let Some(nostr) = gertie_tools::nostr::Nostr::installed() {
+            map.insert(
+                "nostr_read".into(),
+                Arc::new(gertie_tools::nostr::NostrRead::new(nostr.clone())),
+            );
+            map.insert(
+                "nostr_post".into(),
+                Arc::new(gertie_tools::nostr::NostrPost::new(nostr)),
+            );
+            root_independent.push("nostr_read".into());
+            root_independent.push("nostr_post".into());
+        }
 
         let (provider, agent_endpoint) = provider_chain(&config);
         // Memory: one store over the repo's tier and the user's global

@@ -627,30 +627,49 @@ impl ChatView {
                             .text_color(cx.theme().warning)
                             .child(if call.name == "bash" {
                                 "This runs a shell command, your OK first."
+                            } else if call.name == "nostr_post" {
+                                NOSTR_WARNING
                             } else {
                                 "This changes files in the workspace, your OK first."
                             }),
                     )
+                    .children(nostr_preview(index, call, cx))
                     .children(diff.as_ref().map(|diff| diff_element(diff, cx)))
                     .child(
                         h_flex()
                             .gap_2()
                             .child(
                                 Button::new(SharedString::from(format!("approve-{index}")))
-                                    .label("Approve")
+                                    .label(if call.name == "nostr_post" {
+                                        "Post"
+                                    } else {
+                                        "Approve"
+                                    })
                                     .small()
                                     .primary()
-                                    .tooltip("Run it")
+                                    .tooltip(if call.name == "nostr_post" {
+                                        "Your signer signs it, then it goes out"
+                                    } else {
+                                        "Run it"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.decide_tool(index, PermissionDecision::Approve, cx)
                                     })),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("deny-{index}")))
-                                    .label("Deny")
+                                    .label(if call.name == "nostr_post" {
+                                        "Don't post"
+                                    } else {
+                                        "Deny"
+                                    })
                                     .small()
                                     .outline()
-                                    .tooltip("Refuse this call")
+                                    .tooltip(if call.name == "nostr_post" {
+                                        "Nothing is posted; type below to say what to change"
+                                    } else {
+                                        "Refuse this call"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.decide_tool(
                                             index,
@@ -1076,4 +1095,86 @@ pub(crate) fn diff_element(patch: &crate::diff::Patch, cx: &App) -> AnyElement {
         );
     }
     container.into_any_element()
+}
+
+/// A nostr post's card body (#108): the exact text, what it answers,
+/// and where it goes, so the OK is for this post and nothing else.
+fn nostr_preview(index: usize, call: &ToolCall, cx: &App) -> Option<AnyElement> {
+    let (what, text) = nostr_post_words(call)?;
+    let pal = crate::ink::palette(cx);
+    let relays = gertie_tools::nostr::Nostr::installed()
+        .map(|nostr| nostr.post_relays())
+        .unwrap_or_default();
+    Some(
+        v_flex()
+            .id(SharedString::from(format!("nostr-preview-{index}")))
+            .test_support()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(pal.text_muted)
+                    .child(what),
+            )
+            .children(text.map(|text| {
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(pal.line)
+                    .bg(pal.paper_raised)
+                    .font_family(crate::ink::SERIF)
+                    .text_size(px(15.))
+                    .line_height(gpui_kit::relative(1.5))
+                    .text_color(pal.text)
+                    .child(text)
+            }))
+            .when(!relays.is_empty(), |preview| {
+                preview.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.text_muted)
+                        .child(format!("Goes to {}", relays.join(", "))),
+                )
+            })
+            .into_any_element(),
+    )
+}
+
+/// What a post's card says above its OK (#108).
+const NOSTR_WARNING: &str = "This posts publicly in your name. Nostr can't take a post back.";
+
+/// A post's card in words: what it is, and its exact text.
+fn nostr_post_words(call: &ToolCall) -> Option<(String, Option<String>)> {
+    if call.name != "nostr_post" {
+        return None;
+    }
+    let args = gertie_tools::nostr::PostArgs::parse(&call.arguments)?;
+    let what = match args.action.as_str() {
+        "note" => "A new note".to_string(),
+        "reply" => format!("A reply to {}", args.to.clone().unwrap_or_default()),
+        "react" => format!(
+            "A reaction ({}) to {}",
+            args.reaction.clone().unwrap_or_else(|| "+".into()),
+            args.to.clone().unwrap_or_default()
+        ),
+        "repost" => format!("A repost of {}", args.to.clone().unwrap_or_default()),
+        other => format!("An unknown action: {other}"),
+    };
+    Some((what, args.text.filter(|text| !text.trim().is_empty())))
+}
+
+impl ChatView {
+    /// A pending post card's words (#108): the warning, what it is,
+    /// and its exact text.
+    pub fn pending_card_words_for_test(&self, index: usize) -> String {
+        let Some(Turn::Tool { call, .. }) = self.turns.get(index) else {
+            return String::new();
+        };
+        match nostr_post_words(call) {
+            Some((what, text)) => format!("{NOSTR_WARNING}\n{what}\n{}", text.unwrap_or_default()),
+            None => String::new(),
+        }
+    }
 }

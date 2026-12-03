@@ -124,6 +124,8 @@ pub fn kind_of(name: &str, arguments: &str, verify: Option<&str>) -> Kind {
             }
         }
         "status" | "load_skill" => Kind::Quiet,
+        // A post changes the world outside: a numbered step (#108).
+        "nostr_post" => Kind::Run,
         _ => Kind::Explore,
     }
 }
