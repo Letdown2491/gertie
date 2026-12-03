@@ -89,3 +89,6 @@ tempfile = "3"
 # The headless UI harness: window.input()/press() to drive the real
 # widget tree without a display.
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+# Reads the embedded fonts' character maps: the circled numbers must
+# come from one face (already in the tree through the text stack).
+ttf-parser = "0.25"
