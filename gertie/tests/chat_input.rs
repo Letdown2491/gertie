@@ -2926,6 +2926,60 @@ fn the_header_slims_while_reading_back_and_returns_at_the_bottom() {
     assert_eq!(shown(&mut fixture, &["back-to-now"]), vec![false]);
 }
 
+/// A turn with no steps (a plain answer) leaves the work side on the
+/// last turn that did work: it used to fold the column to its strip,
+/// which read as the column closing by itself.
+#[test]
+fn a_chat_only_turn_keeps_the_last_work_in_view() {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("work, then talk").expect("session");
+    let mut parent = Some(
+        store
+            .append_message(session, None, gertie_core::Role::User, "run the tests")
+            .expect("row"),
+    );
+    parent = Some(
+        store
+            .append_tool_result(
+                session,
+                parent,
+                "call-1",
+                "bash",
+                r#"{"command": "cargo test"}"#,
+                "ok",
+            )
+            .expect("tool row"),
+    );
+    parent = Some(
+        store
+            .append_message(session, parent, gertie_core::Role::Assistant, "They pass.")
+            .expect("row"),
+    );
+    parent = Some(
+        store
+            .append_message(session, parent, gertie_core::Role::User, "thanks")
+            .expect("row"),
+    );
+    store
+        .append_message(session, parent, gertie_core::Role::Assistant, "Any time.")
+        .expect("row");
+    let mut fixture = fixture_with_store(store.clone());
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 10);
+    let lines = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .work_lines_for_test()
+    });
+    assert!(
+        lines.iter().any(|line| line.contains("cargo test")),
+        "the last work stays in view: {lines:?}"
+    );
+}
+
 /// The work log keeps its latest line in view: through the header
 /// growing back as the conversation returns to its end (which used to
 /// leave the last lines below the fold), and on switching chats. The
@@ -3048,60 +3102,6 @@ fn the_work_log_keeps_its_bottom_in_view() {
         at_bottom(work(&mut fixture)),
         "back at its latest: {:?}",
         work(&mut fixture)
-    );
-}
-
-/// A turn with no steps (a plain answer) leaves the work side on the
-/// last turn that did work: it used to fold the column to its strip,
-/// which read as the column closing by itself.
-#[test]
-fn a_chat_only_turn_keeps_the_last_work_in_view() {
-    let store = Arc::new(memory_store());
-    let session = store.create_session("work, then talk").expect("session");
-    let mut parent = Some(
-        store
-            .append_message(session, None, gertie_core::Role::User, "run the tests")
-            .expect("row"),
-    );
-    parent = Some(
-        store
-            .append_tool_result(
-                session,
-                parent,
-                "call-1",
-                "bash",
-                r#"{"command": "cargo test"}"#,
-                "ok",
-            )
-            .expect("tool row"),
-    );
-    parent = Some(
-        store
-            .append_message(session, parent, gertie_core::Role::Assistant, "They pass.")
-            .expect("row"),
-    );
-    parent = Some(
-        store
-            .append_message(session, parent, gertie_core::Role::User, "thanks")
-            .expect("row"),
-    );
-    store
-        .append_message(session, parent, gertie_core::Role::Assistant, "Any time.")
-        .expect("row");
-    let mut fixture = fixture_with_store(store.clone());
-    fixture.act(|window, cx| window.click("session-1", cx));
-    pump(&mut fixture, 10);
-    let lines = fixture.cx.update(|cx| {
-        fixture
-            .view
-            .upgrade()
-            .expect("view alive")
-            .read(cx)
-            .work_lines_for_test()
-    });
-    assert!(
-        lines.iter().any(|line| line.contains("cargo test")),
-        "the last work stays in view: {lines:?}"
     );
 }
 
