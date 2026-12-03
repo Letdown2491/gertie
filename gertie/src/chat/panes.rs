@@ -1100,8 +1100,11 @@ impl ChatView {
     }
 
     /// What the work pane describes, if it shows at all: the running
-    /// turn; else the latest turn when it did work; else, opened by
-    /// hand from the strip, the most recent turn that did.
+    /// turn; else the latest turn when it did work; else the most
+    /// recent turn that did. A chat-only turn used to fold the pane to
+    /// its strip, which read as the column closing by itself; the log
+    /// holds the whole session, so the pane stays. Only a session with
+    /// no work at all has none.
     pub(crate) fn work_view(&self) -> Option<WorkView> {
         let (start, end) = self.latest_span();
         let shape = self.shape_of(start, end);
@@ -1112,9 +1115,6 @@ impl ChatView {
                 running: self.streaming,
                 shape,
             });
-        }
-        if !self.work_open {
-            return None;
         }
         let mut cursor = start;
         while cursor > 0 {
