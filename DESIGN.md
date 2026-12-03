@@ -1005,11 +1005,7 @@ what this chat has read from cache, read fresh and written, as one split bar wit
 figures. Nothing sits under the pill. Its idle text is "Talk it through. / for
 commands, @ for files".
 
-**Look**: night (the default) and day palettes over the kit's theme, embedded subset
-fonts (Inter, Shippori Mincho, IBM Plex Mono, all OFL), lowercase serif labels, no
-uppercase in the chat window. The pulse, the breathing ring and the blinking live mark
-follow gpui's reduce-motion setting, which the Motion switch (Settings, Chat,
-Appearance) sets and ui.json keeps.
+**Look**: night (the default) and day palettes over the kit's theme, embedded subset fonts (Inter, Shippori Mincho, IBM Plex Mono, all OFL), lowercase serif labels, no uppercase in the chat window. The circled footnote numbers ① to ⑳ come from Gertie Marks, a small subset of Noto Serif CJK (OFL), since the text fonts stop at ⑨; the text fonts' own ① to ⑨ are left out of their character maps so all twenty match. The pulse, the breathing ring and the blinking live mark follow gpui's reduce-motion setting, which the Motion switch (Settings, Chat, Appearance) sets and ui.json keeps.
 
 ## Onboarding
 

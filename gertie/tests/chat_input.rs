@@ -3015,19 +3015,17 @@ fn the_work_log_keeps_its_bottom_in_view() {
                     .expect("tool row"),
             );
         }
-        parent = Some(
-            store
-                .append_message(
-                    session,
-                    parent,
-                    gertie_core::Role::Assistant,
-                    &format!(
-                        "answer {turn}: {}",
-                        "words to fill the line.\n\n".repeat(30)
-                    ),
-                )
-                .expect("row"),
-        );
+        store
+            .append_message(
+                session,
+                parent,
+                gertie_core::Role::Assistant,
+                &format!(
+                    "answer {turn}: {}",
+                    "words to fill the line.\n\n".repeat(30)
+                ),
+            )
+            .expect("row");
     }
     store.create_session("another").expect("session");
     let mut fixture = fixture_with_store(store.clone());

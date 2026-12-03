@@ -977,10 +977,14 @@ fn paragraph_with_footnotes(text: &str, notes: Footnotes, cx: &App) -> AnyElemen
     })
     .tooltip(move |at, window, cx| {
         let marker = hovered.iter().position(|range| range.contains(&at))?;
-        Some(Tooltip::new(tips[marker].clone()).build(window, cx))
+        let tip = tips[marker].clone();
+        Some(
+            Tooltip::element(move |_, _| crate::ink::with_marks(div()).child(tip.clone()))
+                .build(window, cx),
+        )
     });
     // Its own element, so tests can find the footnoted paragraph.
-    gpui_kit::TestSupportExt::test_support(div().id(notes.id))
+    gpui_kit::TestSupportExt::test_support(crate::ink::with_marks(div()).id(notes.id))
         .child(text)
         .into_any_element()
 }

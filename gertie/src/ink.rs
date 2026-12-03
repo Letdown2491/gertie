@@ -307,7 +307,24 @@ fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
         include_bytes!("../../assets/fonts/IBMPlexMono-Medium.ttf")
             .as_slice()
             .into(),
+        include_bytes!("../../assets/fonts/GertieMarks-Regular.otf")
+            .as_slice()
+            .into(),
     ]
+}
+
+/// The circled numbers ① to ⑳ (the footnote markers, #99) in their
+/// own face: the text faces have only ① to ⑨, and the system's
+/// fallback drew the rest badly. The text faces' own ① to ⑨ are taken
+/// out of their character maps, so all twenty come from here and
+/// match.
+pub const MARKS: &str = "Gertie Marks";
+
+/// Text under `element` finds the circled numbers in [`MARKS`].
+pub fn with_marks<E: gpui_kit::Styled>(mut element: E) -> E {
+    element.text_style().font_fallbacks =
+        Some(gpui_kit::FontFallbacks::from_fonts(vec![MARKS.to_string()]));
+    element
 }
 
 /// Loads the faces and installs Night and Day as the kit's themes for
@@ -342,6 +359,31 @@ pub fn install(mode: ThemeMode, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+
+    /// ① to ⑳ come only from Gertie Marks: it has all twenty, and no
+    /// other embedded face maps any of them, so every number is drawn
+    /// in one face and none falls to the system.
+    #[test]
+    fn the_circled_numbers_come_from_one_face() {
+        let circled = || (0x2460..=0x2473).filter_map(char::from_u32);
+        for bytes in super::fonts() {
+            let face = ttf_parser::Face::parse(&bytes, 0).expect("an embedded face");
+            let family = face
+                .names()
+                .into_iter()
+                .find(|name| name.name_id == ttf_parser::name_id::FAMILY && name.is_unicode())
+                .and_then(|name| name.to_string())
+                .unwrap_or_default();
+            let mapped: Vec<char> = circled()
+                .filter(|c| face.glyph_index(*c).is_some())
+                .collect();
+            if family == super::MARKS {
+                assert_eq!(mapped.len(), 20, "{family} has all twenty");
+            } else {
+                assert!(mapped.is_empty(), "{family} maps {mapped:?}");
+            }
+        }
+    }
     #[test]
     fn the_theme_file_parses() {
         let value: serde_json::Value = serde_json::from_str(super::THEMES).unwrap();
