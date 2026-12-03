@@ -6237,8 +6237,8 @@ impl Render for ChatView {
         // cx borrows begin.
         let theme = cx.theme().clone();
         // The two panes (#54): the work side shows the running turn,
-        // or the latest turn that did work; a chat-only turn (or a
-        // narrow window) folds it to its strip unless opened by hand.
+        // or the latest turn that did work; a narrow window folds it to
+        // its strip unless opened by hand.
         let work = self.work_view();
         // A card waiting on the human always shows: its diff and its
         // buttons are the decision, a narrow window never hides them.
