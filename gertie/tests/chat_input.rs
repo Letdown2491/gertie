@@ -5463,6 +5463,25 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
             .footnotes_for_test(1)
     });
     assert_eq!(tips, vec!["① Wrote out.txt: +1 −0".to_string()]);
+    // The footnoted paragraph is selectable like any other prose, its
+    // marker included: drag across it and Ctrl+C copies it as shown.
+    fixture.act(|window, cx| {
+        let paragraph = window.find("footnotes-1").bounds();
+        window.drag(
+            paragraph.origin + gpui_kit::point(px(1.), px(4.)),
+            paragraph.bottom_right() - gpui_kit::point(px(1.), px(4.)),
+            cx,
+        );
+    });
+    fixture.act(|window, cx| window.press("ctrl-c", cx));
+    let copied = fixture
+        .cx
+        .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap_or_default();
+    assert!(
+        copied.contains("Writing the file now.") && copied.contains('①'),
+        "the paragraph and its marker: {copied:?}"
+    );
     // Words to work: the footnote opens the work side on its card. (A
     // test can't aim a click at one character: the marker's own call.)
     let view = fixture.view.clone();
@@ -8138,4 +8157,124 @@ fn frame_cost(steps: usize, lines: usize, open: bool) -> std::time::Duration {
         });
     }
     started.elapsed() / frames
+}
+
+/// Transcript text joins the window's selection, and Ctrl+C copies what
+/// the rows show, across messages, in reading order. With nothing
+/// selected, Ctrl+C leaves the clipboard alone and says how to select,
+/// once. The per-turn Copy button still copies the raw markdown.
+#[test]
+fn ctrl_c_copies_the_selected_transcript_text() {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("selectable").expect("session");
+    // A zero-width space: shown stripped, so it must copy stripped.
+    let asked = store
+        .append_message(
+            session,
+            None,
+            gertie_core::Role::User,
+            "what\u{200B} changed?",
+        )
+        .expect("user row");
+    let replied = store
+        .append_message(
+            session,
+            Some(asked),
+            gertie_core::Role::Assistant,
+            "The **parser** moved.\n\n- one\n- two",
+        )
+        .expect("assistant row");
+    let again = store
+        .append_message(session, Some(replied), gertie_core::Role::User, "and then?")
+        .expect("user row");
+    store
+        .append_message(
+            session,
+            Some(again),
+            gertie_core::Role::Assistant,
+            "```\ncargo test\n```",
+        )
+        .expect("assistant row");
+    store.set_session_workspace(session, Path::new("."));
+    let mut fixture = fixture_with_store(store);
+    let window: AnyWindowHandle = fixture.window.into();
+    settle(&mut fixture.cx, window);
+    let clipboard = |fixture: &mut Fixture| {
+        fixture
+            .cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default()
+    };
+    let notices = |fixture: &mut Fixture| {
+        let view = fixture.view.clone();
+        fixture.cx.update(|cx| {
+            view.upgrade()
+                .expect("view alive")
+                .read(cx)
+                .notice_texts_for_test()
+        })
+    };
+
+    // Nothing selected: the clipboard keeps what it had, the hint
+    // shows, and a second press doesn't stack another.
+    fixture
+        .cx
+        .update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("kept".into())));
+    fixture.act(|window, cx| {
+        window.press("ctrl-c", cx);
+        window.press("ctrl-c", cx);
+    });
+    assert_eq!(clipboard(&mut fixture), "kept");
+    let hints = notices(&mut fixture)
+        .iter()
+        .filter(|notice| notice.starts_with("nothing selected"))
+        .count();
+    assert_eq!(hints, 1, "one hint, not one per press");
+
+    // Everything selected, then a few redraws (the settled rows
+    // re-render every frame): the selection holds, and Ctrl+C copies
+    // the rows as shown, in order, markers resolved, invisibles gone.
+    fixture.act(|window, cx| {
+        let first = window.find("turn-0").bounds();
+        let last = window.find("turn-3").bounds();
+        window.drag(
+            first.origin + gpui_kit::point(px(2.), px(4.)),
+            last.bottom_right() - gpui_kit::point(px(2.), px(4.)),
+            cx,
+        );
+    });
+    settle(&mut fixture.cx, window);
+    fixture.act(|window, cx| window.press("ctrl-c", cx));
+    let copied = clipboard(&mut fixture);
+    let at = |needle: &str| {
+        copied
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} missing from {copied:?}"))
+    };
+    assert!(
+        at("what changed?") < at("The parser moved.")
+            && at("The parser moved.") < at("one")
+            && at("one") < at("two")
+            && at("two") < at("and then?")
+            && at("and then?") < at("cargo test"),
+        "reading order across messages: {copied:?}"
+    );
+    assert!(
+        !copied.contains('\u{200B}'),
+        "shown stripped, copied stripped"
+    );
+    assert!(
+        !copied.contains("**"),
+        "the text as shown, not its markdown"
+    );
+
+    // The turn's own Copy button: the raw markdown, as before.
+    fixture.act(|window, cx| {
+        gpui_kit::base::TextSelection::clear(window, cx);
+        window.click("copy-1", cx);
+    });
+    assert_eq!(
+        clipboard(&mut fixture),
+        "The **parser** moved.\n\n- one\n- two"
+    );
 }
