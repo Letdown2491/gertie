@@ -8,7 +8,7 @@
 //! uncommitted work and a pinned toolchain: the facts the block carries.
 //! A task passes when the answer names everything it asked for.
 
-use crate::eval::{Outcome, Overrides, config_for, publish, run_fixture, targets};
+use crate::eval::{Outcome, Overrides, config_for, run_fixture, targets};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -209,13 +209,7 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
         }
         let (on_passed, on_calls, on_tokens) = totals(row, true);
         let (off_passed, off_calls, off_tokens) = totals(row, false);
-        let runs = 1 + history
-            .iter()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|value| {
-                value["endpoint"] == row.endpoint.as_str() && value["model"] == row.model.as_str()
-            })
-            .count();
+        let runs = crate::eval::recorded_runs(history, &row.endpoint, &row.model);
         out.push_str(&format!(
             "  this run: passed {on_passed}/{n} with the state, {off_passed}/{n} without; tool \
              calls {on_calls} vs {off_calls}; tokens in {on_tokens} vs {off_tokens} \
@@ -273,20 +267,14 @@ pub fn record(rows: &[Row], date: &str) -> Vec<String> {
 
 /// `gertie eval state`.
 pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>) -> i32 {
-    let Some(config_path) = config_path.or_else(crate::config::Config::path) else {
-        eprintln!("error: no config file (pass --config)");
-        return 1;
-    };
-    match evaluate(&config_path, &endpoints) {
-        Ok(rows) => {
-            publish("state.jsonl", &rows, render, record);
-            0
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            1
-        }
-    }
+    crate::eval::run_suite(
+        config_path,
+        &endpoints,
+        "state.jsonl",
+        evaluate,
+        render,
+        record,
+    )
 }
 
 #[cfg(test)]

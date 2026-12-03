@@ -317,9 +317,61 @@ async fn with_retries(
 #[derive(Default)]
 pub(crate) struct SseLines {
     buffer: Vec<u8>,
+    /// When the loop was last told the stream is alive (#91).
+    heard: Option<std::time::Instant>,
+}
+
+/// What one read of an SSE stream brought.
+pub(crate) enum Read {
+    /// A chunk arrived: its complete lines are ready.
+    Lines,
+    /// The server closed the stream.
+    Closed,
+    /// The transport failed mid-stream.
+    Dropped(String),
+    /// The stream is over with this outcome: it went silent past the
+    /// stall limit, or sent a line too long to buffer (already
+    /// reported).
+    Finished(Outcome),
 }
 
 impl SseLines {
+    /// Waits for the stream's next chunk and buffers it: the part of
+    /// reading a stream every wire shares. A silence past the stall
+    /// limit is a dead stream (#91), and the loop hears the stream is
+    /// alive every [`crate::HEARD_EVERY`].
+    pub(crate) async fn read<S>(
+        &mut self,
+        stream: &mut std::pin::Pin<&mut S>,
+        endpoint: &Endpoint,
+        sender: &Sender,
+    ) -> Read
+    where
+        S: futures_core::Stream<Item = Result<bytes::Bytes, reqwest::Error>>,
+    {
+        use futures_util::StreamExt;
+        let heard = *self.heard.get_or_insert_with(std::time::Instant::now);
+        let Ok(chunk) = tokio::time::timeout(endpoint.stall_limit(), stream.next()).await else {
+            return Read::Finished(crate::stalled(endpoint));
+        };
+        let Some(chunk) = chunk else {
+            return Read::Closed;
+        };
+        if heard.elapsed() >= crate::HEARD_EVERY {
+            self.heard = Some(std::time::Instant::now());
+            let _ = sender.send(Event::Heard);
+        }
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => return Read::Dropped(error.to_string()),
+        };
+        if let Err(message) = self.push(&chunk) {
+            let _ = sender.send(Event::Error { message });
+            return Read::Finished(Outcome::Done);
+        }
+        Read::Lines
+    }
+
     /// Adds a chunk. Err when a line has outgrown [`MAX_SSE_LINE`].
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<(), String> {
         self.buffer.extend_from_slice(chunk);

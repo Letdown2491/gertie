@@ -417,7 +417,10 @@ pub fn uncontracted_agent_types() -> Vec<AgentType> {
 /// lesson came from; a worker flags what is worth keeping in its
 /// report's CONCERNS, and the leader decides. Reading stays open
 /// (`search_memory`, and recall on touch).
-pub const WORKER_WITHHELD: [&str; 2] = ["remember", "memory"];
+///
+/// Posting in the user's name (`nostr_post`, #108) is the leader's call
+/// too: a worker sees only its brief, not what the user asked for.
+pub const WORKER_WITHHELD: [&str; 3] = ["remember", "memory", "nostr_post"];
 
 /// The worker's registry: allowlist applied, agent tools and memory
 /// writes stripped, depth-1 enforced by what the map contains, not by
@@ -1650,7 +1653,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} has no contract", agent_type.name));
             assert!(agent_type.system_prompt.ends_with(contract));
             assert!(
-                contract_gaps(&agent_type.name, "STATUS: done\nSUMMARY: did it").len() >= 1,
+                !contract_gaps(&agent_type.name, "STATUS: done\nSUMMARY: did it").is_empty(),
                 "{}: a bare report passes",
                 agent_type.name
             );

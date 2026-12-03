@@ -166,6 +166,20 @@ fn check_readable_size(path: &Path, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `text` percent-encoded per RFC 3986: unreserved bytes pass, and so
+/// do the bytes in `keep` (`/` for a path); everything else goes hex.
+pub(crate) fn percent_encode(text: &str, keep: &[u8]) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || keep.contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 /// A workspace file's text, under the same rules the read tools
 /// follow: the path must resolve inside `root` (no escapes, symlinks
 /// folded), and it must be a regular file under the read cap. For the

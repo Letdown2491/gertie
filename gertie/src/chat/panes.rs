@@ -1138,12 +1138,28 @@ impl ChatView {
 
     /// A turn in one sentence, for the header and its separator in the
     /// log (#98), with the files it changed and the files it read.
-    pub(crate) fn turn_summary(
-        &self,
-        start: usize,
-        end: usize,
-        shape: &Shape,
-    ) -> (String, usize, usize) {
+    /// A turn's files changed and read. Folding reads every finished
+    /// result and checks each path on disk, and the log asks for every
+    /// turn on every frame, so the fold reruns only when the span's end
+    /// or its count of finished calls moves.
+    fn touch_counts(&self, start: usize, end: usize) -> (usize, usize) {
+        let done = self.turns[start..end]
+            .iter()
+            .filter(|turn| {
+                matches!(
+                    turn,
+                    Turn::Tool {
+                        status: ToolStatus::Done(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        if let Some(&(key, counts)) = self.touch_counts.borrow().get(&start)
+            && key == (end, done)
+        {
+            return counts;
+        }
         let mut facts = status::StatusFacts::default();
         for turn in &self.turns[start..end] {
             if let Turn::Tool {
@@ -1160,7 +1176,20 @@ impl ChatView {
             .iter()
             .filter(|(_, touch)| *touch == status::Touch::Edited)
             .count();
-        let read = facts.touched.len() - changed;
+        let counts = (changed, facts.touched.len() - changed);
+        self.touch_counts
+            .borrow_mut()
+            .insert(start, ((end, done), counts));
+        counts
+    }
+
+    pub(crate) fn turn_summary(
+        &self,
+        start: usize,
+        end: usize,
+        shape: &Shape,
+    ) -> (String, usize, usize) {
+        let (changed, read) = self.touch_counts(start, end);
         let plural = |count: usize, one: &str, many: &str| {
             if count == 1 {
                 format!("1 {one}")

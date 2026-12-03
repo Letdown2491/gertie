@@ -134,6 +134,19 @@ fn shortened(items: &[String]) -> String {
 
 impl ChatView {
     /// The running turn's lines, oldest first (#101).
+    /// A finished call's summary, worked out once: its result never
+    /// changes, and the log redraws with every streamed word.
+    fn done_summary(&self, index: usize, name: &str, result: &str) -> String {
+        if let Some(summary) = self.done_summaries.borrow().get(&index) {
+            return summary.clone();
+        }
+        let summary = crate::tools_ui::result_summary(name, result);
+        self.done_summaries
+            .borrow_mut()
+            .insert(index, summary.clone());
+        summary
+    }
+
     pub(crate) fn live_lines(&self, view: &WorkView) -> Vec<LiveLine> {
         let mut lines: Vec<LiveLine> = Vec::new();
         let mut looking: Option<Looking> = None;
@@ -180,7 +193,7 @@ impl ChatView {
                 ToolStatus::Pending(_) => Ending::Waiting,
                 ToolStatus::Running => Ending::Running,
                 ToolStatus::Done(result) if crate::tools_ui::result_failed(result) => {
-                    Ending::Failed(crate::tools_ui::result_summary(&call.name, result))
+                    Ending::Failed(self.done_summary(item.index, &call.name, result))
                 }
                 // An edit says how much it changed, the same counts its
                 // card's diff has.
@@ -190,7 +203,7 @@ impl ChatView {
                         .unwrap_or_default(),
                 ),
                 ToolStatus::Done(result) => {
-                    Ending::Done(crate::tools_ui::result_summary(&call.name, result))
+                    Ending::Done(self.done_summary(item.index, &call.name, result))
                 }
             };
             lines.push(LiveLine {
