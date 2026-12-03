@@ -11,7 +11,7 @@
 //! task passes when the target holds the new value and no other file
 //! changed.
 
-use crate::eval::{Outcome, Overrides, config_for, publish, run_fixture, targets};
+use crate::eval::{Outcome, Overrides, config_for, run_fixture, targets};
 use std::path::{Path, PathBuf};
 
 /// One navigation task.
@@ -412,20 +412,14 @@ pub fn record(rows: &[Row], date: &str) -> Vec<String> {
 
 /// `gertie eval nav`.
 pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>) -> i32 {
-    let Some(config_path) = config_path.or_else(crate::config::Config::path) else {
-        eprintln!("error: no config file (pass --config)");
-        return 1;
-    };
-    match evaluate(&config_path, &endpoints) {
-        Ok(rows) => {
-            publish("nav.jsonl", &rows, render, record);
-            0
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            1
-        }
-    }
+    crate::eval::run_suite(
+        config_path,
+        &endpoints,
+        "nav.jsonl",
+        evaluate,
+        render,
+        record,
+    )
 }
 
 #[cfg(test)]

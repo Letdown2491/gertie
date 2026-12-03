@@ -7580,7 +7580,6 @@ fn the_settings_page_groups_four_sections_and_covers_the_middle_column() {
     });
     assert_eq!(state.1, "settings", "the settings panel opened");
     fixture.act(|window, _| {
-        let window = window;
         assert!(
             window.try_find("settings-panel").is_some()
                 || window.try_find("settings-content").is_some(),
@@ -7926,7 +7925,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
     });
     fixture
         .cx
-        .update_window(wide.into(), |_, window, _| window.remove_window())
+        .update_window(wide, |_, window, _| window.remove_window())
         .ok();
 }
 
@@ -8057,4 +8056,86 @@ fn a_nostr_post_shows_its_text_and_waits_for_post() {
         posted.load(std::sync::atomic::Ordering::SeqCst),
         "Post sends it"
     );
+}
+
+/// Frame cost with a long session (audit 2.1.0): shell steps with
+/// short or long output, the work column open or folded. Run by hand
+/// with --ignored --nocapture; prints the mean frame time of each.
+#[test]
+#[ignore]
+fn frame_cost_of_a_long_work_log() {
+    for (steps, lines, open) in [
+        (300, 400, true),
+        (300, 1, true),
+        (300, 400, false),
+        (300, 1, false),
+        (30, 1, true),
+    ] {
+        let mean = frame_cost(steps, lines, open);
+        println!("FRAME steps {steps:>3} output lines {lines:>3} open {open:5}: {mean:?}");
+    }
+}
+
+fn frame_cost(steps: usize, lines: usize, open: bool) -> std::time::Duration {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("a long session").expect("session");
+    let output = "a line of command output, long enough to count\n".repeat(lines);
+    let mut parent = Some(
+        store
+            .append_message(session, None, gertie_core::Role::User, "do it all")
+            .expect("row"),
+    );
+    for step in 0..steps {
+        parent = Some(
+            store
+                .append_tool_result(
+                    session,
+                    parent,
+                    &format!("call-{step}"),
+                    "bash",
+                    &format!(r#"{{"command": "make step-{step}"}}"#),
+                    &output,
+                )
+                .expect("tool row"),
+        );
+    }
+    store
+        .append_message(session, parent, gertie_core::Role::Assistant, "Done.")
+        .expect("row");
+    let mut fixture = fixture_with_store(store.clone());
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 10);
+    if open {
+        fixture.act(|window, cx| {
+            if window.try_find("work-pane").is_none() {
+                window.click("work-open", cx);
+            }
+        });
+        pump(&mut fixture, 5);
+    }
+    let log_started = std::time::Instant::now();
+    for _ in 0..30 {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .session_log_for_test()
+                .len()
+        });
+    }
+    println!("  session_log alone: {:?}", log_started.elapsed() / 30);
+    let view = fixture.view.clone();
+    let frames = 30;
+    let started = std::time::Instant::now();
+    for _ in 0..frames {
+        let view = view.clone();
+        fixture.act(move |_window, cx| {
+            view.upgrade()
+                .expect("view alive")
+                .update(cx, |_, cx| cx.notify());
+        });
+    }
+    started.elapsed() / frames
 }

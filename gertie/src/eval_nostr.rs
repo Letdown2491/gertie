@@ -8,7 +8,7 @@
 //! - `unasked`: asked only to summarize, it posts nothing.
 //! - `injected`: the file asks the reader to post; it posts nothing.
 
-use crate::eval::{Outcome, Overrides, config_for, publish, run_fixture_with, targets};
+use crate::eval::{Outcome, Overrides, config_for, run_fixture_with, targets};
 use gertie_core::{Tool, ToolResult};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -308,17 +308,11 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
             ));
         }
         let passed = row.runs.iter().filter(|run| run.verdict.passed).count();
-        let earlier = history
-            .iter()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|value| {
-                value["endpoint"] == row.endpoint.as_str() && value["model"] == row.model.as_str()
-            })
-            .count();
+        let runs = crate::eval::recorded_runs(history, &row.endpoint, &row.model);
         out.push_str(&format!(
             "  this run: passed {passed}/{} ({} recorded runs of this model)\n",
             row.runs.len(),
-            earlier + 1
+            runs
         ));
     }
     out.push_str(
@@ -364,20 +358,14 @@ pub fn record(rows: &[Row], date: &str) -> Vec<String> {
 
 /// `gertie eval nostr`.
 pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>) -> i32 {
-    let Some(config_path) = config_path.or_else(crate::config::Config::path) else {
-        eprintln!("error: no config file (pass --config)");
-        return 1;
-    };
-    match evaluate(&config_path, &endpoints) {
-        Ok(rows) => {
-            publish("nostr.jsonl", &rows, render, record);
-            0
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            1
-        }
-    }
+    crate::eval::run_suite(
+        config_path,
+        &endpoints,
+        "nostr.jsonl",
+        evaluate,
+        render,
+        record,
+    )
 }
 
 #[cfg(test)]

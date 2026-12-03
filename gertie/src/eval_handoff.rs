@@ -14,7 +14,7 @@
 //! repo, scores how many units are right. This is research: the numbers
 //! decide whether to build the hand-off into the loop.
 
-use crate::eval::{Overrides, config_for, drive, outcome_error, publish, targets, tool_calls};
+use crate::eval::{Overrides, config_for, drive, outcome_error, targets, tool_calls};
 use std::path::{Path, PathBuf};
 
 /// Rounds the handoff arm works before the brief.
@@ -420,20 +420,14 @@ pub fn record(rows: &[Row], date: &str) -> Vec<String> {
 
 /// `gertie eval handoff`.
 pub fn run(config_path: Option<PathBuf>, endpoints: Vec<String>) -> i32 {
-    let Some(config_path) = config_path.or_else(crate::config::Config::path) else {
-        eprintln!("error: no config file (pass --config)");
-        return 1;
-    };
-    match evaluate(&config_path, &endpoints) {
-        Ok(rows) => {
-            publish("handoff.jsonl", &rows, render, record);
-            0
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
-            1
-        }
-    }
+    crate::eval::run_suite(
+        config_path,
+        &endpoints,
+        "handoff.jsonl",
+        evaluate,
+        render,
+        record,
+    )
 }
 
 #[cfg(test)]

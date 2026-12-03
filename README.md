@@ -161,6 +161,7 @@ version of this whole list.
 - Long-term memory is advisory and auditable: plain markdown files you can read and
   edit, every entry traced to its source session, nothing enters memory without your
   approval by default. See [docs/memory.md](docs/memory.md).
+- Nostr is off until you log in, and Gertie never holds your key: it pairs with your NIP-46 signer app, which signs each post. Logged in, Gertie talks to your configured relays and the signer's. Every post, reply, reaction and repost shows its exact text and waits for your click, in every permission mode, and only the leader can post (workers can't). Notes read from relays are fenced as untrusted text, and a note is taken only from a relay answer that matches its id.
 
 ## Status
 

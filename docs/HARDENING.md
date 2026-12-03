@@ -228,3 +228,20 @@ setting). Fixed in the audit itself:
 Both items left open by the audit are closed: a worker's ask now reaches only the chat
 whose turn spawned it, not every subscribed view (#15), and chat.rs is split into
 modules (#16).
+
+## Code audit for 2.1.0 (2026-12-02)
+
+A read-through of everything since 2.0.0 (73 commits, about 16,000 lines) for performance, resource use, leaks, security and duplication, with the work log measured headless in a release build (300 steps, 400-line outputs). Fixed in the audit itself:
+
+- nostr reads took relay answers on trust. Signatures were checked, but a relay asked for one note could answer with another validly signed one, and a reply, reaction or repost would land on it. The client now checks every answer against what it asked, and a target note is taken only by its id.
+- Workers could post to nostr: the implement agent and custom agents without a tool list inherit every tool. The post card still asked, but posting in the user's name is now withheld from workers, like memory writes.
+- The workspace state read its pins, AGENTS.md and the containerfiles it names at every turn start with plain reads, so a FIFO or a link to `/dev/zero` under one of those names hung the turn. It now uses the read tools' rules: inside the workspace, a regular file, at most 256 KB.
+- The workspace state runs `git status` unasked at every turn start, and a repo's own config can name a program for `core.fsmonitor`, which status runs. It is now forced off on the command line. Clean and smudge filters from a hostile repo config remain, as for any git-aware prompt or editor.
+- Tool call ids passed through exactly as servers sent them. An empty or repeated id (some OpenAI-compatible servers number each reply's calls from zero) paired results with the wrong call. The loop now gives such calls a unique id.
+- The work log re-derived every line and every turn's summary on every frame (every streamed token): line counts over each full result, a memory-id scan of each result, a disk check of every path touched. Both are memoized, and a 300-step log with large outputs went from about 82 ms to 54 ms a frame.
+- Per-row caches survived a new chat, a deleted chat and a rewind, and one (call kinds) was never cleared at all. All of them now clear together whenever rows are replaced, shifted or cut.
+- The nostr reader kept its relay connections open for the life of the app. Idle relays now sleep after five minutes.
+- Duplication: the five eval suites share one command runner, the two SSE providers share their stream reading, and screenshots and the nostr pairing link share one percent-encoder.
+- Dependencies: `cargo audit` reports no vulnerabilities. The one new warning, heapless 0.8 (RUSTSEC-2026-0580) through nostr's faster-hex, is in heapless's pool, which faster-hex doesn't use. The rest arrive through gpui.
+
+Left open: laying out a long work log still costs about 40 ms a frame with 300 rows. The fix is a virtualized list, which touches scroll-follow, checkpoint jumps and card opening, so it gets its own issue.

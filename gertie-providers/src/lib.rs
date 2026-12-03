@@ -6,7 +6,6 @@
 //! format. OpenAI's schema is just the first adapter.
 
 use futures_core::stream::BoxStream;
-use futures_util::StreamExt;
 use gertie_core::Event;
 use gertie_core::request::{Request, WireMessage};
 use std::time::Duration;
@@ -484,27 +483,15 @@ async fn parse_sse(
     let mut finish: Option<String> = None;
     let mut produced = false;
     let mut transport_error: Option<String> = None;
-    let mut heard = std::time::Instant::now();
     loop {
-        // A silence past the stall limit is a dead stream (#91).
-        let Ok(chunk) = tokio::time::timeout(endpoint.stall_limit(), stream.next()).await else {
-            return stalled(endpoint);
-        };
-        let Some(chunk) = chunk else { break };
-        if heard.elapsed() >= HEARD_EVERY {
-            heard = std::time::Instant::now();
-            let _ = sender.send(Event::Heard);
-        }
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(error) => {
-                transport_error = Some(error.to_string());
+        match lines.read(&mut stream, endpoint, sender).await {
+            envelope::Read::Lines => {}
+            envelope::Read::Closed => break,
+            envelope::Read::Dropped(error) => {
+                transport_error = Some(error);
                 break;
             }
-        };
-        if let Err(message) = lines.push(&chunk) {
-            let _ = sender.send(Event::Error { message });
-            return Outcome::Done;
+            envelope::Read::Finished(outcome) => return outcome,
         }
         while let Some(line) = lines.next_line() {
             let Some(payload) = line.trim().strip_prefix("data:") else {
@@ -1724,7 +1711,7 @@ mod tests {
         let mut announced = Announced::default();
         let mut arguments = String::from("{\"path\":\"src/a.rs\",\"content\":\"");
         for _ in 0..400 {
-            arguments.push_str("x");
+            arguments.push('x');
             announce_writing(0, "write_file", &arguments, &mut announced, &sender);
         }
         let mut sent = Vec::new();
@@ -1733,7 +1720,7 @@ mod tests {
         }
         assert_eq!(sent.len(), 1, "one announcement, then quiet under the step");
         for _ in 0..1200 {
-            arguments.push_str("x");
+            arguments.push('x');
             announce_writing(0, "write_file", &arguments, &mut announced, &sender);
         }
         while let Ok(event) = receiver.try_recv() {
