@@ -109,13 +109,15 @@ pub fn run(
     boot.session_scope.set(Some(session));
 
     let interactive = std::io::stdin().is_terminal();
-    let mut decide = |_call: &gertie_core::ToolCall| -> PermissionDecision {
-        if yes {
-            return PermissionDecision::Approve;
-        }
-        if !interactive {
-            eprintln!("  denied (non-interactive; use --yes to auto-approve)");
-            return PermissionDecision::Deny { feedback: None };
+    let tools = boot.tools.clone();
+    let mut decide = |call: &gertie_core::ToolCall| -> PermissionDecision {
+        match route(call, &tools, yes, interactive) {
+            Route::Approve => return PermissionDecision::Approve,
+            Route::Deny(reason) => {
+                eprintln!("  denied ({reason})");
+                return PermissionDecision::Deny { feedback: None };
+            }
+            Route::Ask => {}
         }
         eprint!("  approve? [Enter/y = yes, n = no, anything else is a reply to the model] ");
         use std::io::Write as _;
@@ -584,6 +586,43 @@ fn guard_yes_over_dirty(root: &std::path::Path) -> Result<(), String> {
     ))
 }
 
+/// Where an ask goes in a headless run.
+#[derive(Debug, PartialEq)]
+enum Route {
+    Approve,
+    /// Denied, and why, for the operator.
+    Deny(String),
+    /// Prompt the human at the terminal.
+    Ask,
+}
+
+/// Decides an ask before anyone is prompted. `--yes` means "don't ask
+/// me about my files"; it never covers a tool that always asks (a
+/// public post in the user's name), which the desktop app puts in
+/// front of the user in every mode. Without this, `--yes` would speak
+/// for the user unasked, and with no terminal it would do it with
+/// nobody watching at all: there the call is denied, by name.
+fn route(
+    call: &gertie_core::ToolCall,
+    tools: &gertie_core::ToolRegistry,
+    yes: bool,
+    interactive: bool,
+) -> Route {
+    let always_asks = tools.get(&call.name).is_some_and(|tool| tool.always_asks());
+    if always_asks && !interactive {
+        Route::Deny(format!(
+            "{} always asks a person, and --yes doesn't cover it",
+            call.name
+        ))
+    } else if always_asks || (!yes && interactive) {
+        Route::Ask
+    } else if yes {
+        Route::Approve
+    } else {
+        Route::Deny("non-interactive; use --yes to auto-approve".to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,6 +733,98 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
             Box::pin(async { Ok("did nothing, honestly".into()) })
         }
+    }
+
+    /// Stands in for nostr_post: a tool that always asks.
+    struct Speaker;
+
+    impl Tool for Speaker {
+        fn name(&self) -> &'static str {
+            "fake_post"
+        }
+        fn description(&self) -> String {
+            "test tool".into()
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn always_asks(&self) -> bool {
+            true
+        }
+        fn run<'a>(
+            &'a self,
+            _arguments: &'a str,
+        ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async { Ok("posted".into()) })
+        }
+    }
+
+    fn registry() -> ToolRegistry {
+        let mut tools: std::collections::BTreeMap<String, Arc<dyn Tool>> = Default::default();
+        tools.insert("fake_write".into(), Arc::new(YesTool));
+        tools.insert("fake_post".into(), Arc::new(Speaker));
+        Arc::new(tools)
+    }
+
+    fn call(name: &str) -> gertie_core::ToolCall {
+        gertie_core::ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    /// --yes doesn't approve a tool that always asks: at a terminal
+    /// the human is prompted like any other ask.
+    #[test]
+    fn yes_still_asks_before_a_tool_that_always_asks() {
+        assert_eq!(
+            route(&call("fake_post"), &registry(), true, true),
+            Route::Ask
+        );
+        assert_eq!(
+            route(&call("fake_post"), &registry(), false, true),
+            Route::Ask
+        );
+    }
+
+    /// The regression guard: --yes keeps approving ordinary tools,
+    /// mutating ones included, and unknown names.
+    #[test]
+    fn yes_still_approves_ordinary_tools() {
+        assert_eq!(
+            route(&call("fake_write"), &registry(), true, true),
+            Route::Approve
+        );
+        assert_eq!(
+            route(&call("fake_write"), &registry(), true, false),
+            Route::Approve
+        );
+        assert_eq!(
+            route(&call("bash"), &registry(), true, false),
+            Route::Approve
+        );
+        assert_eq!(
+            route(&call("fake_write"), &registry(), false, true),
+            Route::Ask
+        );
+    }
+
+    /// With no terminal, a tool that always asks is denied even under
+    /// --yes, and the reason names the tool.
+    #[test]
+    fn no_terminal_denies_a_tool_that_always_asks_even_with_yes() {
+        let Route::Deny(reason) = route(&call("fake_post"), &registry(), true, false) else {
+            panic!("expected a denial");
+        };
+        assert!(
+            reason.contains("fake_post") && reason.contains("--yes"),
+            "{reason}"
+        );
+        assert!(matches!(
+            route(&call("fake_write"), &registry(), false, false),
+            Route::Deny(_)
+        ));
     }
 
     fn fixture() -> (Arc<SessionStore>, gertie_core::SessionId) {
