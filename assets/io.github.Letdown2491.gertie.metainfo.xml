@@ -25,6 +25,14 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.1.0" date="2026-12-02">
+      <description>
+        <p>The work you can follow: each step appears on the work side the moment the model starts it, under a pinned line saying what is happening now. The chat numbers each step at the end of the paragraph that announced it; click a number to open its card. The whole session's work is one log, with its checkpoints as places in it.</p>
+        <p>Memory you can trust further: every recalled entry says where it came from, extracted facts point at the words that support them, a check that passed is remembered with the edits it verified, and a nested project keeps its own memory.</p>
+        <p>Sturdier replies: a cut-off or stalled reply says so instead of looking finished, a request that is too big is compacted and retried, a pending approval survives closing the app, and Gertie finds local models and their context size. See exactly what Gertie sent, section by section.</p>
+        <p>Nostr: log in through your own signer app (Gertie never holds your key), read and search, and post only when you approve the exact text. Text in the chat can now be selected and copied.</p>
+      </description>
+    </release>
     <release version="2.0.0" date="2026-11-28">
       <description>
         <p>A new window: your conversation on the left, the work it caused on the right, and Gertie's face on the seam between them, saying whether it is reading, working, checking, waiting on you, or done.</p>
