@@ -186,38 +186,47 @@ fn endpoint_url(endpoint: &Endpoint) -> String {
     format!("{base}/v1/messages")
 }
 
+/// The Messages API request body for `request` on `endpoint`.
+fn request_body(endpoint: &Endpoint, request: &Request) -> serde_json::Value {
+    let request = crate::readable_by(endpoint, request);
+    let (system, messages) = wire_messages(&request);
+    let mut body = serde_json::json!({
+        "model": endpoint.model,
+        "max_tokens": request
+            .max_output_tokens
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+        "stream": true,
+        "messages": messages,
+    });
+    if let Some(system) = system {
+        body["system"] = serde_json::json!(system);
+    }
+    if let Some(effort) = endpoint.reasoning_effort {
+        body["output_config"] = serde_json::json!({ "effort": effort.as_str() });
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = serde_json::json!(
+            request
+                .tools
+                .iter()
+                .map(|spec| serde_json::json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "input_schema": spec.parameters,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    body
+}
+
 impl Anthropic {
     async fn attempt_once(
         scoped: &RequestScoped,
         request: &Request,
         sender: &envelope::Sender,
     ) -> Outcome {
-        let request = crate::readable_by(&scoped.endpoint, request);
-        let (system, messages) = wire_messages(&request);
-        let mut body = serde_json::json!({
-            "model": scoped.endpoint.model,
-            "max_tokens": request
-                .max_output_tokens
-                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-            "stream": true,
-            "messages": messages,
-        });
-        if let Some(system) = system {
-            body["system"] = serde_json::json!(system);
-        }
-        if !request.tools.is_empty() {
-            body["tools"] = serde_json::json!(
-                request
-                    .tools
-                    .iter()
-                    .map(|spec| serde_json::json!({
-                        "name": spec.name,
-                        "description": spec.description,
-                        "input_schema": spec.parameters,
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
+        let body = request_body(&scoped.endpoint, request);
 
         let mut request = scoped
             .client
@@ -245,11 +254,7 @@ impl Anthropic {
         // is Anthropic's overloaded signal (a server blip), retried as
         // a transient.
         if status.as_u16() == 429 {
-            let detail = response.text().await.unwrap_or_default();
-            return Outcome::Limited(format!(
-                "{status}: {}",
-                gertie_core::text::prefix_chars(&detail, 200)
-            ));
+            return crate::limited(response).await;
         }
         if status.is_server_error() || status.as_u16() == 529 {
             let detail = response.text().await.unwrap_or_default();
@@ -839,5 +844,19 @@ mod tests {
             ),
             "{events:?}"
         );
+    }
+
+    /// #132: effort rides as `output_config.effort`, and only when set.
+    #[test]
+    fn effort_rides_output_config_only_when_set() {
+        let mut endpoint = FakeServer::start("").endpoint(Wire::Anthropic);
+        assert!(
+            request_body(&endpoint, &user_request())
+                .get("output_config")
+                .is_none()
+        );
+        endpoint.reasoning_effort = Some(crate::Effort::Medium);
+        let body = request_body(&endpoint, &user_request());
+        assert_eq!(body["output_config"]["effort"], "medium");
     }
 }

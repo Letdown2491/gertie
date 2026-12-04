@@ -115,6 +115,11 @@ pub enum LoopEvent {
     /// The model's reply is still arriving (#91): bytes came, though
     /// nothing to show yet. A few seconds apart at most.
     Heard,
+    /// The provider is waiting out a rate limit before it asks again
+    /// (#132): Some names the wait, None says the next try started.
+    Waiting {
+        message: Option<String>,
+    },
     /// A steered user message joined the history at a round boundary.
     /// The receiver persists it like any user turn, the loop only
     /// owns the in-memory history.
@@ -726,6 +731,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // up and producing.
                             crate::Event::Reasoning { .. } => {}
                             crate::Event::Heard => yield LoopEvent::Heard,
+                            crate::Event::Waiting { message } => {
+                                yield LoopEvent::Waiting { message }
+                            }
                             crate::Event::CallWriting {
                                 index,
                                 name,

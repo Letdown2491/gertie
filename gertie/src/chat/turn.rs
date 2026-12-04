@@ -162,6 +162,14 @@ impl ChatView {
                         let _ = this.update(cx, |this, _| this.last_event_at = Instant::now());
                         match event {
                     LoopEvent::Heard => {}
+                    // A rate limit's wait (#132): the status line says
+                    // why the turn is quiet, then goes back to thinking.
+                    LoopEvent::Waiting { message } => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.set_activity(message.unwrap_or_else(|| "Thinking…".into()));
+                            cx.notify();
+                        });
+                    }
                     LoopEvent::CallWriting {
                         index,
                         name,

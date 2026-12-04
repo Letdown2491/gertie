@@ -177,10 +177,8 @@ The original "Deferred" row, every item shipped or decided:
 
 - v1 standard: any **OpenAI-compatible** endpoint (daily driver: glm-5.3-flash via ppq.ai).
 - One `Provider` trait; streaming everywhere; cancellation mid-stream.
-- **Retry policy**: auto-retry with exponential backoff + jitter on 429/5xx/connection errors
-  (default 3 attempts, configurable). **Never** auto-retry 401/403, surface immediately.
-  Mid-stream failure: resume if the provider supports it, else retry the request and show the
-  user exactly what was lost. Every retry visible in the UI, never silent.
+- **Retry policy**: auto-retry with exponential backoff + jitter on 5xx/connection errors (3 attempts). A 429 gets 4 attempts with waits of 2s, 8s and 20s (a quarter either way), never shorter than the server's `retry-after-ms` or `retry-after`; an ask over a minute is a quota, and the turn ends limited at once. The wait shows in the status line (`Event::Waiting`). **Never** auto-retry 401/403, surface immediately.
+- **Reasoning effort** per endpoint (`reasoning_effort`: low to max), sent as `reasoning_effort` on the OpenAI-compatible wire and `output_config.effort` on the Anthropic wire. Unset sends nothing, so a server that rejects the field never sees it. Mid-stream failure: resume if the provider supports it, else retry the request and show the user exactly what was lost. Every retry visible in the UI, never silent.
 - Per-request model routing and cost/token accounting per session are first-class.
 
 ## Configuration & secrets
@@ -854,29 +852,7 @@ palette answers sessions (FTS5, the picked query ranked up for next time, the MR
 ledger is its own table), and `>` filters to commands: the same set the slash
 commands drive, run from anywhere.
 
-A provider rate limit is a state, not an error. When 429 answers every retry, the turn
-ends **Limited**, its own event through the whole stack (`Event::Limited` → `LoopEvent::Limited`,
-distinct from `Error` at every seam, so no string-matching), persisted as `limited_at` on
-the session. The sidebar row carries a `limited` chip and the transcript a slim bar with
-**Resume**: a new turn that continues from history as it stands, no new user message, no
-retyped ask, and clears the flag. So does any new send (the human is driving; a fresh
-limit re-marks it). Divergence from t3code, deliberate: no resume-after-restart, gertie
-has no daemon, so a closed app cannot keep a promise. **Snooze** rides the same bar as a
-*deferred click*: "Snooze 30 min" schedules the very same resume, one shot, on an in-app
-timer, nothing re-arms itself, so every cycle still starts with a human click and
-t3code's three-consecutive-auto-resumes cap has nothing to cap. The reported reset time
-(Retry-After and friends) isn't parsed; a fired-but-still-limited turn just ends limited
-again for a human decision. The timer lives in the running app like every clock gertie
-has: close it and the snooze dies with it, the persisted limited state doesn't. The
-round budget borrows this whole shape: at `MAX_TOOL_ROUNDS` (25) the loop nudges the
-model in band (`LoopEvent::Nudged`, a history user row demanding wrap-up), gives it
-`GRACE_ROUNDS` (5) to land, and only then pauses the turn as `LoopEvent::Budgeted`,
-which rides the same Limited state, chip, bar, and Resume as a rate limit (steers at
-the boundary still land: drained before the pause, each buying its round). The old
-hard error is gone; long work is no longer killed mid-flight, runaway loops still
-are. The sidebar carries the working marker: a live turn shows a green dot on its
-conversation's row, a finish seen by nobody a blue one, a rate-limit pause the pause
-icon.
+A provider rate limit is a state, not an error. When 429 answers every retry, the turn ends **Limited**, its own event through the whole stack (`Event::Limited` → `LoopEvent::Limited`, distinct from `Error` at every seam, so no string-matching), persisted as `limited_at` on the session. The sidebar row carries a `limited` chip and the transcript a slim bar with **Resume**: a new turn that continues from history as it stands, no new user message, no retyped ask, and clears the flag. So does any new send (the human is driving; a fresh limit re-marks it). Divergence from t3code, deliberate: no resume-after-restart, gertie has no daemon, so a closed app cannot keep a promise. **Snooze** rides the same bar as a *deferred click*: "Snooze 30 min" schedules the very same resume, one shot, on an in-app timer, nothing re-arms itself, so every cycle still starts with a human click and t3code's three-consecutive-auto-resumes cap has nothing to cap. Within a turn, the retry policy waits out a short `Retry-After` (up to a minute, see Providers); a longer one ends the turn limited at once, and a fired-but-still-limited turn just ends limited again for a human decision. The timer lives in the running app like every clock gertie has: close it and the snooze dies with it, the persisted limited state doesn't. The round budget borrows this whole shape: at `MAX_TOOL_ROUNDS` (25) the loop nudges the model in band (`LoopEvent::Nudged`, a history user row demanding wrap-up), gives it `GRACE_ROUNDS` (5) to land, and only then pauses the turn as `LoopEvent::Budgeted`, which rides the same Limited state, chip, bar, and Resume as a rate limit (steers at the boundary still land: drained before the pause, each buying its round). The old hard error is gone; long work is no longer killed mid-flight, runaway loops still are. The sidebar carries the working marker: a live turn shows a green dot on its conversation's row, a finish seen by nobody a blue one, a rate-limit pause the pause icon.
 
 **Projects** group the sidebar, and only the human files anything into one. A project
 is a name in the session store (`projects`), not a folder or a workspace: where a chat

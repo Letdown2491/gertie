@@ -1825,6 +1825,10 @@ pub enum Event {
         detail: Option<(String, String)>,
         chars: usize,
     },
+    /// The provider is waiting before it asks again (#132): Some names
+    /// the wait ("Rate limited, retrying in 8s…"), None says the wait is
+    /// over and the next try has started. For showing only.
+    Waiting { message: Option<String> },
     /// The stream failed. Retries are the provider layer's job; by the time
     /// an `Error` surfaces, the policy in DESIGN.md has been exhausted.
     Error { message: String },

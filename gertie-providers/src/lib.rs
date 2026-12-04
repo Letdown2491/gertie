@@ -39,6 +39,42 @@ impl Wire {
     }
 }
 
+/// How hard the model reasons before it answers (#132): sent as
+/// `reasoning_effort` on the OpenAI-compatible wire and as
+/// `output_config.effort` on the Anthropic wire. An endpoint without
+/// one sends nothing, so the provider's default applies and a server
+/// that rejects the field never sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    /// Every level, lowest first: the order Settings offers them in.
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == name.trim().to_lowercase())
+    }
+
+    /// The value both wires send.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
 /// One configured endpoint: where to POST, how to authenticate, what model
 /// to ask for. Keys resolve from config values or the environment at
 /// construction time, never stored in logs or events.
@@ -63,6 +99,8 @@ pub struct Endpoint {
     /// bytes between two reads, for this long is a stalled reply. None
     /// is [`STALL_TIMEOUT`].
     pub stall_timeout: Option<Duration>,
+    /// How hard the model reasons (#132). None sends nothing.
+    pub reasoning_effort: Option<Effort>,
 }
 
 /// The default stall limit (#91). Long enough for a model that thinks
@@ -95,6 +133,7 @@ impl std::fmt::Debug for Endpoint {
             .field("wire", &self.wire)
             .field("vision", &self.vision)
             .field("stall_timeout", &self.stall_timeout)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -272,8 +311,12 @@ pub(crate) enum Outcome {
     /// The usage/rate limit refused the call (HTTP 429). Retried like a
     /// transient (brief blips recover), but the terminal outcome is
     /// Limited, not Error: the turn ends with a Resume affordance, not
-    /// a failure report.
-    Limited(String),
+    /// a failure report. `retry_after` is the wait the server asked
+    /// for, when it named one (#132).
+    Limited {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     /// The request was too big for the model's context window (#67).
     /// Never retried as is and never sent to a fallback: the loop
     /// shrinks the history and asks again.
@@ -395,32 +438,7 @@ impl Provider for OpenAICompatible {
 
 impl RequestScoped {
     async fn attempt_once(&self, request: &Request, sender: &envelope::Sender) -> Outcome {
-        let mut body = serde_json::json!({
-            "model": self.endpoint.model,
-            "messages": wire_messages(&readable_by(&self.endpoint, request).messages),
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if let Some(max) = request.max_output_tokens {
-            body["max_tokens"] = serde_json::json!(max);
-        }
-        if !request.tools.is_empty() {
-            body["tools"] = serde_json::json!(
-                request
-                    .tools
-                    .iter()
-                    .map(|spec| serde_json::json!({
-                        "type": "function",
-                        "function": {
-                            "name": spec.name,
-                            "description": spec.description,
-                            "parameters": spec.parameters,
-                        },
-                    }))
-                    .collect::<Vec<_>>()
-            );
-        }
-
+        let body = request_body(&self.endpoint, request);
         let mut request = self.client.post(endpoint_url(&self.endpoint)).json(&body);
         if let Some(key) = &self.endpoint.api_key {
             request = request.bearer_auth(key);
@@ -440,11 +458,7 @@ impl RequestScoped {
         // The rate limit is a 4xx, not a server error, but it gets its
         // own outcome: retried like a transient, terminal as Limited.
         if status.as_u16() == 429 {
-            let detail = response.text().await.unwrap_or_default();
-            return Outcome::Limited(format!(
-                "{status}: {}",
-                gertie_core::text::prefix_chars(&detail, 200)
-            ));
+            return limited(response).await;
         }
         if status.is_server_error() {
             let detail = response.text().await.unwrap_or_default();
@@ -460,6 +474,39 @@ impl RequestScoped {
 
         parse_sse(response.bytes_stream(), sender, &self.endpoint).await
     }
+}
+
+/// The OpenAI-compatible request body for `request` on `endpoint`.
+fn request_body(endpoint: &Endpoint, request: &Request) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": endpoint.model,
+        "messages": wire_messages(&readable_by(endpoint, request).messages),
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(max) = request.max_output_tokens {
+        body["max_tokens"] = serde_json::json!(max);
+    }
+    if let Some(effort) = endpoint.reasoning_effort {
+        body["reasoning_effort"] = serde_json::json!(effort.as_str());
+    }
+    if !request.tools.is_empty() {
+        body["tools"] = serde_json::json!(
+            request
+                .tools
+                .iter()
+                .map(|spec| serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.parameters,
+                    },
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    body
 }
 
 /// SSE parse: line-oriented `data:` events; `[DONE]` closes; usage arrives
@@ -865,6 +912,69 @@ fn endpoint_url(endpoint: &Endpoint) -> String {
     format!("{base}/chat/completions")
 }
 
+/// A 429's outcome (#132): the body for the message, the wait the
+/// server asked for from its headers.
+pub(crate) async fn limited(response: reqwest::Response) -> Outcome {
+    let status = response.status();
+    let retry_after = retry_after(response.headers());
+    let detail = response.text().await.unwrap_or_default();
+    Outcome::Limited {
+        message: format!(
+            "{status}: {}",
+            gertie_core::text::prefix_chars(&detail, 200)
+        ),
+        retry_after,
+    }
+}
+
+/// The wait a response asks for (#132): `retry-after-ms` (OpenAI and
+/// Anthropic send it), else `retry-after` in seconds. An HTTP date, or
+/// anything else unreadable, is no ask: the schedule decides.
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let read = |name: &str| {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    read("retry-after-ms")
+        .map(|ms| Duration::from_secs_f64(ms / 1000.0))
+        .or_else(|| read("retry-after").map(Duration::from_secs_f64))
+}
+
+/// Tries a rate-limited request gets (#132): one more than a transient,
+/// because a limit lifts with time and the waits below give it some.
+pub(crate) const MAX_LIMITED_ATTEMPTS: u32 = 4;
+
+/// The longest `Retry-After` worth waiting out inside a turn (#132).
+/// A longer ask is a quota, not a blip: the turn ends limited at once
+/// and the user resumes when it suits them.
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The wait before retry `attempt` (1-based) of a rate-limited request
+/// (#132): 2s, 8s, then 20s, each within a quarter either way so
+/// clients limited together don't retry together. Never shorter than
+/// what the server asked for.
+pub(crate) fn limited_backoff(attempt: u32, asked: Option<Duration>) -> Duration {
+    // In microseconds. Tests run the schedule in thousandths, so a
+    // burnt-out limit costs milliseconds, not half a minute.
+    const UNIT: u64 = if cfg!(test) { 1_000 } else { 1_000_000 };
+    const STEPS: [u64; 3] = [2 * UNIT, 8 * UNIT, 20 * UNIT];
+    let base = STEPS[(attempt.max(1) as usize - 1).min(STEPS.len() - 1)];
+    let spread = base / 2; // a quarter either way
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+        % (spread + 1);
+    let scheduled = Duration::from_micros(base - spread / 2 + jitter);
+    scheduled.max(asked.unwrap_or_default())
+}
+
 /// Full jitter: uniform in [0, 2^(attempt-1) * base). Clock-derived
 /// randomness keeps this dependency-free; precision of the distribution
 /// does not matter for a retry delay.
@@ -1016,6 +1126,7 @@ pub(crate) mod test_support {
         pub fn endpoint(&self, wire: Wire) -> Endpoint {
             Endpoint {
                 stall_timeout: None,
+                reasoning_effort: None,
                 name: "fake".into(),
                 base_url: format!("http://{}", self.address),
                 model: "fake-model".into(),
@@ -1097,6 +1208,7 @@ mod tests {
             vision: true,
             wire,
             stall_timeout: Some(Duration::from_millis(300)),
+            reasoning_effort: None,
         }
     }
 
@@ -1161,6 +1273,7 @@ mod tests {
     fn the_debug_of_an_endpoint_never_carries_the_key() {
         let endpoint = Endpoint {
             stall_timeout: None,
+            reasoning_effort: None,
             name: "the leak test".into(),
             base_url: "https://api.example.test".into(),
             model: "model-x".into(),
@@ -1268,6 +1381,7 @@ mod tests {
         };
         let mut endpoint = Endpoint {
             stall_timeout: None,
+            reasoning_effort: None,
             name: "blind".into(),
             base_url: "http://x".into(),
             model: "text-only".into(),
@@ -1444,6 +1558,7 @@ mod tests {
         });
         let endpoint = Endpoint {
             stall_timeout: None,
+            reasoning_effort: None,
             name: "fake".into(),
             base_url: format!("http://{address}"),
             model: "fake-model".into(),
@@ -1941,6 +2056,7 @@ mod tests {
     fn a_detected_window_counts_and_a_set_one_wins() {
         let endpoint = |model: &str, window: Option<u64>| Endpoint {
             stall_timeout: None,
+            reasoning_effort: None,
             name: "local".into(),
             base_url: "http://127.0.0.1:65001/v1".into(),
             model: model.into(),
@@ -1972,5 +2088,149 @@ mod tests {
             WindowSource::Advertised(131_072)
         );
         assert_eq!(window(endpoint("never-checked", None)), None);
+    }
+
+    fn with_effort(effort: Option<Effort>) -> Endpoint {
+        let mut endpoint = FakeServer::start("").endpoint(Wire::OpenAI);
+        endpoint.reasoning_effort = effort;
+        endpoint
+    }
+
+    /// #132: an endpoint with an effort sends it as `reasoning_effort`;
+    /// one without sends no such field at all.
+    #[test]
+    fn reasoning_effort_rides_the_body_only_when_set() {
+        let body = request_body(&with_effort(Some(Effort::Low)), &user_request());
+        assert_eq!(body["reasoning_effort"], "low");
+        let body = request_body(&with_effort(None), &user_request());
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    #[test]
+    fn effort_names_parse_both_ways() {
+        for effort in Effort::ALL {
+            assert_eq!(Effort::parse(effort.as_str()), Some(effort));
+        }
+        assert_eq!(Effort::parse(" High "), Some(Effort::High));
+        assert_eq!(Effort::parse("extreme"), None);
+    }
+
+    /// #132: `retry-after-ms` wins, `retry-after` seconds is next, and
+    /// an HTTP date or junk asks for nothing.
+    #[test]
+    fn retry_after_reads_milliseconds_then_seconds() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, value.parse().unwrap());
+            }
+            map
+        };
+        assert_eq!(
+            retry_after(&headers(&[
+                ("retry-after-ms", "1500"),
+                ("retry-after", "9")
+            ])),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(
+            retry_after(&headers(&[("retry-after", "7")])),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            retry_after(&headers(&[(
+                "retry-after",
+                "Wed, 21 Oct 2026 07:28:00 GMT"
+            )])),
+            None
+        );
+        assert_eq!(retry_after(&headers(&[("retry-after", "-3")])), None);
+        assert_eq!(retry_after(&headers(&[])), None);
+    }
+
+    /// #132: the schedule grows 2, 8, 20 (thousandths in tests) within
+    /// a quarter either way, holds at its last step, and never waits
+    /// less than the server asked.
+    #[test]
+    fn the_limited_schedule_grows_and_honours_the_ask() {
+        for (attempt, base) in [(1, 2u64), (2, 8), (3, 20), (9, 20)] {
+            let wait = limited_backoff(attempt, None).as_micros() as u64;
+            assert!(
+                (base * 750..=base * 1250).contains(&wait),
+                "attempt {attempt}: {wait}µs"
+            );
+        }
+        assert_eq!(
+            limited_backoff(1, Some(Duration::from_secs(5))),
+            Duration::from_secs(5)
+        );
+    }
+
+    fn rate_limited(headers: &str) -> String {
+        let body = "rate limit exceeded";
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: text/plain\r\n{headers}\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// #132: a limit that lifts is waited out, and the turn hears the
+    /// wait start and end before the reply arrives.
+    #[test]
+    fn a_lifting_limit_is_waited_out_and_shown() {
+        let server = FakeServer::sequence(vec![
+            rate_limited(""),
+            test_support::sse_response(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n",
+            ),
+        ]);
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+        let waits: Vec<&Option<String>> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Waiting { message } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits.len(), 2, "{events:?}");
+        assert!(
+            waits[0]
+                .as_deref()
+                .is_some_and(|message| message.starts_with("Rate limited, retrying in")),
+            "{waits:?}"
+        );
+        assert!(waits[1].is_none());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Token { delta } if delta == "hi")),
+            "{events:?}"
+        );
+    }
+
+    /// #132: a server that asks for more than a minute is a quota: the
+    /// turn ends limited after one try, naming the wait.
+    #[test]
+    fn a_long_retry_after_ends_limited_at_once() {
+        let server = FakeServer::sequence(vec![rate_limited("retry-after: 120\r\n")]);
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::Limited { message } if message.contains("asks to wait 120s")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Waiting { .. })),
+            "no wait is started for a quota: {events:?}"
+        );
     }
 }

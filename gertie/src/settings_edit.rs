@@ -52,6 +52,7 @@ struct EndpointDraft {
     api_key: Option<String>,
     api_key_env: Option<String>,
     context_window: Option<u64>,
+    reasoning_effort: Option<String>,
     /// Not on the form: carried through so an edit keeps them.
     memory_writes: Option<bool>,
     tool_guidance: Option<String>,
@@ -70,6 +71,7 @@ impl EndpointDraft {
             api_key: endpoint.api_key.clone(),
             api_key_env: endpoint.api_key_env.clone(),
             context_window: endpoint.context_window,
+            reasoning_effort: endpoint.reasoning_effort.clone(),
             memory_writes: endpoint.memory_writes,
             tool_guidance: endpoint.tool_guidance.clone(),
             vision: endpoint.vision,
@@ -89,6 +91,7 @@ impl EndpointDraft {
             api_key: self.api_key.clone(),
             api_key_env: self.api_key_env.clone(),
             context_window: self.context_window,
+            reasoning_effort: self.reasoning_effort.clone(),
             memory_writes: self.memory_writes,
             tool_guidance: self.tool_guidance.clone(),
             vision: self.vision,
@@ -172,6 +175,7 @@ struct EndpointForm {
     api_key_env: Entity<InputState>,
     api_key: Entity<InputState>,
     context_window: Entity<InputState>,
+    reasoning_effort: Entity<InputState>,
 }
 
 /// The agent form's text fields, created when the form opens.
@@ -534,6 +538,7 @@ impl SettingsPanelView {
                 api_key: None,
                 api_key_env: None,
                 context_window: None,
+                reasoning_effort: None,
                 memory_writes: None,
                 tool_guidance: None,
                 vision: None,
@@ -571,6 +576,11 @@ impl SettingsPanelView {
                     .map(|window| window.to_string())
                     .unwrap_or_default(),
                 "context window, tokens",
+                false,
+            ),
+            reasoning_effort: field(
+                draft.reasoning_effort.clone().unwrap_or_default(),
+                "low | medium | high | xhigh | max, blank: the model's default",
                 false,
             ),
         });
@@ -612,6 +622,7 @@ impl SettingsPanelView {
                 api_key: option_field(read(&form.api_key)),
                 api_key_env: option_field(read(&form.api_key_env)),
                 context_window: None,
+                reasoning_effort: None,
                 memory_writes: None,
                 tool_guidance: None,
                 vision: None,
@@ -757,9 +768,24 @@ impl SettingsPanelView {
                 }
             }
         };
+        let effort_field = read(&form.reasoning_effort).to_lowercase();
+        let reasoning_effort = if effort_field.is_empty() {
+            None
+        } else if gertie_providers::Effort::parse(&effort_field).is_some() {
+            Some(effort_field)
+        } else {
+            self.status = Some((
+                "reasoning effort must be low, medium, high, xhigh or max".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
         let option_field = |raw: String| (!raw.is_empty()).then_some(raw);
+        let editing = form.editing.and_then(|index| self.endpoints.get(index));
         let draft = EndpointDraft {
-            stall_timeout_secs: None,
+            stall_timeout_secs: editing.and_then(|endpoint| endpoint.stall_timeout_secs),
+            reasoning_effort,
             name,
             base_url,
             model,
@@ -1337,6 +1363,7 @@ impl Render for SettingsPanelView {
                 .child(labeled("key env var", &form.api_key_env))
                 .child(labeled("literal key (written to file)", &form.api_key))
                 .child(labeled("context window", &form.context_window))
+                .child(labeled("reasoning effort", &form.reasoning_effort))
                 .child(self.render_window_note(form, cx))
                 .child(
                     h_flex()
