@@ -295,11 +295,11 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         for line in crate::eval::review_advice(&reviews) {
             println!("            {line}");
         }
-        // What the providers last went through (#91).
+        // What the providers and turns last went through (#91, #135).
         let log = data_dir.join("providers.log");
         let recent = gertie_providers::log::tail(&log, 5);
         if !recent.is_empty() {
-            println!("providers   last {} from {}:", recent.len(), log.display());
+            println!("timing      last {} from {}:", recent.len(), log.display());
             for line in recent {
                 println!("  {line}");
             }

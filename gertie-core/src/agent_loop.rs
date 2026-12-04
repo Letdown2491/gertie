@@ -392,6 +392,62 @@ impl TurnSpec {
 /// observed prompt size crosses 80% of the window, history is replaced
 /// by a budgeted selection (verbatim prefixes, no summarizer model)
 /// plus a safe tail before the next request.
+/// Tools faster than this stay out of the timing log (#135): the log
+/// is capped, and a turn's slow time is never its instant reads.
+const SLOW_TOOL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A turn's bounds in the timing log (#135): "started" on creation,
+/// "ended after Ns" when the turn's stream is done or dropped, so the
+/// time between two turns reads as the user's and the time inside as
+/// the turn's.
+struct TurnClock {
+    subject: &'static str,
+    started: std::time::Instant,
+}
+
+impl TurnClock {
+    fn start(source: crate::PromptSource) -> Self {
+        let subject = timing_subject(source);
+        crate::timing_log::record(subject, "started");
+        Self {
+            subject,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for TurnClock {
+    fn drop(&mut self) {
+        crate::timing_log::record(
+            self.subject,
+            &format!("ended after {}", seconds(self.started.elapsed())),
+        );
+    }
+}
+
+/// Who a timing line speaks for: the user's turn or a worker's.
+fn timing_subject(source: crate::PromptSource) -> &'static str {
+    match source {
+        crate::PromptSource::Leader => "turn",
+        crate::PromptSource::Worker => "worker",
+    }
+}
+
+/// A duration as the timing log writes it: seconds, one decimal.
+fn seconds(elapsed: std::time::Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+/// Logs a tool run that took long enough to matter (#135).
+fn log_tool(source: crate::PromptSource, name: &str, elapsed: std::time::Duration) {
+    if elapsed >= SLOW_TOOL {
+        crate::timing_log::record(
+            timing_subject(source),
+            &format!("tool {name} ran {}", seconds(elapsed)),
+        );
+    }
+}
+
 pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     let TurnSpec {
         provider,
@@ -427,6 +483,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     let mut steer = steer;
     let specs = tool_specs(&tools, tool_guidance);
     Box::pin(async_stream::stream! {
+        let _clock = TurnClock::start(prompt_source);
         // A resume turn pushes nothing: history already ends with what
         // the model should continue from.
         let fresh_message = user_message.is_some();
@@ -928,7 +985,13 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                         id: request_id,
                                         call: ask.call.clone(),
                                     };
-                                    Ok(match answer.await {
+                                    let asked_at = std::time::Instant::now();
+                                    let answer = answer.await;
+                                    crate::timing_log::record(
+                                        timing_subject(prompt_source),
+                                        &format!("question waited {}", seconds(asked_at.elapsed())),
+                                    );
+                                    Ok(match answer {
                                         Err(_) => "the ask went unanswered".to_string(),
                                         // An ask reuses the permission reply: a
                                         // choice or typed answer comes back as Deny
@@ -1023,9 +1086,17 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                     // A dropped responder (UI went
                                     // away) denies too: doing nothing
                                     // is safe.
-                                    answer
-                                        .await
-                                        .map_err(|_| "denied by user".to_string())
+                                    let asked_at = std::time::Instant::now();
+                                    let answer = answer.await;
+                                    crate::timing_log::record(
+                                        timing_subject(prompt_source),
+                                        &format!(
+                                            "approval {} waited {}",
+                                            call.name,
+                                            seconds(asked_at.elapsed())
+                                        ),
+                                    );
+                                    answer.map_err(|_| "denied by user".to_string())
                                 }
                                 (None, false) => {
                                     Err("no permission channel available, denied".to_string())
@@ -1063,9 +1134,11 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                         };
                                         return;
                                     }
+                                    let ran_at = std::time::Instant::now();
                                     let (ran, produced) = tool
                                         .run_with_images(&call, &worker_progress, turn_token)
                                         .await;
+                                    log_tool(prompt_source, &call.name, ran_at.elapsed());
                                     images = produced;
                                     ran
                                 }
@@ -1085,9 +1158,11 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             }
                         } else {
                             yield LoopEvent::ToolCallStarted { call: call.clone() };
+                            let ran_at = std::time::Instant::now();
                             let (ran, produced) = tool
                                 .run_with_images(&call, &worker_progress, turn_token)
                                 .await;
+                            log_tool(prompt_source, &call.name, ran_at.elapsed());
                             images = produced;
                             ran
                         }
@@ -2129,6 +2204,87 @@ mod tests {
 
         let result = tool_result(&events, "ask_user");
         assert_eq!(result, "sqlite", "the clicked option reached the model");
+    }
+
+    /// A tool that takes its time: a build, a test run.
+    struct SlowTool;
+
+    impl Tool for SlowTool {
+        fn name(&self) -> &'static str {
+            "slow_build"
+        }
+
+        fn description(&self) -> String {
+            "stub".into()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn mutates(&self) -> bool {
+            true
+        }
+
+        fn asks(&self) -> bool {
+            true
+        }
+
+        fn run<'a>(
+            &'a self,
+            _arguments: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            Box::pin(async {
+                std::thread::sleep(Duration::from_millis(1100));
+                Ok("built".to_string())
+            })
+        }
+    }
+
+    /// #135: the timing log carries the turn's bounds, the wait on the
+    /// approval card, and a slow tool's run, and leaves an instant
+    /// tool out. The only core test that names the log file: the path
+    /// is set once per process.
+    #[test]
+    fn the_timing_log_says_where_the_turn_went() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("timing.log");
+        crate::timing_log::set_path(path.clone());
+        if crate::timing_log::path() != Some(&path) {
+            return; // another test in this process set it first
+        }
+        let call = |id: &str, name: &str| Event::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        };
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    call("s1", "slow_build"),
+                    call("q1", "quick_read"),
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let quick = StubTool::new("quick_read", false, "read");
+        let (spec, broker) = turn(
+            provider,
+            registry(&[Arc::new(SlowTool), Arc::new(quick)]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        drain(run_turn(spec), &broker, |_call| PermissionDecision::Approve);
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        let has = |needle: &str| log.lines().any(|line| line.contains(needle));
+        assert!(has(" turn started"), "{log}");
+        assert!(has(" turn approval slow_build waited "), "{log}");
+        assert!(has(" turn tool slow_build ran 1."), "{log}");
+        assert!(has(" turn ended after "), "{log}");
+        assert!(!has("quick_read"), "an instant tool stays out: {log}");
     }
 
     /// A reply cut off by the output limit (#66): its text stays, in

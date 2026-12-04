@@ -23,6 +23,7 @@ pub mod snapshot;
 #[doc(hidden)]
 pub mod testing;
 pub mod text;
+pub mod timing_log;
 pub mod tool;
 
 pub use agent::{
