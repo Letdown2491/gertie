@@ -525,19 +525,7 @@ async fn parse_sse(
             {
                 finish = Some(reason.to_string());
             }
-            if let Some(usage) = value.get("usage")
-                && let (Some(input), Some(output)) = (
-                    usage.get("prompt_tokens").and_then(count),
-                    usage.get("completion_tokens").and_then(count),
-                )
-            {
-                // prompt_tokens_details.cached_tokens is a subset of
-                // prompt_tokens on this wire; absent on providers that
-                // do not pass cache fields through (stays 0).
-                let cached = usage
-                    .pointer("/prompt_tokens_details/cached_tokens")
-                    .and_then(count)
-                    .unwrap_or(0);
+            if let Some((input, output, cached)) = value.get("usage").and_then(read_usage) {
                 let _ = sender.send(Event::Usage {
                     input_tokens: input,
                     output_tokens: output,
@@ -888,6 +876,34 @@ pub(crate) fn backoff(attempt: u32) -> Duration {
         .unwrap_or(0)
         % (max + 1);
     Duration::from_millis(jitter)
+}
+
+/// A usage object as (input, output, cached), input counting the whole
+/// prompt and cached a subset of it: the loop reads input as the
+/// context size, so it must include what the cache served.
+///
+/// Two shapes reach this wire. The OpenAI one: `prompt_tokens`, which
+/// already includes `prompt_tokens_details.cached_tokens`. The
+/// Anthropic one, which relays such as ppq switched to: `input_tokens`
+/// is only the uncached part, and cache reads and writes are counted
+/// beside it, so the three add up to the prompt. Cached stays the
+/// reads alone (writes bill at a premium, not a discount); absent
+/// cache fields count 0.
+fn read_usage(usage: &serde_json::Value) -> Option<(u64, u64, u64)> {
+    let field = |name: &str| usage.get(name).and_then(count);
+    if let (Some(input), Some(output)) = (field("prompt_tokens"), field("completion_tokens")) {
+        let cached = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(count)
+            .unwrap_or(0);
+        return Some((input, output, cached));
+    }
+    let (Some(uncached), Some(output)) = (field("input_tokens"), field("output_tokens")) else {
+        return None;
+    };
+    let read = field("cache_read_input_tokens").unwrap_or(0);
+    let written = field("cache_creation_input_tokens").unwrap_or(0);
+    Some((uncached + read + written, output, read))
 }
 
 fn count(value: &serde_json::Value) -> Option<u64> {
@@ -1346,6 +1362,36 @@ mod tests {
             cached_input_tokens: 5,
         }));
         assert_eq!(events.last(), Some(&Event::Done));
+    }
+
+    #[test]
+    fn anthropic_shaped_usage_on_the_openai_wire_counts_the_whole_prompt() {
+        // ppq's relay (Dec 2026) streams Anthropic's usage fields on the
+        // OpenAI wire: input_tokens excludes the cache, so the prompt is
+        // the sum, and only reads count as cached.
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":3,\
+             \"cache_read_input_tokens\":9000,\"cache_creation_input_tokens\":13}}\n\n\
+             data: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let events = drain(provider.stream(user_request()));
+
+        assert!(events.contains(&Event::Usage {
+            input_tokens: 9017,
+            output_tokens: 3,
+            cached_input_tokens: 9000,
+        }));
+    }
+
+    #[test]
+    fn usage_shapes_read_the_same_without_cache_fields() {
+        let openai = serde_json::json!({"prompt_tokens": 11, "completion_tokens": 5});
+        let anthropic = serde_json::json!({"input_tokens": 11, "output_tokens": 5});
+        assert_eq!(read_usage(&openai), Some((11, 5, 0)));
+        assert_eq!(read_usage(&anthropic), Some((11, 5, 0)));
+        assert_eq!(read_usage(&serde_json::json!({"total_tokens": 16})), None);
     }
 
     #[test]
