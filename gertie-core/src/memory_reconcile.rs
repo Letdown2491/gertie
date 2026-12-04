@@ -339,6 +339,50 @@ pub fn reconcile_ops(ops: Vec<Op>, entries: &[MemoryEntry]) -> (Vec<Op>, Vec<Str
     (kept, notes)
 }
 
+/// The cleanup half of #125: current entries already in the store
+/// that read as a snapshot or a narration, as archive ops with one
+/// note each naming the entry and why. The key is stable for one set
+/// of ids, so a denied card is not offered again until the set
+/// changes. None when nothing qualifies. Never applied here: the
+/// caller puts it on the review card.
+pub fn status_cleanup(entries: &[MemoryEntry]) -> Option<(Vec<Op>, Vec<String>, String)> {
+    let mut found: Vec<(&MemoryEntry, Shape)> = entries
+        .iter()
+        .filter(|entry| entry.valid_until.is_none() && entry.superseded_by.is_none())
+        .filter_map(|entry| check_shape(&entry.text).map(|shape| (entry, shape)))
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+    let ops = found
+        .iter()
+        .map(|(entry, _)| Op::Archive {
+            id: entry.id.clone(),
+        })
+        .collect();
+    let notes = found
+        .iter()
+        .map(|(entry, shape)| {
+            format!(
+                "{} reads as {}: \"{}\"; archive it, or edit the card to supersede it with the durable part",
+                entry.id,
+                shape.label(),
+                entry.text
+            )
+        })
+        .collect();
+    let key = format!(
+        "status-cleanup-{}",
+        found
+            .iter()
+            .map(|(entry, _)| entry.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    Some((ops, notes, key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,5 +619,47 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("supersede p9 not proposed"))
         );
+    }
+
+    #[test]
+    fn cleanup_offers_current_status_entries_as_archives() {
+        let mut retired = entry("p3", "kumaOS is not ready to release yet");
+        retired.valid_until = Some("2026-12-01".into());
+        let entries = vec![
+            entry(
+                "p1",
+                "kumaOS 45.10.0 is not ready to release: Cargo.toml still says 45.9.0",
+            ),
+            entry(
+                "p2",
+                "builds run through ./scripts/build.sh because the host has no linker",
+            ),
+            retired,
+            entry(
+                "p4",
+                "I tried three drafts in this session before the voice landed",
+            ),
+        ];
+        let (ops, notes, key) = status_cleanup(&entries).expect("two qualify");
+        let archived: Vec<&str> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Archive { id } => id.as_str(),
+                other => panic!("not an archive: {other:?}"),
+            })
+            .collect();
+        assert_eq!(archived, ["p1", "p4"]);
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("p1 reads as"), "{notes:?}");
+        assert_eq!(key, "status-cleanup-p1,p4");
+    }
+
+    #[test]
+    fn cleanup_is_none_on_a_clean_store() {
+        let entries = vec![entry(
+            "p2",
+            "builds run through ./scripts/build.sh because the host has no linker",
+        )];
+        assert!(status_cleanup(&entries).is_none());
     }
 }
