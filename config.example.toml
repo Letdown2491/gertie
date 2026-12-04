@@ -66,6 +66,12 @@ api_key_env = "MY_API_KEY"
 # [security]
 # sandbox_bash = true
 #
+# Bash commands and MCP servers start without your credentials: every
+# api_key_env above, and any variable named like a key (API_KEY, TOKEN,
+# SECRET, PASSWORD, PASSWD, CREDENTIAL, NSEC). List the ones a command
+# genuinely needs, such as GH_TOKEN for `gh`. Only this file can set it.
+# keep_env = ["GH_TOKEN"]
+#
 # What a sandboxed command may reach on the network. "off" (the
 # default) leaves it open, so builds fetch and pushes push. "tcp"
 # refuses TCP connections and listening ports (Linux 6.7+); DNS and

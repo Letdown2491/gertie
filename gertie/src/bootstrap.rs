@@ -311,6 +311,7 @@ impl Bootstrap {
             Some(path) => crate::config::Config::load_from(path)?,
             None => crate::config::Config::load()?,
         };
+        config.register_credentials();
         let endpoint = config.selected_endpoint();
         let model_label = endpoint
             .as_ref()
@@ -394,6 +395,8 @@ impl Bootstrap {
             Ok(None) => (crate::config::Config::default(), None),
             Err(error) => (crate::config::Config::default(), Some(error)),
         };
+        // Before any tool starts: children never see these (#147).
+        config.register_credentials();
         // The workspace is wherever gertie was launched; tools resolve
         // paths against it and checkpoints land beside the session
         // store. The repo's own overlay is found (or not) here,
