@@ -49,6 +49,17 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+/// How long the chat must sit quiet after a finished turn before the
+/// turn-boundary extraction runs (#124): long enough that a quick
+/// follow-up cancels it instead of racing it for the provider.
+const TURN_EXTRACT_IDLE: Duration = Duration::from_secs(45);
+/// How long a rejected add keeps an extraction from suggesting it
+/// again (#124).
+const REJECTED_MEMORY_DAYS: i64 = 30;
+/// How long a proposal waits unreviewed before the next session in
+/// the project offers it again (#124), once.
+const STALE_PROPOSAL_HOURS: i64 = 24;
+
 /// Where the transcript is in a tool call's life: waiting on the human,
 /// executing, or finished (with the result the model will also see).
 pub(crate) enum ToolStatus {
@@ -473,6 +484,24 @@ pub struct ChatView {
     /// Extraction debounce: last extraction trigger per session, the
     /// compaction path can fire several times an hour.
     last_memory_extract: std::collections::HashMap<u64, Instant>,
+    /// The turn-boundary pass (#124): its idle wait, then its model
+    /// call. Dropping it cancels both; a new turn does.
+    turn_extract: Option<gpui_kit::Task<()>>,
+    /// Per session, what it held at its last finished pass, so a pass
+    /// runs only on new material.
+    extract_marks: std::collections::HashMap<u64, gertie_core::memory_turn::Passes>,
+    /// Automatic writes waiting on keep or undo (#124), by card id: the
+    /// changelog rows and the proposal they came from.
+    pending_memory_undo: std::collections::HashMap<
+        String,
+        (
+            Vec<i64>,
+            Arc<gertie_core::MemoryStore>,
+            gertie_core::memory_extract::Proposal,
+        ),
+    >,
+    /// Sessions already checked for stale proposals (#124).
+    stale_checked: std::collections::HashSet<u64>,
     /// The memory panel's rows: a fresh scan at open and after every
     /// vote. Empty when there is no store (headless, tests) or the
     /// store is empty; the panel and the footer word both hide then.
@@ -1198,6 +1227,10 @@ impl ChatView {
             max_tool_rounds,
             grace_rounds,
             last_memory_extract: std::collections::HashMap::new(),
+            turn_extract: None,
+            extract_marks: std::collections::HashMap::new(),
+            pending_memory_undo: std::collections::HashMap::new(),
+            stale_checked: std::collections::HashSet::new(),
             memory_rows: Vec::new(),
             memory_drift: std::collections::HashMap::new(),
             proposal_edit: false,
@@ -1796,9 +1829,34 @@ impl ChatView {
             proposer: "test".into(),
             flagged: false,
             digest_hash: format!("test-{}", self.turns.len()),
+            trigger: "settle",
         };
         let session = self.session_id.unwrap_or(SessionId(0));
         self.memory_card(proposal, store, session, cx);
+    }
+
+    /// A turn-boundary extraction's result at `tier` (#124), for tests:
+    /// the model is not in the loop, the split and the cards are.
+    pub fn offer_memory_for_test(
+        &mut self,
+        ops: Vec<gertie_core::Op>,
+        tier: gertie_core::memory_turn::AutoTier,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.memory_store.clone() else {
+            return;
+        };
+        let proposal = gertie_core::memory_extract::Proposal {
+            ops,
+            unsupported: Vec::new(),
+            notes: Vec::new(),
+            proposer: "test".into(),
+            flagged: false,
+            digest_hash: format!("turn-test-{}", self.turns.len()),
+            trigger: "turn",
+        };
+        let session = self.session_id.unwrap_or(SessionId(0));
+        self.offer_proposal_at(proposal, store, session, tier, cx);
     }
 
     /// Ages the status clocks, for tests, quiet's threshold is real
@@ -3268,41 +3326,50 @@ impl ChatView {
     /// compaction (the context boundary), debounced once an hour.
     /// Every failure is a notice, never an error: memory must not
     /// become the reason a session feels broken.
-    fn maybe_extract(&mut self, session_id: SessionId, cx: &mut Context<Self>) {
+    pub(crate) fn maybe_extract(
+        &mut self,
+        session_id: SessionId,
+        trigger: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Task<()>> {
         if !self.memory_enabled {
-            return;
+            return None;
         }
-        let Some(store) = self.memory_store.clone() else {
-            return;
-        };
+        let store = self.memory_store.clone()?;
         // Entries already saved as status (#125) go to the same card,
         // as archives: offered on settle, never applied unreviewed.
-        self.maybe_propose_cleanup(&store, session_id, cx);
-        let Some(provider) = self.memory_extract_provider.clone() else {
-            return;
-        };
+        if trigger != "turn" {
+            self.maybe_propose_cleanup(&store, session_id, cx);
+        }
+        let provider = self.memory_extract_provider.clone()?;
         // The verdicts on its proposals are recorded against it (#49).
         let proposer = provider.label().unwrap_or_else(|| "unknown".into());
         // Debounce: one run per hour per session, the compaction path
-        // can fire repeatedly in a long session.
-        if let Some(last) = self.last_memory_extract.get(&session_id.0)
+        // can fire repeatedly in a long session. The turn path has its
+        // own gate: new material since its last pass (#124).
+        let turn = trigger == "turn";
+        if !turn
+            && let Some(last) = self.last_memory_extract.get(&session_id.0)
             && last.elapsed() < std::time::Duration::from_secs(3600)
         {
-            return;
+            return None;
         }
         // Eligibility: skip short sessions (a 2-turn hello holds no
         // durable facts) and anything still streaming.
         if self.streaming {
-            return;
+            return None;
         }
         let index = self.memory_index.clone().unwrap_or_default();
         // Marked before the read, so a second trigger meanwhile is
         // debounced; cleared again if the session turns out ineligible.
-        self.last_memory_extract
-            .insert(session_id.0, Instant::now());
+        if !turn {
+            self.last_memory_extract
+                .insert(session_id.0, Instant::now());
+        }
+        let last_mark = self.extract_marks.get(&session_id.0).copied();
         let session_store = self.store.clone();
         let store = store.clone();
-        cx.spawn(async move |this, cx| {
+        Some(cx.spawn(async move |this, cx| {
             // The whole session read, the digest and the gate check run
             // off the UI thread: a long session is tens of milliseconds.
             let gate_store = store.clone();
@@ -3319,7 +3386,12 @@ impl ChatView {
                     // whole lesson. A 2-turn hello holds no durable facts.
                     let corrected =
                         !gertie_core::memory_extract::corrections_from(&messages).is_empty();
-                    if user_turns < 4 && !corrected {
+                    let material = gertie_core::memory_turn::Material::of(&messages);
+                    if turn {
+                        if !gertie_core::memory_turn::worth_a_pass(material, last_mark) {
+                            return None;
+                        }
+                    } else if user_turns < 4 && !corrected {
                         return None;
                     }
                     let digest = gertie_core::memory_extract::digest_from(&messages, 12_000);
@@ -3336,12 +3408,14 @@ impl ChatView {
                             message.role == gertie_core::Role::Tool
                                 && message.content.contains("web_fetch")
                         });
-                    Some((digest, touched, digest_hash, flagged))
+                    Some((digest, touched, digest_hash, flagged, material))
                 })
                 .await;
-            let Some((digest, touched, digest_hash, flagged)) = prepared else {
+            let Some((digest, touched, digest_hash, flagged, material)) = prepared else {
                 let _ = this.update(cx, |this, _cx| {
-                    this.last_memory_extract.remove(&session_id.0);
+                    if !turn {
+                        this.last_memory_extract.remove(&session_id.0);
+                    }
                 });
                 return;
             };
@@ -3371,49 +3445,280 @@ impl ChatView {
                             proposer: proposer.clone(),
                             flagged,
                             digest_hash: digest_hash.clone(),
+                            trigger,
                         }))
                     }
                     Err(error) => Err(error),
                 },
                 Err(error) => Err(error),
             };
-            let _ = this.update(cx, |this, cx| match proposal {
-                Err(error) => {
-                    // An error is not a decision: the digest stays
-                    // unconsumed and the debounce clears, so the next
-                    // settle retries (a human pressed it, not a loop).
-                    this.last_memory_extract.remove(&session_id.0);
-                    eprintln!("memory: extraction failed: {error}");
-                    this.push_notice(
-                        format!("memory: extraction skipped ({error}); the next settle retries"),
-                        cx,
+            let _ = this.update(cx, |this, cx| {
+                // A pass that ran, whatever it found, spends the
+                // material it saw; an error spends nothing.
+                if proposal.is_ok() && turn {
+                    let count = last_mark.map_or(0, |mark| mark.count) + 1;
+                    this.extract_marks.insert(
+                        session_id.0,
+                        gertie_core::memory_turn::Passes {
+                            last: material,
+                            count,
+                        },
                     );
                 }
-                Ok(None) => {
-                    // Silence is a valid extraction outcome; the gate
-                    // still consumes the digest, a retry-loop is not.
-                    let _ = store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
-                    this.push_notice("memory: nothing proposed this session", cx);
-                }
-                Ok(Some(proposal)) if proposal.ops.is_empty() => {
-                    // Everything proposed failed its quote: nothing to
-                    // review, and the digest is spent like a silence.
-                    let _ = store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
-                    this.push_notice(
-                        format!(
-                            "memory: nothing proposed; {} suggested fact(s) weren't found in the \
-                             session and were dropped",
-                            proposal.unsupported.len()
-                        ),
-                        cx,
-                    );
-                }
-                Ok(Some(proposal)) => {
-                    this.memory_card(proposal, store, session_id, cx);
+                match proposal {
+                    Err(error) => {
+                        // An error is not a decision: the digest stays
+                        // unconsumed and the debounce clears, so the next
+                        // settle retries (a human pressed it, not a loop).
+                        eprintln!("memory: extraction failed: {error}");
+                        if turn {
+                            // Between turns nobody asked: no notice.
+                            return;
+                        }
+                        this.last_memory_extract.remove(&session_id.0);
+                        this.push_notice(
+                            format!(
+                                "memory: extraction skipped ({error}); the next settle retries"
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(None) => {
+                        // Silence is a valid extraction outcome; the gate
+                        // still consumes the digest, a retry-loop is not.
+                        let _ = store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
+                        if !turn {
+                            this.push_notice("memory: nothing proposed this session", cx);
+                        }
+                    }
+                    Ok(Some(proposal)) if proposal.ops.is_empty() => {
+                        // Everything proposed failed its quote: nothing to
+                        // review, and the digest is spent like a silence.
+                        let _ = store.mark_extracted(&digest_hash, Some(session_id.0 as i64));
+                        if !turn {
+                            this.push_notice(
+                                format!(
+                                    "memory: nothing proposed; {} suggested fact(s) weren't \
+                                     found in the session and were dropped",
+                                    proposal.unsupported.len()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Some(proposal)) => {
+                        this.offer_proposal(proposal, store, session_id, cx);
+                    }
                 }
             });
-        })
-        .detach();
+        }))
+    }
+
+    /// The turn-boundary pass (#124): after a finished turn and a quiet
+    /// stretch, the same extraction settle runs, gated on new material.
+    /// A new turn drops it, timer or model call, and never waits on it.
+    pub(crate) fn schedule_turn_extract(&mut self, cx: &mut Context<Self>) {
+        self.turn_extract = None;
+        let Some(session_id) = self.session_id else {
+            return;
+        };
+        if !self.memory_enabled
+            || self.memory_store.is_none()
+            || self.memory_extract_provider.is_none()
+        {
+            return;
+        }
+        self.turn_extract = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TURN_EXTRACT_IDLE).await;
+            let pass = this
+                .update(cx, |this, cx| {
+                    if this.streaming || this.session_id != Some(session_id) {
+                        return None;
+                    }
+                    this.maybe_extract(session_id, "turn", cx)
+                })
+                .ok()
+                .flatten();
+            // Awaited here, inside the task the chat holds, so dropping
+            // that task cancels the model call too.
+            if let Some(pass) = pass {
+                pass.await;
+            }
+        }));
+    }
+
+    /// A new turn started: any turn-boundary pass in progress stops.
+    pub(crate) fn cancel_turn_extract(&mut self) {
+        self.turn_extract = None;
+    }
+
+    /// A finished extraction, split by trust (#124): what the human
+    /// has seen already is dropped, the automatic tier applies with a
+    /// card that can undo it, and the rest goes to the review card.
+    fn offer_proposal(
+        &mut self,
+        proposal: gertie_core::memory_extract::Proposal,
+        store: Arc<gertie_core::MemoryStore>,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let tier = crate::config::Config::load()
+            .map(|config| config.memory_auto_tier())
+            .unwrap_or_default();
+        self.offer_proposal_at(proposal, store, session_id, tier, cx);
+    }
+
+    fn offer_proposal_at(
+        &mut self,
+        mut proposal: gertie_core::memory_extract::Proposal,
+        store: Arc<gertie_core::MemoryStore>,
+        session_id: SessionId,
+        tier: gertie_core::memory_turn::AutoTier,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting: Vec<gertie_core::Op> = self
+            .pending_memory_apply
+            .values()
+            .flat_map(|(pending, _, _)| pending.ops.clone())
+            .collect();
+        let rejected = store
+            .rejected_adds(REJECTED_MEMORY_DAYS)
+            .unwrap_or_default();
+        let (ops, _known) = gertie_core::memory_turn::drop_known(
+            std::mem::take(&mut proposal.ops),
+            &waiting,
+            &rejected,
+        );
+        proposal.notes = gertie_core::memory_turn::quiet_notes(proposal.notes, tier);
+        let workspace = store.workspace_root();
+        let (auto, review) = gertie_core::memory_turn::split_tiers(
+            ops,
+            &store.scan(),
+            proposal.flagged,
+            tier,
+            workspace.as_deref(),
+        );
+        let applied = if auto.is_empty() {
+            Vec::new()
+        } else {
+            store
+                .apply_automatically(Some(session_id.0 as i64), &auto)
+                .unwrap_or_default()
+        };
+        if !applied.is_empty() {
+            self.refresh_memory_index(cx);
+            self.auto_card(
+                applied,
+                store.clone(),
+                gertie_core::memory_extract::Proposal {
+                    ops: auto,
+                    unsupported: Vec::new(),
+                    notes: Vec::new(),
+                    digest_hash: format!("auto-{}", proposal.digest_hash),
+                    ..proposal.clone()
+                },
+                cx,
+            );
+        }
+        if review.is_empty() {
+            let _ = store.mark_extracted(&proposal.digest_hash, Some(session_id.0 as i64));
+            return;
+        }
+        proposal.ops = review;
+        self.memory_card(proposal, store, session_id, cx);
+    }
+
+    /// The card for automatic writes (#124): it says what landed, keep
+    /// leaves it, let go undoes it. Unanswered, the writes stay.
+    fn auto_card(
+        &mut self,
+        changes: Vec<gertie_core::memory::AutoChange>,
+        store: Arc<gertie_core::MemoryStore>,
+        proposal: gertie_core::memory_extract::Proposal,
+        cx: &mut Context<Self>,
+    ) {
+        let summary = changes
+            .iter()
+            .map(|change| format!("{} ({})", change.detail, change.entry_id))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let header = "memory applied automatically (let go undoes it)";
+        let call = gertie_core::ToolCall {
+            id: format!("memory-proposal-{}", proposal.digest_hash),
+            name: "memory_proposal".into(),
+            arguments: format!("{{\"{header}\": {summary:?}}}"),
+        };
+        let (id, _answer) =
+            self.broker
+                .request(call.clone(), gertie_core::PromptSource::Leader, None);
+        self.pending_memory_undo.insert(
+            call.id.clone(),
+            (
+                changes.iter().map(|change| change.id).collect(),
+                store,
+                proposal,
+            ),
+        );
+        self.turns.push(Turn::Tool {
+            call,
+            status: ToolStatus::Pending(id),
+            auto_approved: false,
+            worker: false,
+            db_id: None,
+        });
+        self.sync_list(cx);
+    }
+
+    /// Proposals another session left waiting a day or more (#124),
+    /// offered once on one card at this session's first turn: approve
+    /// applies them all, deny lets them all go.
+    pub(crate) fn surface_stale_proposals(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.session_id else {
+            return;
+        };
+        if !self.memory_enabled || !self.stale_checked.insert(session_id.0) {
+            return;
+        }
+        let Some(store) = self.memory_store.clone() else {
+            return;
+        };
+        let open: std::collections::HashSet<&String> = self.pending_memory_apply.keys().collect();
+        let stale: Vec<gertie_core::memory::PendingProposal> = store
+            .stale_pending(STALE_PROPOSAL_HOURS, Some(session_id.0 as i64))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pending| !open.contains(&pending.key))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = stale.iter().map(|pending| pending.key.clone()).collect();
+        let _ = store.mark_surfaced(&keys);
+        for key in &keys {
+            let _ = store.drop_pending(key);
+        }
+        let mut proposers: Vec<String> = stale.iter().map(|p| p.proposer.clone()).collect();
+        proposers.dedup();
+        let proposal = gertie_core::memory_extract::Proposal {
+            ops: stale
+                .iter()
+                .flat_map(|pending| pending.ops.clone())
+                .collect(),
+            unsupported: Vec::new(),
+            notes: vec![format!(
+                "waiting since an earlier session ({} proposal{})",
+                stale.len(),
+                if stale.len() == 1 { "" } else { "s" }
+            )],
+            proposer: proposers.join(", "),
+            flagged: stale.iter().any(|pending| pending.flagged),
+            digest_hash: format!(
+                "stale-{:x}",
+                sha2::Sha256::digest(keys.join(",").as_bytes())
+            ),
+            trigger: "stale",
+        };
+        self.memory_card(proposal, store, session_id, cx);
     }
 
     /// A verified procedure (#47): the turn's edits passed the check. A
@@ -3472,6 +3777,7 @@ impl ChatView {
             proposer: "gertie".into(),
             flagged: false,
             digest_hash,
+            trigger: "verified",
         };
         let session = self.session_id.unwrap_or(SessionId(0));
         self.memory_card(proposal, store, session, cx);
@@ -3506,6 +3812,7 @@ impl ChatView {
             proposer: "gertie".into(),
             flagged: false,
             digest_hash,
+            trigger: "cleanup",
         };
         self.memory_card(proposal, store.clone(), session_id, cx);
     }
@@ -3638,6 +3945,18 @@ impl ChatView {
         let (id, _answer) =
             self.broker
                 .request(call.clone(), gertie_core::PromptSource::Leader, None);
+        // Kept across restarts (#124): a closed window doesn't lose it.
+        let _ = store.save_pending(&gertie_core::memory::PendingProposal {
+            key: call.id.clone(),
+            session_id: session_id.0 as i64,
+            proposer: proposal.proposer.clone(),
+            flagged: proposal.flagged,
+            trigger: proposal.trigger.into(),
+            ops: proposal.ops.clone(),
+        });
+        if proposal.trigger == "stale" {
+            let _ = store.mark_surfaced(std::slice::from_ref(&call.id));
+        }
         self.pending_memory_apply
             .insert(call.id.clone(), (proposal, store, session_id));
         self.turns.push(Turn::Tool {
@@ -3741,7 +4060,9 @@ impl ChatView {
             self.reload_lists();
         }
         if settled {
-            self.maybe_extract(session_id, cx);
+            if let Some(pass) = self.maybe_extract(session_id, "settle", cx) {
+                pass.detach();
+            }
             self.run_reclaim(session_id, cx);
         }
         cx.notify();
@@ -5088,11 +5409,46 @@ impl ChatView {
                 ToolStatus::Pending(id) => {
                     // The card is settled; its reply input goes with it.
                     self.approval_replies.remove(&index);
+                    // Automatic writes (#124): keep leaves them, let go
+                    // undoes them. Either way the verdict is recorded.
+                    if let Some((changes, store, proposal)) =
+                        self.pending_memory_undo.remove(&call.id)
+                    {
+                        let verdict = match decision {
+                            PermissionDecision::Approve => gertie_core::memory::Verdict::Approved,
+                            PermissionDecision::Deny { .. } => {
+                                gertie_core::memory::Verdict::Rejected
+                            }
+                        };
+                        let _ = store.record_review_from(
+                            &proposal.proposer,
+                            &proposal.ops,
+                            proposal.flagged,
+                            verdict,
+                            "auto",
+                        );
+                        if matches!(decision, PermissionDecision::Deny { .. }) {
+                            let results: Vec<String> = changes
+                                .iter()
+                                .map(|change| {
+                                    store.undo_auto(*change).unwrap_or_else(|error| error)
+                                })
+                                .collect();
+                            self.push_notice(format!("memory: {}", results.join("; ")), cx);
+                            self.refresh_memory_index(cx);
+                            self.settle_proposal_row(index, crate::chat::panes::PROPOSAL_LET_GO);
+                        } else {
+                            self.settle_proposal_row(index, crate::chat::panes::PROPOSAL_KEPT);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     // A memory proposal routes through here: approve
                     // applies the ops, deny marks the digest consumed.
                     if let Some((proposal, store, session_id)) =
                         self.pending_memory_apply.remove(&call.id)
                     {
+                        let _ = store.drop_pending(&call.id);
                         let digest_hash = proposal.digest_hash.clone();
                         // Every verdict judges the proposer (#49).
                         let edited = std::mem::take(&mut self.proposal_edit);
@@ -5105,11 +5461,12 @@ impl ChatView {
                                 gertie_core::memory::Verdict::Rejected
                             }
                         };
-                        let _ = store.record_review(
+                        let _ = store.record_review_from(
                             &proposal.proposer,
                             &proposal.ops,
                             proposal.flagged,
                             verdict,
+                            proposal.trigger,
                         );
                         match decision {
                             PermissionDecision::Approve => {

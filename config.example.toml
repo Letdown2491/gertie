@@ -182,6 +182,11 @@ api_key_env = "MY_API_KEY"
 ## rebuild the index) at most this often, riding the startup sweep.
 ## Default 7; zero = never.
 #dream_days = 7
+## What extraction may write without asking (each on a card whose
+## "let it go" undoes it): "links" (default: links between memories
+## you already have), "adds" (also brand-new facts that match nothing
+## in memory), or "off". Changes to an existing memory always ask.
+#auto_apply = "links"
 
 # Turn budgets. A turn that loops this many tool rounds without
 # finishing gets a wrap-up nudge, then this many grace rounds to land

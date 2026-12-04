@@ -80,6 +80,10 @@ impl ChatView {
             workspace_state: self.workspace_state_source(),
         });
         self.streaming = true;
+        // A new turn stops any turn-boundary pass (#124), and a
+        // session's first turn offers what others left waiting.
+        self.cancel_turn_extract();
+        self.surface_stale_proposals(cx);
         self.last_event_at = Instant::now();
         self.streaming_assistant = None;
         // A new turn: no verdict yet, and the work side follows it.
@@ -375,6 +379,11 @@ impl ChatView {
                     cx.notify();
                 } else {
                     this.send_queue(unread, cx);
+                }
+                // A finished turn, nothing queued behind it: memory may
+                // learn from it once the chat goes quiet (#124).
+                if !stopped && !this.streaming {
+                    this.schedule_turn_extract(cx);
                 }
             });
         })
@@ -776,8 +785,10 @@ impl ChatView {
 
     pub(crate) fn on_compacted(&mut self, kept: usize, total: usize, cx: &mut Context<Self>) {
         let session_id = self.session_id;
-        if let Some(session_id) = session_id {
-            self.maybe_extract(session_id, cx);
+        if let Some(session_id) = session_id
+            && let Some(pass) = self.maybe_extract(session_id, "compaction", cx)
+        {
+            pass.detach();
         }
         // Mid-run (the loop's own compaction) the activity row says so;
         // an idle /compact must not start the run clock, nothing runs.
