@@ -190,7 +190,9 @@ established there; for a correction, the user's own words. A fact the \
 session doesn't show is not a fact to save: leave it out, since an op \
 whose quote isn't in the session is dropped.\n\
 Rules: one line per entry, under 160 chars. Facts and preferences only, \
-never task narration. Supersede an existing entry when the new fact \
+never task narration, and never status that goes stale: what is released, \
+ready, open or still pending, or a state \"as of\" a date, is checked live, \
+not remembered (save the rule or cause behind it, if there is one). Supersede an existing entry when the new fact \
 replaces it: pair the supersede with the add that states the new fact \
 (with exactly one add in the array, the pair is linked automatically), \
 or name an existing replacement in by. For a fact about the code, cite \
@@ -213,6 +215,10 @@ pub struct Proposal {
     /// or `gertie` for what the harness built itself (a verified
     /// procedure). Each verdict on the card is recorded against it.
     pub proposer: String,
+    /// What write-time reconciliation (#125) changed or noticed: adds
+    /// dropped as repeats or status, supersedes paired with a close
+    /// match, resemblances worth a look. Shown on the card.
+    pub notes: Vec<String>,
     /// Untrusted-content flag: sessions whose web_fetch fraction crossed
     /// a threshold mark their proposal, and the card says so.
     pub flagged: bool,

@@ -2086,6 +2086,20 @@ pub fn lint_tier(root: &Path, tier: Tier, workspace: Option<&Path>) -> Vec<LintF
                     seen.insert(entry.id.clone(), (file.clone(), number));
                 }
             }
+            // Status and session accounts (#125): written as facts,
+            // wrong soon after. Current entries only.
+            if entry.valid_until.is_none()
+                && let Some(shape) = crate::memory_reconcile::check_shape(&entry.text)
+            {
+                finding(
+                    number,
+                    format!(
+                        "[{}] {}; supersede it with the durable fact or archive it",
+                        entry.id,
+                        shape.label()
+                    ),
+                );
+            }
             if let Some(workspace) = workspace {
                 for cited in &entry.evidence {
                     if !workspace.join(&cited.path).is_file() {
@@ -3729,6 +3743,29 @@ mod tests {
 
     /// The lint (#38): every shape that hides a fact from the store or
     /// breaks its structure is a finding with its file, line and fix.
+    /// #125: a current entry that reads as status is a lint finding,
+    /// so the existing ones surface in `gertie doctor`; a retired one
+    /// is history and passes.
+    #[test]
+    fn the_lint_names_status_entries_that_are_still_current() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".gertie/memory");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("gotchas.md"),
+            "- [p1] helpful=0 harmful=0 kumaOS 45.10.0 is not ready to release [source: added: 2026-12-02]\n\
+             - [p2] helpful=0 harmful=0 v2.0 is not released yet [source: added: 2026-11-01] [archived: 2026-11-20]\n\
+             - [p3] helpful=0 harmful=0 rebase onto origin when a push is rejected [source: added: 2026-11-01]\n",
+        )
+        .unwrap();
+        let findings = lint_tier(&root, Tier::Project, Some(tmp.path()));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("[p1] reads as status"),
+            "{findings:?}"
+        );
+    }
+
     #[test]
     fn the_lint_names_every_bad_shape_and_passes_a_clean_tier() {
         let tmp = tempfile::tempdir().unwrap();
