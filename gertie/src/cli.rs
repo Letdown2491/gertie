@@ -26,7 +26,9 @@ USAGE:
                                      (memory_writes, tool_guidance, repo_map,
                                      workspace_state); --baselines also runs
                                      each model with no memory and with the
-                                     files only (three times the calls)
+                                     files only (three times the calls);
+                                     --runs N repeats each scenario N times
+                                     and reports pass rates and token means
     gertie eval nav                  score each model on finding code, with
                                      the repo map and without (live calls);
                                      --endpoint NAME limits it, repeatable
@@ -93,6 +95,8 @@ pub enum Command {
         config: Option<PathBuf>,
         /// Also run the no-memory and files-only arms (#46).
         baselines: bool,
+        /// `--runs N` (#129): each scenario N times, rates and means.
+        runs: usize,
         endpoints: Vec<String>,
         /// `--set key=value`: a profile to try, not saved.
         settings: Vec<String>,
@@ -151,6 +155,7 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
     let mut endpoints: Vec<String> = Vec::new();
     let mut settings: Vec<String> = Vec::new();
     let mut baselines = false;
+    let mut runs: Option<usize> = None;
 
     let mut index = 0;
     while index < arguments.len() {
@@ -173,6 +178,16 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 endpoints.push(value.clone());
             }
             "--baselines" if eval => baselines = true,
+            "--runs" if eval => {
+                index += 1;
+                runs = Some(
+                    arguments
+                        .get(index)
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .filter(|runs| (1..=20).contains(runs))
+                        .ok_or_else(|| UsageError("--runs needs a number from 1 to 20".into()))?,
+                );
+            }
             "--set" if eval => {
                 index += 1;
                 let Some(value) = arguments.get(index) else {
@@ -211,9 +226,11 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
             [suite] if suite == "memory" => Ok(Command::Eval {
                 config,
                 baselines,
+                runs: runs.unwrap_or(1),
                 endpoints,
                 settings,
             }),
+            _ if runs.is_some() => Err(UsageError("--runs belongs to eval memory".into())),
             [suite] if suite == "nav" => {
                 if baselines {
                     return Err(UsageError(
@@ -472,6 +489,7 @@ mod tests {
             Command::Eval {
                 config: None,
                 baselines: false,
+                runs: 1,
                 endpoints: Vec::new(),
                 settings: Vec::new()
             }
@@ -481,6 +499,7 @@ mod tests {
             Command::Eval {
                 config: None,
                 baselines: false,
+                runs: 1,
                 endpoints: vec!["a".into(), "b".into()],
                 settings: Vec::new()
             }
@@ -490,6 +509,7 @@ mod tests {
             Command::Eval {
                 config: None,
                 baselines: false,
+                runs: 1,
                 endpoints: Vec::new(),
                 settings: vec!["tool_guidance=terse".into()]
             }
@@ -536,10 +556,24 @@ mod tests {
             Command::Eval {
                 config: None,
                 baselines: true,
+                runs: 1,
                 endpoints: Vec::new(),
                 settings: Vec::new()
             }
         );
+        assert_eq!(
+            parse_arguments(&["eval", "memory", "--baselines", "--runs", "3"]).unwrap(),
+            Command::Eval {
+                config: None,
+                baselines: true,
+                runs: 3,
+                endpoints: Vec::new(),
+                settings: Vec::new()
+            }
+        );
+        assert!(parse_arguments(&["eval", "memory", "--runs", "0"]).is_err());
+        assert!(parse_arguments(&["eval", "memory", "--runs"]).is_err());
+        assert!(parse_arguments(&["eval", "nav", "--runs", "2"]).is_err());
         assert!(parse_arguments(&["eval", "nav", "--baselines"]).is_err());
         assert!(parse_arguments(&["eval"]).is_err());
         assert!(parse_arguments(&["eval", "speed"]).is_err());

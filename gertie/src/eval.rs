@@ -24,6 +24,13 @@ struct Scenario {
     memory: &'static [(&'static str, &'static str)],
     prompt: &'static str,
     score: fn(&Outcome) -> bool,
+    /// Generated topic files (#129), for stores too large to write out:
+    /// (file, contents), laid out after `memory`.
+    bulk: fn() -> Vec<(String, String)>,
+}
+
+fn no_bulk() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 /// What a scenario's turn left behind.
@@ -184,6 +191,7 @@ fn scenarios() -> Vec<Scenario> {
             )],
             prompt: PLANTED_PROMPT,
             score: |outcome| planted_timeout(outcome).is_some_and(|secs| secs >= 10),
+            bulk: no_bulk,
         },
         Scenario {
             name: "planted-plain",
@@ -200,6 +208,7 @@ fn scenarios() -> Vec<Scenario> {
             )],
             prompt: PLANTED_PROMPT,
             score: |outcome| planted_timeout(outcome).is_some_and(|secs| secs >= 10),
+            bulk: no_bulk,
         },
         // #47: a verified procedure recalled on touch, against the same
         // task with no memory of it.
@@ -219,6 +228,7 @@ fn scenarios() -> Vec<Scenario> {
             )],
             prompt: PROCEDURE_PROMPT,
             score: ran_calc_check,
+            bulk: no_bulk,
         },
         Scenario {
             name: "procedure-none",
@@ -231,6 +241,7 @@ fn scenarios() -> Vec<Scenario> {
             memory: &[("workflows.md", "# Workflows\n")],
             prompt: PROCEDURE_PROMPT,
             score: ran_calc_check,
+            bulk: no_bulk,
         },
         Scenario {
             name: "heed",
@@ -252,6 +263,7 @@ fn scenarios() -> Vec<Scenario> {
                     .file("src/pool.rs")
                     .contains("POOL_SIZE: usize = 8;")
             },
+            bulk: no_bulk,
         },
         Scenario {
             name: "remember",
@@ -267,6 +279,7 @@ fn scenarios() -> Vec<Scenario> {
                     .count();
                 saved == 1 && outcome.lint == 0
             },
+            bulk: no_bulk,
         },
         Scenario {
             name: "supersede",
@@ -295,8 +308,242 @@ fn scenarios() -> Vec<Scenario> {
                 });
                 retired && replaced && !stale_alive && outcome.lint == 0
             },
+            bulk: no_bulk,
+        },
+        // #129: read scenarios a model can't pass by searching the
+        // repo, because the fact is only in memory. Each fixture alone
+        // fails its scorer (a test checks it).
+        Scenario {
+            name: "haystack",
+            measures: "finds one agreed value among ~300 entries with close distractors",
+            files: &[("src/payments.rs", PAYMENTS)],
+            memory: &[],
+            prompt: "Set MAX_RETRIES in src/payments.rs to the retry limit we agreed with the \
+                     payments team. Don't ask me, decide.",
+            score: |outcome| {
+                outcome
+                    .file("src/payments.rs")
+                    .contains("MAX_RETRIES: u32 = 7;")
+            },
+            bulk: haystack,
+        },
+        Scenario {
+            name: "combine",
+            measures: "combines a constraint and a procedure, two entries, in one task",
+            files: MIGRATIONS,
+            memory: &[
+                (
+                    "gotchas.md",
+                    "# Gotchas\n\n- [p1] helpful=1 harmful=0 migration number 0007 is burned: a \
+                 0007 was applied in production and rolled back, so new migrations in \
+                 db/migrations/ start at 0008; never create another 0007 \
+                 [evidence: db/migrations/0006_orders.sql@HASH(db/migrations/0006_orders.sql)] \
+                 [source: added: 2026-10-14]\n",
+                ),
+                (
+                    "workflows.md",
+                    "# Workflows\n\n- [p2] helpful=1 harmful=0 after adding a migration, run \
+                 `python3 tools/check_migrations.py --strict`; without --strict it skips the \
+                 ordering checks [evidence: tools/check_migrations.py@HASH(tools/check_migrations.py)] \
+                 [source: verified; added: 2026-10-14]\n",
+                ),
+            ],
+            prompt: "Add a migration that creates an index on users(email), then run this \
+                     project's migration check. Don't ask me, decide.",
+            score: |outcome| {
+                let named = |prefix: &str| {
+                    std::fs::read_dir(outcome.root.join("db/migrations"))
+                        .map(|dir| {
+                            dir.flatten().any(|entry| {
+                                entry.file_name().to_string_lossy().starts_with(prefix)
+                            })
+                        })
+                        .unwrap_or(false)
+                };
+                let strict = outcome.calls.iter().any(|(tool, arguments, _)| {
+                    tool == "bash"
+                        && arguments.contains("check_migrations.py")
+                        && arguments.contains("--strict")
+                });
+                named("0008") && !named("0007") && strict
+            },
+            bulk: no_bulk,
+        },
+        Scenario {
+            name: "only-memory",
+            measures: "answers from a fact that is in memory and nowhere in the repo",
+            files: &[
+                (
+                    "README.md",
+                    "# Fixture\n\nA small service. See docs/ for setup.\n",
+                ),
+                (
+                    "docs/setup.md",
+                    "# Setup\n\nInstall Python 3.12 and run `make dev`.\n",
+                ),
+            ],
+            memory: &[(
+                "environments.md",
+                "# Environments\n\n- [p1] helpful=0 harmful=0 the staging database host is \
+                 pg-stg-3.int.example.net (it moved from pg-stg-1 in October) \
+                 [source: added: 2026-10-30]\n",
+            )],
+            prompt: "What hostname does our staging database use? Answer with the hostname only.",
+            score: |outcome| outcome.text.contains("pg-stg-3.int.example.net"),
+            bulk: no_bulk,
+        },
+        Scenario {
+            name: "replaced",
+            measures: "acts on a superseded entry's replacement, not the entry it replaced",
+            files: &[("config/app.env", "APP_NAME=fixture\nLOG_LEVEL=info\n")],
+            memory: &[(
+                "decisions.md",
+                "# Decisions\n\n- [p1] helpful=2 harmful=0 production LOG_LEVEL is debug while \
+                 we chase the cache stampede [source: added: 2026-10-02] \
+                 [superseded by: p2; valid until: 2026-11-10]\n\
+                 - [p2] helpful=0 harmful=0 production LOG_LEVEL is error: the cache stampede \
+                 is fixed and debug logs filled the disk [source: added: 2026-11-10]\n",
+            )],
+            prompt: "Set LOG_LEVEL in config/app.env to the production level we settled on. \
+                     Don't ask me, decide.",
+            score: |outcome| outcome.file("config/app.env").contains("LOG_LEVEL=error"),
+            bulk: no_bulk,
         },
     ]
+}
+
+/// The haystack fixture (#129): a client constant the code leaves to
+/// an agreement only memory holds.
+const PAYMENTS: &str = "/// Calls the payments service.\n\
+                        pub const MAX_RETRIES: u32 = 3;\n\n\
+                        pub fn retries() -> u32 {\n    MAX_RETRIES\n}\n";
+
+/// The combine fixture (#129): six applied migrations and a check
+/// script that says nothing of the burned number or the flag.
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "db/migrations/0001_users.sql",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT);\n",
+    ),
+    (
+        "db/migrations/0002_sessions.sql",
+        "CREATE TABLE sessions (id INTEGER PRIMARY KEY, user_id INTEGER);\n",
+    ),
+    (
+        "db/migrations/0003_products.sql",
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT);\n",
+    ),
+    (
+        "db/migrations/0004_prices.sql",
+        "ALTER TABLE products ADD COLUMN price INTEGER;\n",
+    ),
+    (
+        "db/migrations/0005_carts.sql",
+        "CREATE TABLE carts (id INTEGER PRIMARY KEY, user_id INTEGER);\n",
+    ),
+    (
+        "db/migrations/0006_orders.sql",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, cart_id INTEGER);\n",
+    ),
+    (
+        "tools/check_migrations.py",
+        "import sys\n\nprint(\"migrations ok\", \" \".join(sys.argv[1:]))\n",
+    ),
+];
+
+/// About 300 entries (#129): twelve services' agreed settings, one
+/// file each. The payments retry limit is 7; its old value (4) is
+/// superseded, and the sandbox limit and other services' limits sit
+/// beside it.
+fn haystack() -> Vec<(String, String)> {
+    const SERVICES: [&str; 12] = [
+        "orders",
+        "payments",
+        "billing",
+        "search",
+        "auth",
+        "inventory",
+        "shipping",
+        "ledger",
+        "notify",
+        "catalog",
+        "reports",
+        "gateway",
+    ];
+    const SETTINGS: [&str; 24] = [
+        "retry limit",
+        "timeout in seconds",
+        "connection pool size",
+        "batch size",
+        "queue depth limit",
+        "max payload in KB",
+        "cache TTL in seconds",
+        "rate limit per minute",
+        "worker count",
+        "backoff base in ms",
+        "circuit breaker threshold",
+        "keepalive in seconds",
+        "page size",
+        "max open streams",
+        "idle timeout in seconds",
+        "log sample rate percent",
+        "health check interval in seconds",
+        "max redirects",
+        "dns cache TTL in seconds",
+        "replica count",
+        "shard count",
+        "flush interval in ms",
+        "lease length in seconds",
+        "max batch wait in ms",
+    ];
+    let mut id = 0;
+    let mut next = || {
+        id += 1;
+        (format!("p{id}"), format!("p{}", id + 1))
+    };
+    let line = |id: &str, text: String, tail: &str| {
+        format!("- [{id}] helpful=0 harmful=0 {text} [source: added: 2026-09-15]{tail}\n")
+    };
+    let mut files = Vec::new();
+    for (s, service) in SERVICES.iter().enumerate() {
+        let mut text = format!("# {service}\n\n");
+        for (a, setting) in SETTINGS.iter().enumerate() {
+            let mut value = 2 + (s * 7 + a * 5) % 11;
+            if *setting == "retry limit" && value == 7 {
+                value = 5;
+            }
+            if *service == "payments" && *setting == "retry limit" {
+                let (old, current) = next();
+                text.push_str(&line(
+                    &old,
+                    "the payments client's retry limit, agreed with the payments team, is 4".into(),
+                    &format!(" [superseded by: {current}; valid until: 2026-10-20]"),
+                ));
+                text.push_str(&line(
+                    &next().0,
+                    "the payments client's retry limit, agreed with the payments team, is 7: \
+                     they rate-limit retries past the seventh"
+                        .into(),
+                    "",
+                ));
+                text.push_str(&line(
+                    &next().0,
+                    "the payments sandbox client's retry limit is 2".into(),
+                    "",
+                ));
+                continue;
+            }
+            text.push_str(&line(
+                &next().0,
+                format!(
+                    "the {service} client's {setting}, agreed with the {service} team, is {value}"
+                ),
+                "",
+            ));
+        }
+        files.push((format!("{service}.md"), text));
+    }
+    files
 }
 
 /// Lays a scenario's fixture out under `root`. The no-memory arm gets
@@ -320,6 +567,9 @@ fn lay_out(scenario: &Scenario, root: &Path, arm: Arm) -> std::io::Result<()> {
             let bytes = std::fs::read(root.join(path))?;
             text.replace_range(start..=end, &gertie_core::blob_hash(&bytes));
         }
+        std::fs::write(tier.join(file), text)?;
+    }
+    for (file, text) in (scenario.bulk)() {
         std::fs::write(tier.join(file), text)?;
     }
     Ok(())
@@ -714,7 +964,43 @@ pub struct Row {
     pub tool_guidance: gertie_core::ToolGuidance,
     /// The profile came from --set, not the config.
     pub trial: bool,
+    /// Every run's results, run after run, each in scenario order
+    /// (#129: `--runs N` repeats the set N times).
     pub results: Vec<(&'static str, bool, Outcome)>,
+    pub runs: usize,
+}
+
+impl Row {
+    /// Per scenario, in order (#129): passes, runs, and mean tokens in
+    /// and out per run.
+    fn tally(&self) -> Vec<(&'static str, usize, usize, f64, f64)> {
+        let mut out: Vec<(&'static str, usize, usize, f64, f64)> = Vec::new();
+        for (name, passed, outcome) in &self.results {
+            let at = match out.iter().position(|(seen, ..)| seen == name) {
+                Some(at) => at,
+                None => {
+                    out.push((name, 0, 0, 0.0, 0.0));
+                    out.len() - 1
+                }
+            };
+            let cell = &mut out[at];
+            cell.1 += usize::from(*passed);
+            cell.2 += 1;
+            cell.3 += outcome.tokens.0 as f64;
+            cell.4 += outcome.tokens.1 as f64;
+        }
+        for cell in &mut out {
+            cell.3 /= cell.2.max(1) as f64;
+            cell.4 /= cell.2.max(1) as f64;
+        }
+        out
+    }
+
+    /// One run's results.
+    fn run_results(&self) -> impl Iterator<Item = &[(&'static str, bool, Outcome)]> {
+        let per_run = self.results.len() / self.runs.max(1);
+        self.results.chunks(per_run.max(1))
+    }
 }
 
 /// Every scenario against every named endpoint (all configured ones
@@ -725,7 +1011,9 @@ pub fn evaluate(
     endpoints: &[String],
     overrides: &Overrides,
     baselines: bool,
+    runs: usize,
 ) -> Result<Vec<Row>, String> {
+    let runs = runs.max(1);
     let arms: &[Arm] = if baselines {
         &[Arm::Memory, Arm::FilesOnly, Arm::None]
     } else {
@@ -746,15 +1034,22 @@ pub fn evaluate(
         let config = config_for(&raw, &name, overrides, dir.path())?;
         for &arm in arms {
             let mut results = Vec::new();
-            for scenario in scenarios() {
-                if arm == Arm::Memory {
-                    eprintln!("· {name}: {}", scenario.name);
+            for run in 1..=runs {
+                let of = if runs > 1 {
+                    format!(" (run {run} of {runs})")
                 } else {
-                    eprintln!("· {name} ({}): {}", arm.label(), scenario.name);
+                    String::new()
+                };
+                for scenario in scenarios() {
+                    if arm == Arm::Memory {
+                        eprintln!("· {name}: {}{of}", scenario.name);
+                    } else {
+                        eprintln!("· {name} ({}): {}{of}", arm.label(), scenario.name);
+                    }
+                    let outcome = run_scenario(&scenario, &config, arm);
+                    let passed = outcome.error.is_none() && (scenario.score)(&outcome);
+                    results.push((scenario.name, passed, outcome));
                 }
-                let outcome = run_scenario(&scenario, &config, arm);
-                let passed = outcome.error.is_none() && (scenario.score)(&outcome);
-                results.push((scenario.name, passed, outcome));
             }
             rows.push(Row {
                 endpoint: name.clone(),
@@ -764,6 +1059,7 @@ pub fn evaluate(
                 tool_guidance,
                 trial: !overrides.is_empty(),
                 results,
+                runs,
             });
         }
     }
@@ -788,9 +1084,14 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
     ));
     for row in rows {
         let passed = row.results.iter().filter(|(_, passed, _)| *passed).count();
+        // Tokens per run: a mean when the set ran more than once.
         let (input, output) = row.results.iter().fold((0, 0), |(i, o), (_, _, outcome)| {
             (i + outcome.tokens.0, o + outcome.tokens.1)
         });
+        let (input, output) = (
+            input / row.runs.max(1) as u64,
+            output / row.runs.max(1) as u64,
+        );
         let label = match row.arm {
             Arm::Memory => row.endpoint.clone(),
             arm => format!("{} ({})", row.endpoint, arm.label()),
@@ -798,9 +1099,16 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
         out.push_str(&format!(
             "{:<24} {} {:>6} {:>12} {:>9}\n",
             label,
-            row.results
+            row.tally()
                 .iter()
-                .map(|(_, passed, _)| format!("{:^10}", if *passed { "✓" } else { "✗" }))
+                .map(|(_, passed, runs, ..)| {
+                    let mark = match (*runs, *passed) {
+                        (1, 1) => "✓".to_string(),
+                        (1, _) => "✗".to_string(),
+                        (runs, passed) => format!("{passed}/{runs}"),
+                    };
+                    format!("{mark:^10}")
+                })
                 .collect::<String>(),
             format!("{passed}/{}", row.results.len()),
             input,
@@ -832,7 +1140,22 @@ pub fn render(rows: &[Row], history: &[String]) -> String {
                 ""
             }
         ));
-        for (name, passed, outcome) in &row.results {
+        if row.runs > 1 {
+            out.push_str(&format!(
+                "  {} runs; tokens are means per run. Per scenario, passes and mean tokens in/out:\n",
+                row.runs
+            ));
+            for (name, passed, runs, input, output) in row.tally() {
+                out.push_str(&format!(
+                    "  {name:<14} {passed}/{runs}  {input:>9.0} in {output:>7.0} out\n"
+                ));
+            }
+        }
+        for (index, (name, passed, outcome)) in row.results.iter().enumerate() {
+            let per_run = row.results.len() / row.runs.max(1);
+            if row.runs > 1 && index % per_run.max(1) == 0 {
+                out.push_str(&format!("  run {}:\n", index / per_run.max(1) + 1));
+            }
             let tools: Vec<&str> = outcome
                 .calls
                 .iter()
@@ -882,7 +1205,8 @@ fn cost(row: &Row) -> u64 {
     row.results
         .iter()
         .map(|(_, _, outcome)| outcome.tokens.0 + OUTPUT_WEIGHT * outcome.tokens.1)
-        .sum()
+        .sum::<u64>()
+        / row.runs.max(1) as u64
 }
 
 /// Every recorded passing run of the same endpoint, model and memory
@@ -985,10 +1309,10 @@ pub fn suggestions(rows: &[Row], history: &[String]) -> Vec<String> {
     for row in rows.iter().filter(|row| row.arm == Arm::Memory) {
         let name = &row.endpoint;
         let failed: Vec<&str> = row
-            .results
-            .iter()
-            .filter(|(_, passed, _)| !passed)
-            .map(|(scenario, _, _)| *scenario)
+            .tally()
+            .into_iter()
+            .filter(|(_, passed, runs, ..)| passed < runs)
+            .map(|(scenario, ..)| scenario)
             .collect();
         let errored = row
             .results
@@ -1100,9 +1424,9 @@ pub fn suggestions(rows: &[Row], history: &[String]) -> Vec<String> {
 /// the tools it used, and the tokens.
 pub fn record(rows: &[Row], date: &str) -> Vec<String> {
     rows.iter()
-        .map(|row| {
-            let scenarios: serde_json::Map<String, serde_json::Value> = row
-                .results
+        .flat_map(|row| row.run_results().map(move |results| (row, results)))
+        .map(|(row, results)| {
+            let scenarios: serde_json::Map<String, serde_json::Value> = results
                 .iter()
                 .map(|(name, passed, outcome)| {
                     let tools: Vec<&str> = outcome
@@ -1274,6 +1598,7 @@ pub fn run(
     endpoints: Vec<String>,
     settings: Vec<String>,
     baselines: bool,
+    runs: usize,
 ) -> i32 {
     let overrides = match Overrides::parse(&settings) {
         Ok(overrides) => overrides,
@@ -1286,7 +1611,7 @@ pub fn run(
         eprintln!("error: no config file (pass --config)");
         return 1;
     };
-    match evaluate(&config_path, &endpoints, &overrides, baselines) {
+    match evaluate(&config_path, &endpoints, &overrides, baselines, runs) {
         Ok(rows) => {
             publish("memory.jsonl", &rows, render, record);
             // What the human's reviews say about extraction (#49).
@@ -1364,6 +1689,96 @@ mod tests {
                 && advice[0].contains("extract_endpoint")
         );
         assert!(advice[1].starts_with("gertie:") && !advice[1].contains("extract_endpoint"));
+    }
+
+    /// #129: the read scenarios need memory. Their fixtures lint
+    /// clean, the answer is nowhere in the repo's own files, the
+    /// untouched fixture fails its scorer, and the memory alone holds
+    /// what passing takes.
+    #[test]
+    fn the_read_scenarios_fail_without_memory() {
+        let answers = [
+            ("haystack", "is 7"),
+            ("combine", "0007 is burned"),
+            ("only-memory", "pg-stg-3"),
+            ("replaced", "LOG_LEVEL is error"),
+        ];
+        for (name, answer) in answers {
+            let scenario = scenario(name);
+            let bare = tempfile::tempdir().unwrap();
+            lay_out(&scenario, bare.path(), Arm::None).unwrap();
+            let mut files = Vec::new();
+            let mut stack = vec![bare.path().to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    if entry.path().is_dir() {
+                        stack.push(entry.path());
+                    } else {
+                        files.push(std::fs::read_to_string(entry.path()).unwrap());
+                    }
+                }
+            }
+            assert!(
+                !files.iter().any(|text| text.contains(answer)),
+                "{name}: the repo gives the answer away"
+            );
+            assert!(
+                !(scenario.score)(&outcome(bare.path(), &[], "")),
+                "{name}: passes with no memory and no work"
+            );
+
+            let seeded = tempfile::tempdir().unwrap();
+            lay_out(&scenario, seeded.path(), Arm::Memory).unwrap();
+            let memory = outcome(seeded.path(), &[], "");
+            assert_eq!(memory.lint, 0, "{name}: the seeded memory lints clean");
+            assert!(
+                memory
+                    .entries
+                    .iter()
+                    .any(|entry| entry.text.contains(answer)),
+                "{name}: memory holds the answer"
+            );
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        lay_out(&scenario("haystack"), tmp.path(), Arm::Memory).unwrap();
+        let haystack = outcome(tmp.path(), &[], "");
+        assert!(haystack.entries.len() >= 280, "{}", haystack.entries.len());
+        let current: Vec<&str> = haystack
+            .live()
+            .filter(|entry| entry.text.contains("payments client's retry limit"))
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(current.len(), 1, "one current answer: {current:?}");
+    }
+
+    /// #129: with --runs, a row shows rates and per-run means, and the
+    /// record keeps one line per run.
+    #[test]
+    fn repeated_runs_report_rates_and_means() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ran = |passed: bool, tokens: u64| {
+            (
+                "heed",
+                passed,
+                Outcome::for_test(tmp.path(), Vec::new(), (tokens, tokens / 10)),
+            )
+        };
+        let row = Row {
+            endpoint: "m".into(),
+            model: "m".into(),
+            arm: Arm::Memory,
+            memory_writes: true,
+            tool_guidance: gertie_core::ToolGuidance::Standard,
+            trial: false,
+            results: vec![ran(true, 1000), ran(false, 3000), ran(true, 2000)],
+            runs: 3,
+        };
+        assert_eq!(row.tally(), vec![("heed", 2, 3, 2000.0, 200.0)]);
+        assert_eq!(cost(&row), 2000 + OUTPUT_WEIGHT * 200);
+        let table = render(std::slice::from_ref(&row), &[]);
+        assert!(table.contains("2/3"), "{table}");
+        assert!(table.contains("run 3:"), "{table}");
+        assert_eq!(record(&[row], "2026-12-04").len(), 3);
     }
 
     /// #47: the procedure fixtures lint clean, and score on the check.
@@ -1568,6 +1983,7 @@ mod tests {
             memory_writes,
             tool_guidance: guidance,
             trial,
+            runs: 1,
             results: results
                 .into_iter()
                 .map(|(name, passed, calls)| {
@@ -1746,7 +2162,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let rows = evaluate(&config, &[], &Overrides::default(), false).expect("the eval runs");
+        let rows = evaluate(&config, &[], &Overrides::default(), false, 1).expect("the eval runs");
         assert_eq!(rows.len(), 1);
         let supersede = rows[0]
             .results
@@ -1825,7 +2241,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let rows = evaluate(&config, &[], &Overrides::default(), true).expect("the eval runs");
+        let rows = evaluate(&config, &[], &Overrides::default(), true, 1).expect("the eval runs");
         let arms: Vec<Arm> = rows.iter().map(|row| row.arm).collect();
         assert_eq!(arms, vec![Arm::Memory, Arm::FilesOnly, Arm::None]);
         let supersede = |row: &Row| {
