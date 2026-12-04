@@ -186,6 +186,45 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
     }
 }
 
+/// A step in words for the work log (#141). A shell command reads as
+/// what it does: the model's `description` when it gave one, else
+/// Gertie's reading of the command ([`crate::shell_words`]); every
+/// other tool reads as [`action_label`]. Never for an approval: a
+/// command waiting on the human shows itself, not anyone's account of
+/// it.
+pub fn step_words(name: &str, arguments: &str, running: bool) -> String {
+    if name != "bash" {
+        return action_label(name, arguments, running);
+    }
+    let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    let field = |key: &str| {
+        args.get(key)
+            .and_then(|value| value.as_str())
+            .map(gertie_core::strip_invisible)
+            .unwrap_or_default()
+    };
+    let described = field("description");
+    let described = described.lines().next().unwrap_or_default().trim();
+    let words = if described.is_empty() {
+        crate::shell_words::describe(&field("command"), running)
+    } else {
+        let mut chars = described.trim_end_matches(['.', '…']).chars();
+        let mut text: String = chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars.by_ref().take(95)).collect())
+            .unwrap_or_default();
+        if chars.next().is_some() {
+            text.push('…');
+        }
+        Some(text)
+    };
+    match words {
+        Some(words) if running && !words.ends_with('…') => format!("{words}…"),
+        Some(words) => words,
+        None => action_label(name, arguments, running),
+    }
+}
+
 /// MCP tools arrive as `mcp_{server}_{tool}`; everything else is
 /// snake_case. Either way the card should read like words, not wiring.
 fn humanize_name(name: &str) -> String {
@@ -347,6 +386,35 @@ mod tests {
         // Arguments that haven't arrived (or don't parse) leave an empty
         // slot; the card should read as a plain verb, not a hole.
         assert_eq!(action_label("read_file", "", true), "Running read file…");
+        // The work log reads a command as what it does (#141).
+        assert_eq!(
+            step_words(
+                "bash",
+                r#"{"command": "cd /p && sed -n 1,9p src/a.rs"}"#,
+                false
+            ),
+            "Read lines 1\u{2013}9 of a.rs"
+        );
+        assert_eq!(
+            step_words(
+                "bash",
+                r#"{"command": "rm -rf x", "description": "tidy the scratch folder."}"#,
+                true
+            ),
+            "Tidy the scratch folder…"
+        );
+        assert_eq!(
+            step_words("bash", r#"{"command": "cd /p"}"#, false),
+            "Ran `cd /p`"
+        );
+        assert_eq!(
+            action_label(
+                "bash",
+                r#"{"command": "rm -rf x", "description": "tidy"}"#,
+                true
+            ),
+            "Running `rm -rf x`…"
+        );
         assert_eq!(action_label("bash", "not json", false), "Ran bash");
         assert_eq!(action_label("web_fetch", "{}", false), "Ran web fetch");
         // #108: nostr in words, by what the call does.

@@ -18,6 +18,7 @@ pub mod palette;
 pub mod selectable;
 pub mod settings;
 pub mod settings_edit;
+pub mod shell_words;
 pub mod tabs;
 pub mod tools_ui;
 pub mod worktree;

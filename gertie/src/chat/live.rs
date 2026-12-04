@@ -136,11 +136,15 @@ impl ChatView {
     /// The running turn's lines, oldest first (#101).
     /// A finished call's summary, worked out once: its result never
     /// changes, and the log redraws with every streamed word.
-    fn done_summary(&self, index: usize, name: &str, result: &str) -> String {
+    fn done_summary(&self, index: usize, kind: Kind, name: &str, result: &str) -> String {
         if let Some(summary) = self.done_summaries.borrow().get(&index) {
             return summary.clone();
         }
-        let summary = crate::tools_ui::result_summary(name, result);
+        let summary = if name == "bash" {
+            command_ending(kind, result)
+        } else {
+            crate::tools_ui::result_summary(name, result)
+        };
         self.done_summaries
             .borrow_mut()
             .insert(index, summary.clone());
@@ -169,7 +173,7 @@ impl ChatView {
                 });
                 group
                     .labels
-                    .push(step_label(&call.name, &call.arguments, running));
+                    .push(step_label(&call.name, &call.arguments, running, false));
                 if call.name == "read_file" {
                     group.reads += 1;
                     group.files.push(
@@ -193,7 +197,7 @@ impl ChatView {
                 ToolStatus::Pending(_) => Ending::Waiting,
                 ToolStatus::Running => Ending::Running,
                 ToolStatus::Done(result) if crate::tools_ui::result_failed(result) => {
-                    Ending::Failed(self.done_summary(item.index, &call.name, result))
+                    Ending::Failed(self.done_summary(item.index, item.kind, &call.name, result))
                 }
                 // An edit says how much it changed, the same counts its
                 // card's diff has.
@@ -203,7 +207,7 @@ impl ChatView {
                         .unwrap_or_default(),
                 ),
                 ToolStatus::Done(result) => {
-                    Ending::Done(self.done_summary(item.index, &call.name, result))
+                    Ending::Done(self.done_summary(item.index, item.kind, &call.name, result))
                 }
             };
             lines.push(LiveLine {
@@ -214,6 +218,7 @@ impl ChatView {
                     &call.name,
                     &call.arguments,
                     !matches!(status, ToolStatus::Done(_)),
+                    pending,
                 ),
                 ending,
             });
@@ -317,7 +322,8 @@ impl ChatView {
     /// The now line's words: the one thing happening, by precedence.
     pub(crate) fn now_text(&self, view: &WorkView) -> String {
         let span = &self.turns[view.start..view.end];
-        let label = |call: &ToolCall, live: bool| step_label(&call.name, &call.arguments, live);
+        let label =
+            |call: &ToolCall, live: bool| step_label(&call.name, &call.arguments, live, false);
         if let Some(call) = span.iter().rev().find_map(|turn| match turn {
             Turn::Tool {
                 call,
@@ -326,7 +332,11 @@ impl ChatView {
             } => Some(call),
             _ => None,
         }) {
-            return format!("Waiting on you: {}", label(call, true));
+            // An approval names the command itself, never words about it.
+            return format!(
+                "Waiting on you: {}",
+                step_label(&call.name, &call.arguments, true, true)
+            );
         }
         if let Some(call) = span.iter().rev().find_map(|turn| match turn {
             Turn::Tool {
@@ -850,16 +860,69 @@ impl ChatView {
     }
 }
 
+/// How a command went, in words (#141): a check's counts, a short
+/// one-line answer as it is, else how much it printed. The first line
+/// of a long output said little and often looked like noise.
+fn command_ending(kind: Kind, result: &str) -> String {
+    let failed = crate::tools_ui::result_failed(result);
+    if kind == Kind::Check
+        && let Some((passed, failures)) = super::panes::test_counts(result)
+    {
+        if failures > 0 {
+            return format!("{failures} of {} tests", passed + failures);
+        }
+        if !failed {
+            return format!("{passed} passed");
+        }
+    }
+    if failed {
+        return crate::tools_ui::result_summary("bash", result);
+    }
+    let lines: Vec<&str> = result
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    match lines.as_slice() {
+        [] | ["(no output)"] => "no output".into(),
+        [only] if only.chars().count() <= 60 => only.to_string(),
+        _ if kind == Kind::Check => "passed".into(),
+        more => format!("{} lines of output", more.len()),
+    }
+}
+
 /// What a call being written will do, before it has run.
 fn writing_doing(call: &Writing) -> String {
     call.doing()
 }
 
 /// A step in words: present tense until it's done. The line's ending
-/// shows the state, so no trailing ellipsis.
-fn step_label(name: &str, arguments: &str, live: bool) -> String {
-    crate::tools_ui::action_label(name, arguments, live)
-        .replace('`', "")
-        .trim_end_matches('…')
-        .to_string()
+/// shows the state, so no trailing ellipsis. A command reads as what
+/// it does (#141), except while it waits on the human: then the line
+/// names the command itself.
+fn step_label(name: &str, arguments: &str, live: bool, waiting: bool) -> String {
+    if waiting {
+        crate::tools_ui::action_label(name, arguments, live)
+    } else {
+        crate::tools_ui::step_words(name, arguments, live)
+    }
+    .replace('`', "")
+    .trim_end_matches('…')
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, command_ending};
+
+    /// #141: an ending says how a command went, not its first line.
+    #[test]
+    fn a_command_ends_in_how_it_went() {
+        assert_eq!(command_ending(Kind::Run, "(no output)"), "no output");
+        assert_eq!(command_ending(Kind::Run, "main\n"), "main");
+        let long = "2026-12-04 turn started\nmore\nand more\n";
+        assert_eq!(command_ending(Kind::Run, long), "3 lines of output");
+        let tests = "running 3 tests\ntest result: ok. 98 passed; 0 failed; 0 ignored\n";
+        assert_eq!(command_ending(Kind::Check, tests), "98 passed");
+    }
 }

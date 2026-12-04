@@ -538,7 +538,7 @@ impl ChatView {
     }
 
     pub(crate) fn on_tool_started(&mut self, call: ToolCall, cx: &mut Context<Self>) {
-        self.set_activity(crate::tools_ui::action_label(
+        self.set_activity(crate::tools_ui::step_words(
             &call.name,
             &call.arguments,
             true,
@@ -668,7 +668,7 @@ impl ChatView {
         // to when it misses. The row holds the done label while the
         // model chews on the result; the model's narration, when it
         // comes, lives in the transcript where prose belongs.
-        self.set_activity(crate::tools_ui::action_label(name, arguments, false));
+        self.set_activity(crate::tools_ui::step_words(name, arguments, false));
         if name.starts_with("agent_") {
             // The worker's run is over: its steps leave the progress
             // map, the line belongs to the leader again.
@@ -1125,7 +1125,7 @@ impl Writing {
     /// then, never the tool's name.
     pub fn doing(&self) -> String {
         if self.detail.is_some() {
-            return crate::tools_ui::action_label(&self.name, &self.arguments(), true)
+            return crate::tools_ui::step_words(&self.name, &self.arguments(), true)
                 .replace('`', "")
                 .trim_end_matches('…')
                 .to_string();
@@ -1192,11 +1192,8 @@ mod writing_tests {
             "Preparing the next step"
         );
         let command = writing("bash", Some(("command", "cargo test")));
-        assert!(
-            command.doing().contains("cargo test"),
-            "{}",
-            command.doing()
-        );
+        // A command reads as what it does (#141).
+        assert_eq!(command.doing(), "Running the tests");
         assert!(!command.doing().contains("bash"), "{}", command.doing());
         let edit = writing("edit_file", Some(("path", "src/chat.rs")));
         assert_eq!(edit.path(), Some("src/chat.rs"));
