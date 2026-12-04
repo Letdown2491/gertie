@@ -650,7 +650,7 @@ impl MemoryStore {
             if evidence.iter().any(|known| known.path == relative) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(root.join(&relative)) else {
+            let Some(bytes) = read_cited(&root, &relative) else {
                 continue;
             };
             evidence.push(Evidence {
@@ -678,7 +678,7 @@ impl MemoryStore {
             .evidence
             .iter()
             .filter(|cited| {
-                std::fs::read(root.join(&cited.path))
+                read_cited(&root, &cited.path)
                     .map(|bytes| blob_hash(&bytes) != cited.hash)
                     .unwrap_or(true)
             })
@@ -710,9 +710,8 @@ impl MemoryStore {
         let mut refreshed = Vec::new();
         let mut evidence = entry.evidence.clone();
         for cited in &mut evidence {
-            let bytes = match std::fs::read(root.join(&cited.path)) {
-                Ok(bytes) => bytes,
-                Err(_) => continue, // gone is still stale; keep the flag
+            let Some(bytes) = read_cited(&root, &cited.path) else {
+                continue; // gone is still stale; keep the flag
             };
             let hash = blob_hash(&bytes);
             if hash != cited.hash {
@@ -756,9 +755,8 @@ impl MemoryStore {
             if !paths.contains(&cited.path) {
                 continue;
             }
-            let bytes = match std::fs::read(root.join(&cited.path)) {
-                Ok(bytes) => bytes,
-                Err(_) => continue, // gone is still stale; keep the flag
+            let Some(bytes) = read_cited(&root, &cited.path) else {
+                continue; // gone is still stale; keep the flag
             };
             let hash = blob_hash(&bytes);
             if hash != cited.hash {
@@ -1543,6 +1541,17 @@ impl MemoryStore {
         if days == 0 {
             return false;
         }
+        // A stamp the disk refused still counts in this process: a
+        // read-only memory folder must not mean a dream every idle
+        // minute (2.2.0 audit).
+        if let Some(at) = DREAMED
+            .lock()
+            .ok()
+            .and_then(|dreamed| dreamed.get(&self.dream_key()).copied())
+            && at.elapsed().as_secs() < days * 86_400
+        {
+            return false;
+        }
         std::fs::metadata(self.dream_stamp())
             .and_then(|meta| meta.modified())
             .map(|modified| {
@@ -1555,6 +1564,9 @@ impl MemoryStore {
 
     /// A dream ran: the cadence restarts from now.
     pub fn stamp_dream(&self) {
+        if let Ok(mut dreamed) = DREAMED.lock() {
+            dreamed.insert(self.dream_key(), std::time::Instant::now());
+        }
         let stamp = self.dream_stamp();
         if let Some(dir) = stamp.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -1578,6 +1590,21 @@ impl MemoryStore {
             use std::io::Write;
             let _ = handle.write_all(text.as_bytes());
         }
+    }
+
+    /// Claims this project's dream for the life of the guard: two
+    /// chats idle in one project start one dream, not two cards of the
+    /// same suggestions (2.2.0 audit). `None` while another runs.
+    pub fn claim_dream(&self) -> Option<DreamClaim> {
+        let key = self.dream_key();
+        let inserted = DREAMING.lock().ok()?.insert(key.clone());
+        // The lock is released before a claim exists: a claim dropped
+        // while it was held would deadlock in its own Drop.
+        inserted.then_some(DreamClaim { key })
+    }
+
+    fn dream_key(&self) -> String {
+        self.root(Tier::Project).to_string_lossy().into_owned()
     }
 
     fn dream_stamp(&self) -> PathBuf {
@@ -1622,6 +1649,15 @@ impl MemoryStore {
         hours: i64,
         current: Option<i64>,
     ) -> rusqlite::Result<Vec<PendingProposal>> {
+        // Shown once and left unanswered for a month: let go (2.2.0
+        // audit), so the inbox doesn't grow for good.
+        self.store.with_connection(|connection| {
+            connection.execute(
+                "DELETE FROM memory_pending WHERE surfaced = 1 \
+                 AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')",
+                [],
+            )
+        })?;
         type Row = (String, i64, String, bool, String, String);
         let rows = self
             .store
@@ -3335,6 +3371,24 @@ fn parse_evidence(list: &str) -> Option<Vec<Evidence>> {
 /// absolute-inside, no escape (symlinks resolved), a regular file.
 /// A path holding the list separator, or a bracket, could not round
 /// trip through the line, so it is refused.
+/// Largest cited file Gertie reads, to hash it or show it.
+const CITED_CAP: u64 = 10 * 1024 * 1024;
+
+/// A cited file's bytes, read only when its path resolves inside the
+/// workspace to a regular file under [`CITED_CAP`]. A memory file is
+/// plain text a cloned repo can ship, so its paths are untrusted: a
+/// citation of `../../.ssh/id_rsa`, `/etc/passwd` or `/dev/zero` is
+/// read as missing, never followed (2.2.0 audit).
+pub fn read_cited(root: &Path, path: &str) -> Option<Vec<u8>> {
+    let root = root.canonicalize().ok()?;
+    let relative = resolve_evidence(&root, path)?;
+    let file = root.join(relative);
+    if std::fs::metadata(&file).ok()?.len() > CITED_CAP {
+        return None;
+    }
+    std::fs::read(file).ok()
+}
+
 fn resolve_evidence(root: &Path, path: &str) -> Option<String> {
     let path = path.trim();
     if path.is_empty() || path.contains(", ") || path.contains(']') || path.contains('[') {
@@ -3485,6 +3539,29 @@ where
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     std::fs::write(&path, out).map_err(io_error)
+}
+
+/// Projects whose dream is running in this process.
+static DREAMING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// When each project last dreamed in this process.
+static DREAMED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A running dream's hold on its project; dropping it (the dream
+/// finished, or a new turn cancelled it) frees the project.
+pub struct DreamClaim {
+    key: String,
+}
+
+impl Drop for DreamClaim {
+    fn drop(&mut self) {
+        if let Ok(mut running) = DREAMING.lock() {
+            running.remove(&self.key);
+        }
+    }
 }
 
 /// Takes the entry `id`'s line out of `path` (#124: undoing an
@@ -3676,6 +3753,49 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2.2.0 audit: one dream per project at a time, and a stamp the
+    /// disk refused still holds for this process.
+    #[test]
+    fn a_project_dreams_once_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, _store) = store_with_roots(&tmp);
+        let first = memory.claim_dream().expect("free");
+        assert!(memory.claim_dream().is_none(), "already dreaming");
+        drop(first);
+        assert!(memory.claim_dream().is_some(), "freed when dropped");
+        assert!(memory.dream_due(7));
+        memory.stamp_dream();
+        std::fs::remove_file(memory.dream_stamp()).unwrap();
+        assert!(!memory.dream_due(7), "the process remembers");
+    }
+
+    /// 2.2.0 audit: a memory file is untrusted, so its citations are
+    /// read only inside the workspace and only as regular files.
+    #[test]
+    fn a_citation_outside_the_workspace_reads_as_missing() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "key").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("link")).unwrap();
+        assert_eq!(
+            read_cited(root, "src/a.rs").as_deref(),
+            Some(&b"fn a() {}"[..])
+        );
+        let secret = outside.path().join("secret");
+        for hostile in [
+            secret.to_str().unwrap(),
+            "../../../../../../etc/passwd",
+            "link",
+            "/dev/zero",
+            "src",
+        ] {
+            assert_eq!(read_cited(root, hostile), None, "{hostile}");
+        }
+    }
 
     fn store_with_roots(tmp: &tempfile::TempDir) -> (MemoryStore, Arc<crate::SessionStore>) {
         let store = Arc::new(crate::SessionStore::open(std::path::Path::new(":memory:")).unwrap());

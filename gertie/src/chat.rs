@@ -893,6 +893,9 @@ pub struct ChatView {
     /// A finished call's one-line result summary, by row: the work log
     /// redraws every frame, and a summary reads the whole result.
     done_summaries: std::cell::RefCell<std::collections::HashMap<usize, String>>,
+    /// A step's words in the work log (#141), by row and state: reading
+    /// a command into words parses it, and the log redraws every frame.
+    step_labels: std::cell::RefCell<std::collections::HashMap<(usize, bool, bool), String>>,
     /// Each turn's files changed and read, by its first row, with the
     /// span's end and finished calls it was folded at: the fold reads
     /// every result and checks every path on disk, once per change.
@@ -1359,6 +1362,7 @@ impl ChatView {
             status_collapsed: false,
             call_kinds: Default::default(),
             done_summaries: Default::default(),
+            step_labels: Default::default(),
             touch_counts: Default::default(),
             work_open: false,
             scroll_to_call: None,
@@ -2129,6 +2133,7 @@ impl ChatView {
         self.change_spans.borrow_mut().clear();
         self.call_kinds.borrow_mut().clear();
         self.done_summaries.borrow_mut().clear();
+        self.step_labels.borrow_mut().clear();
         self.touch_counts.borrow_mut().clear();
     }
 
@@ -3601,8 +3606,12 @@ impl ChatView {
         if !store.dream_due(days) {
             return None;
         }
+        // Held for the dream's life: another chat in this project
+        // doesn't start a second one meanwhile.
+        let claim = store.claim_dream()?;
         let proposer = provider.label().unwrap_or_else(|| "unknown".into());
         Some(cx.spawn(async move |this, cx| {
+            let _claim = claim;
             let scan = store.clone();
             let (groups, entries) = cx
                 .background_executor()
@@ -3794,7 +3803,9 @@ impl ChatView {
         let call = gertie_core::ToolCall {
             id: format!("memory-proposal-{}", proposal.digest_hash),
             name: "memory_proposal".into(),
-            arguments: format!("{{\"{header}\": {summary:?}}}"),
+            // JSON, not Rust's Debug: Debug writes `\u{200b}`, which
+            // JSON can't read, and the card lost its text (2.2.0 audit).
+            arguments: serde_json::json!({ header: summary }).to_string(),
         };
         let (id, _answer) =
             self.broker
@@ -4097,7 +4108,9 @@ impl ChatView {
         let call = gertie_core::ToolCall {
             id: format!("memory-proposal-{}", proposal.digest_hash),
             name: "memory_proposal".into(),
-            arguments: format!("{{\"{header}\": {summary:?}}}"),
+            // JSON, not Rust's Debug: Debug writes `\u{200b}`, which
+            // JSON can't read, and the card lost its text (2.2.0 audit).
+            arguments: serde_json::json!({ header: summary }).to_string(),
         };
         // The card is an ask on the shared broker: the same approve/
         // deny UI, the same card lifecycle, and the answer routes back

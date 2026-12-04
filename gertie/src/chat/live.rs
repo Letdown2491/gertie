@@ -151,6 +151,18 @@ impl ChatView {
         summary
     }
 
+    /// [`step_label`] for the call on row `index`, worked out once per
+    /// state: a command's words come from parsing it.
+    fn step_label_at(&self, index: usize, call: &ToolCall, live: bool, waiting: bool) -> String {
+        let key = (index, live, waiting);
+        if let Some(label) = self.step_labels.borrow().get(&key) {
+            return label.clone();
+        }
+        let label = step_label(&call.name, &call.arguments, live, waiting);
+        self.step_labels.borrow_mut().insert(key, label.clone());
+        label
+    }
+
     pub(crate) fn live_lines(&self, view: &WorkView) -> Vec<LiveLine> {
         let mut lines: Vec<LiveLine> = Vec::new();
         let mut looking: Option<Looking> = None;
@@ -173,7 +185,7 @@ impl ChatView {
                 });
                 group
                     .labels
-                    .push(step_label(&call.name, &call.arguments, running, false));
+                    .push(self.step_label_at(item.index, call, running, false));
                 if call.name == "read_file" {
                     group.reads += 1;
                     group.files.push(
@@ -214,9 +226,9 @@ impl ChatView {
                 key: format!("step-{}", item.index),
                 number: item.number,
                 index: Some(item.index),
-                label: step_label(
-                    &call.name,
-                    &call.arguments,
+                label: self.step_label_at(
+                    item.index,
+                    call,
                     !matches!(status, ToolStatus::Done(_)),
                     pending,
                 ),
