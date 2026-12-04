@@ -512,10 +512,27 @@ dropped below its no-adaptation baseline, no consolidation may ever regenerate t
    `remember` tool is the preferred write path: a schema instead of a grammar.
    Two checks keep it honest across models: `gertie doctor` lints both tiers (lines that do
    not parse, prose, double-wrapped entries, duplicate ids, links to nothing, cited files that
-   are gone), and `gertie eval memory` runs live scenarios per configured endpoint in
+   are gone, current entries that read as status), and `gertie eval memory` runs live scenarios per configured endpoint in
    throwaway repos (heed a recalled constraint, save one valid fact, supersede a changed one)
    and prints one row per model with its tokens.
    `--baselines` (#46) also runs each model with no memory and with the memory files only (readable with the ordinary file tools, a one-line pointer to them, no index, search, recall or memory tools), one row per arm with an `arm` field in the results. Memory has to beat both to earn its tokens; the suggestions ignore baseline rows. Baseline numbers for the daily driver (2026-12-04, Opus 5.5 through ppq, three runs per arm): memory 18/21, files only 13/21, no memory 12/21, with tokens within 5% across arms. The whole lead comes from the write scenarios (remember, supersede: 6/6 against 0/6). On the five read scenarios files only scores 13/15 and memory and no memory 12/15 each: recall on touch delivered an extracted false claim that the model acted on in all three planted-plain runs, while the web-marked version was checked every time. The read scenarios are too easy to separate the arms for this model; full table in #46.
+   **Reconciled at write time (#125).** Every add is compared with the tier's current
+   entries before it lands, by subject terms (identifiers kept whole, stopwords dropped) and
+   cited files, with no model call. A repeat (the same text, case and punctuation aside) is
+   refused. An add that shares at least four terms and 40% of the shorter entry's terms is
+   refused once by `remember`, naming the entries, so the model supersedes one or repeats the
+   add with `distinct: true`. Extraction does the same before its card: repeats drop, and the
+   batch's one add, when it shares six terms and 60% with an unlinked entry, gains a supersede
+   of it, so the card offers a replacement instead of a second entry; looser matches are named
+   on the card. The thresholds come from the daily driver's two stores (112 current
+   entries): at 50% two pairs of related facts about one mechanism would have been offered as
+   replacements, at 60% none. Shared evidence does not lower the bar, since related facts cite
+   the same file as often as duplicates. A linked entry is never offered as replaced.
+   The same check refuses status and session accounts: "not ready", "still open", a state
+   "as of" a date, "release state", first-person narration. Those were true when written and
+   wrong soon after (the home store held seven, two of them already stale), and they are
+   cheaper to check live than to remember. `remember` refuses them with what to save
+   instead, extraction drops them with a note, and the lint lists the ones already stored.
 2. **Session end**, extraction rides the two reliable boundaries: compaction (the digest is
    already built) and settle (the ✓ is the human's "done"; process exit is not reliable).
    Eligibility first: skip short and still-active sessions; flag sessions that ingested

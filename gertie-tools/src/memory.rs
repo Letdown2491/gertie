@@ -285,6 +285,10 @@ struct RememberArgs {
     to: Option<String>,
     #[serde(default)]
     relation: Option<String>,
+    /// add: the caller checked the entries it resembles and this is a
+    /// different fact (#125).
+    #[serde(default)]
+    distinct: bool,
 }
 
 impl Tool for Remember {
@@ -304,7 +308,10 @@ impl Tool for Remember {
          `text` or the replacing id as `by`; never rewrite a fact into a different one); \
          update (fix wording only, same fact); archive (no longer true, nothing replaces \
          it); link (relate two entries). Search memory first so you do not add a \
-         duplicate. Memory is recall, not policy: rules belong in AGENTS.md."
+         duplicate; an add that resembles a current entry is refused with the entry, so \
+         you can supersede it or confirm the fact is distinct. Never save status that \
+         goes stale (what is released, ready, open or pending, a state as of a date): \
+         check it live instead. Memory is recall, not policy: rules belong in AGENTS.md."
             .into()
     }
 
@@ -328,6 +335,8 @@ impl Tool for Remember {
                 "relation": {"type": "string",
                              "enum": gertie_core::memory::RELATIONS,
                              "description": "link: how id relates to `to`"},
+                "distinct": {"type": "boolean",
+                             "description": "add: set after a refusal named a similar entry, when this is a different fact"},
                 "tier": {"type": "string", "enum": ["project", "global"],
                          "description": "add: project (this repo, the default) or global (about the user, all projects)"}
             },
@@ -511,6 +520,7 @@ fn remember_action(
             let file = topic(args.file.as_deref().ok_or_else(|| {
                 "remember: add needs `file`, a topic file like gotchas.md".to_string()
             })?);
+            reconcile_add(&entries, tier, &text, &args.evidence, args.distinct)?;
             if tier == Tier::Global {
                 gertie_core::memory::add_global(store, &file, &text, None)
                     .map_err(|error| format!("remember: {error}"))?;
@@ -541,6 +551,9 @@ fn remember_action(
                 return Ok(format!("superseded {id} by {by}{}", flagged_words(&report)));
             }
             let text = one_line("text")?;
+            if let Some(shape) = gertie_core::memory_reconcile::check_shape(&text) {
+                return Err(format!("remember: not saved: {}", shape.advice()));
+            }
             let file = args.file.as_deref().map(topic).unwrap_or_else(|| {
                 entries
                     .iter()
@@ -611,6 +624,45 @@ fn remember_action(
             "remember: unknown action {other:?}; one of add, supersede, update, archive, link"
         )),
     }
+}
+
+/// The write-time check on an add (#125): status and session accounts
+/// are refused with what to save instead; a repeat of a current entry
+/// is refused outright; an add that resembles one is refused once with
+/// the entry named, so the model either supersedes it or says the fact
+/// is distinct.
+fn reconcile_add(
+    entries: &[gertie_core::MemoryEntry],
+    tier: Tier,
+    text: &str,
+    evidence: &[String],
+    distinct: bool,
+) -> Result<(), String> {
+    use gertie_core::memory_reconcile::{check_shape, similar};
+    if let Some(shape) = check_shape(text) {
+        return Err(format!("remember: not saved: {}", shape.advice()));
+    }
+    let found = similar(entries, tier.prefix(), text, evidence);
+    if let Some(duplicate) = found.iter().find(|found| found.duplicate) {
+        return Err(format!(
+            "remember: not saved: {} already says this: \"{}\"",
+            duplicate.id, duplicate.text
+        ));
+    }
+    if distinct || found.is_empty() {
+        return Ok(());
+    }
+    let listed = found
+        .iter()
+        .take(3)
+        .map(|found| format!("{}: \"{}\"", found.id, found.text))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(format!(
+        "remember: not saved yet, it resembles {listed}. If it replaces one, call \
+         remember with action supersede, that id, and the new text; if it is a different \
+         fact, call add again with distinct: true"
+    ))
 }
 
 /// view: a root or directory lists its `.md` files (one line each,
@@ -1851,6 +1903,61 @@ mod tests {
         store.sync().unwrap();
         let tool = Remember::new(store.clone());
         (tmp, store, tool)
+    }
+
+    /// #125: an add is reconciled before it lands. A repeat and a
+    /// snapshot are refused with the reason; a resemblance is refused
+    /// once with the entry named, then accepted as distinct.
+    #[test]
+    fn remember_add_reconciles_against_current_entries() {
+        let (_tmp, store, tool) = seeded(
+            "- [p1] helpful=0 harmful=0 the host has no C linker: every build, test and clippy \
+             check runs through ./scripts/build.sh in the podman container [source: added: 2026-11-01]\n",
+        );
+        let repeat = remember(
+            &tool,
+            json!({"action": "add", "file": "gotchas", "text": "The host has no C linker; every build, test and clippy check runs through ./scripts/build.sh in the podman container."}),
+        )
+        .unwrap_err();
+        assert!(repeat.contains("p1 already says this"), "{repeat}");
+
+        let close = "the host is atomic with no linker: build, test and clippy run through \
+                     ./scripts/build.sh in the podman container";
+        let resembles = remember(
+            &tool,
+            json!({"action": "add", "file": "gotchas", "text": close}),
+        )
+        .unwrap_err();
+        assert!(
+            resembles.contains("resembles p1")
+                && resembles.contains("supersede")
+                && resembles.contains("distinct: true"),
+            "{resembles}"
+        );
+        assert_eq!(store.scan().len(), 1, "nothing landed yet");
+        remember(
+            &tool,
+            json!({"action": "add", "file": "gotchas", "text": close, "distinct": true}),
+        )
+        .unwrap();
+        assert_eq!(store.scan().len(), 2);
+
+        let status = remember(
+            &tool,
+            json!({"action": "add", "file": "decisions", "text": "kumaOS 45.10.0 is not ready to release"}),
+        )
+        .unwrap_err();
+        assert!(
+            status.contains("status") && status.contains("check live"),
+            "{status}"
+        );
+        let story = remember(
+            &tool,
+            json!({"action": "supersede", "id": "p1", "text": "in this session the build went through the container"}),
+        )
+        .unwrap_err();
+        assert!(story.contains("account of a session"), "{story}");
+        assert_eq!(store.scan().len(), 2);
     }
 
     #[test]

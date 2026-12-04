@@ -1792,6 +1792,7 @@ impl ChatView {
         let proposal = gertie_core::memory_extract::Proposal {
             ops,
             unsupported: Vec::new(),
+            notes: Vec::new(),
             proposer: "test".into(),
             flagged: false,
             digest_hash: format!("test-{}", self.turns.len()),
@@ -3355,9 +3356,15 @@ impl ChatView {
                             gertie_core::memory_extract::check_support(proposed, &digest);
                         // Only files the session touched count as evidence.
                         gertie_core::memory_extract::restrict_evidence(&mut ops, &touched);
+                        // Reconciled against what memory already holds
+                        // (#125): repeats and status dropped, a close
+                        // match offered as a replacement.
+                        let (ops, notes) =
+                            gertie_core::memory_reconcile::reconcile_ops(ops, &store.scan());
                         Ok(Some(gertie_core::memory_extract::Proposal {
                             ops,
                             unsupported,
+                            notes,
                             proposer: proposer.clone(),
                             flagged,
                             digest_hash: digest_hash.clone(),
@@ -3458,6 +3465,7 @@ impl ChatView {
                     .collect(),
             }],
             unsupported: Vec::new(),
+            notes: Vec::new(),
             proposer: "gertie".into(),
             flagged: false,
             digest_hash,
@@ -3543,6 +3551,14 @@ impl ChatView {
             .join("\n");
         // Dropped claims (#48) show under the ops, so a reviewer sees
         // what the extraction tried and why it isn't on offer.
+        let summary = if proposal.notes.is_empty() {
+            summary
+        } else {
+            format!(
+                "{summary}\n\nchecked against memory:\n{}",
+                proposal.notes.join("\n")
+            )
+        };
         let summary = if proposal.unsupported.is_empty() {
             summary
         } else {
