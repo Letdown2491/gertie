@@ -625,30 +625,9 @@ impl Bootstrap {
         // global tier stays shared.
         let memory_global = global_memory.unwrap_or_else(memory_global_root);
         let memory = open_memory(&workspace_root, memory_global.clone(), store.clone());
-        // Dreaming rides the same sweep: idle-gated, opt-in, and only
-        // when memory is on. The changelog lands in the tier's dreams/.
-        if config.memory_enabled() && config.memory_dream_days() > 0 {
-            // The idle clock: dream_days is a *cadence*, not a
-            // boot-time constant. The stamp lives beside the
-            // changelogs it gates; its absence (first run) dreams
-            // immediately, which is also the migration path for
-            // stores that predate the clock.
-            let tier = workspace_root.join(".gertie/memory");
-            let stamp = tier.join("dreams/.last-dream");
-            let due = std::fs::metadata(&stamp)
-                .and_then(|meta| meta.modified())
-                .map(|modified| {
-                    modified
-                        .elapsed()
-                        .is_ok_and(|age| age.as_secs() >= config.memory_dream_days() * 86_400)
-                })
-                .unwrap_or(true);
-            if due && let Some(changelog) = dream(&memory, &tier) {
-                eprintln!("{changelog}");
-                let _ = std::fs::create_dir_all(stamp.parent().unwrap());
-                let _ = std::fs::write(&stamp, b"");
-            }
-        }
+        // Dreaming (#126) no longer rides this sweep: it runs in the
+        // chat's quiet time after a turn, so its model calls never
+        // compete with the first one.
         mark("memory");
         let memory_index = render_memory_index(&memory);
         let memory_extract_provider: Option<Arc<dyn gertie_core::Provider>> = config
@@ -1320,102 +1299,6 @@ fn worker_backend(
         }
         None => Ok((leader_provider.clone(), leader_endpoint.context_window)),
     }
-}
-
-/// Dreaming (M6 PR 6): the consolidation pass that keeps memory from
-/// rotting. No model call: duplicates and near-duplicates are a text
-/// problem (normalized prefix comparison), not a reasoning one. Runs
-/// only from the startup sweep, never mid-session (the frozen-index
-/// discipline means mid-session rewrites of the store would desync
-/// every open session's view). Delta ops only, by construction: the
-/// merge archives the loser, nothing deletes.
-fn dream(store: &gertie_core::MemoryStore, project_root: &std::path::Path) -> Option<String> {
-    let mut ops: Vec<gertie_core::Op> = Vec::new();
-    let entries = store.scan();
-    // Near-duplicate pass: two valid entries in the same file whose
-    // normalized text (lowercased, non-alphanumeric stripped, first
-    // 48 chars) agree. The older id survives (stable ids in links);
-    // the merged text is the newer entry's (later knowledge wins).
-    let mut normalized: std::collections::HashMap<String, &gertie_core::MemoryEntry> =
-        std::collections::HashMap::new();
-    for entry in &entries {
-        if entry.valid_until.is_some() {
-            continue;
-        }
-        let key: String = entry
-            .text
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .take(48)
-            .collect();
-        if key.is_empty() {
-            continue;
-        }
-        match normalized.get(&key) {
-            Some(existing) => {
-                // Same tier only (cross-tier merges are human edits);
-                // the entry later in the scan is newer knowledge.
-                if existing.id.chars().last() == entry.id.chars().last()
-                    && existing.file == entry.file
-                {
-                    ops.push(gertie_core::Op::Merge {
-                        keep: existing.id.clone(),
-                        drop: entry.id.clone(),
-                        text: entry.text.clone(),
-                    });
-                }
-            }
-            None => {
-                normalized.insert(key, entry);
-            }
-        }
-    }
-    // Counter-dead pass: harmful outweighs helpful by 2+ and the entry
-    // has any votes at all. Retirement is counter-driven, never
-    // time-decay (no decay schedule has survived validation anywhere).
-    for entry in &entries {
-        if entry.valid_until.is_some() {
-            continue;
-        }
-        let votes = entry.helpful + entry.harmful;
-        if votes >= 2 && entry.harmful >= entry.helpful + 2 {
-            ops.push(gertie_core::Op::Archive {
-                id: entry.id.clone(),
-            });
-        }
-    }
-    if ops.is_empty() {
-        return None;
-    }
-    let report = store.apply(&ops, 4096).ok()?;
-    if report.applied.is_empty() {
-        return None;
-    }
-    // The changelog: one markdown file per dream in the project tier's
-    // dreams/ directory, the audit surface the card cites.
-    let date = store.today().ok()?;
-    let dir = project_root.join("dreams");
-    let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join(format!("dream-{date}.md"));
-    let entry_text = format!(
-        "## dream {date}\n\n{}\n",
-        report
-            .applied
-            .iter()
-            .map(|line| format!("- {line}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    if let Ok(mut handle) = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&file)
-    {
-        use std::io::Write;
-        let _ = handle.write_all(entry_text.as_bytes());
-    }
-    Some(format!("memory dream: {} ops", report.applied.len()))
 }
 
 /// The voice block: always on, part of every request. This is what

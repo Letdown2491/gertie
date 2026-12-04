@@ -1755,9 +1755,9 @@ impl Render for SettingsPanelView {
                             .small()
                             .checked(self.memory_enabled && self.memory_dream_days > 0)
                             .tooltip(concat!(
-                                "Startup pass that merges duplicate entries and archives",
-                                " counter-dead ones. A changelog lands in",
-                                " .gertie/memory/dreams/. Applies on restart."
+                                "Looks over overlapping, flagged and unused memories in a",
+                                " quiet moment and suggests merges and retirements on one",
+                                " card. A changelog lands in .gertie/memory/dreams/."
                             ))
                             .on_click(move |checked, _, cx| {
                                 if let Some(panel) = panel.upgrade() {

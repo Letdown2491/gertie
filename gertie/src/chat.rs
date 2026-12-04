@@ -1830,6 +1830,8 @@ impl ChatView {
             flagged: false,
             digest_hash: format!("test-{}", self.turns.len()),
             trigger: "settle",
+            keeps: Vec::new(),
+            spends: Vec::new(),
         };
         let session = self.session_id.unwrap_or(SessionId(0));
         self.memory_card(proposal, store, session, cx);
@@ -1854,9 +1856,24 @@ impl ChatView {
             flagged: false,
             digest_hash: format!("turn-test-{}", self.turns.len()),
             trigger: "turn",
+            keeps: Vec::new(),
+            spends: Vec::new(),
         };
         let session = self.session_id.unwrap_or(SessionId(0));
         self.offer_proposal_at(proposal, store, session, tier, cx);
+    }
+
+    /// A dream against `provider` (#126), for tests: the cadence is
+    /// given, not read from the user's config.
+    pub fn dream_for_test(
+        &mut self,
+        provider: Arc<dyn gertie_core::Provider>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Task<()>> {
+        self.memory_extract_provider = Some(provider);
+        self.memory_enabled = true;
+        let session = self.session_id.unwrap_or(SessionId(0));
+        self.maybe_dream(session, 7, cx)
     }
 
     /// Ages the status clocks, for tests, quiet's threshold is real
@@ -3446,6 +3463,7 @@ impl ChatView {
                             flagged,
                             digest_hash: digest_hash.clone(),
                             trigger,
+                            ..Default::default()
                         }))
                     }
                     Err(error) => Err(error),
@@ -3544,7 +3562,137 @@ impl ChatView {
             if let Some(pass) = pass {
                 pass.await;
             }
+            // Then, when its cadence is up, a dream (#126), in the same
+            // quiet time and dropped by the same new turn.
+            let dream = this
+                .update(cx, |this, cx| {
+                    if this.streaming || this.session_id != Some(session_id) {
+                        return None;
+                    }
+                    let days = crate::config::Config::load()
+                        .map(|config| config.memory_dream_days())
+                        .unwrap_or(7);
+                    this.maybe_dream(session_id, days, cx)
+                })
+                .ok()
+                .flatten();
+            if let Some(dream) = dream {
+                dream.await;
+            }
         }));
+    }
+
+    /// Dreaming v2 (#126): candidate groups picked in Rust, one model
+    /// call per group, every op validated against its group. New links
+    /// apply through the automatic-write changelog; the rest waits on
+    /// one dream card. None when memory, the model or the cadence says
+    /// not now.
+    fn maybe_dream(
+        &mut self,
+        session_id: SessionId,
+        days: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Task<()>> {
+        if !self.memory_enabled {
+            return None;
+        }
+        let store = self.memory_store.clone()?;
+        let provider = self.memory_extract_provider.clone()?;
+        if !store.dream_due(days) {
+            return None;
+        }
+        let proposer = provider.label().unwrap_or_else(|| "unknown".into());
+        Some(cx.spawn(async move |this, cx| {
+            let scan = store.clone();
+            let (groups, entries) = cx
+                .background_executor()
+                .spawn(async move { (gertie_core::memory_dream::candidates(&scan), scan.scan()) })
+                .await;
+            let dream = gertie_core::memory_dream::dream(provider, groups, &entries).await;
+            let _ = this.update(cx, |this, cx| {
+                store.stamp_dream();
+                let date = store.today().unwrap_or_default();
+                let judgement = dream.judgement.clone();
+                let (links, review): (Vec<gertie_core::Op>, Vec<gertie_core::Op>) = judgement
+                    .ops
+                    .into_iter()
+                    .partition(|op| matches!(op, gertie_core::Op::Link { .. }));
+                let applied = if links.is_empty() {
+                    Vec::new()
+                } else {
+                    store
+                        .apply_automatically(Some(session_id.0 as i64), &links)
+                        .unwrap_or_default()
+                };
+                let has_card = !review.is_empty()
+                    || !judgement.keeps.is_empty()
+                    || !judgement.promotes.is_empty();
+                store.log_dream(&gertie_core::memory_dream::changelog(
+                    &date,
+                    &dream,
+                    &applied
+                        .iter()
+                        .map(|change| change.detail.clone())
+                        .collect::<Vec<_>>(),
+                    if has_card {
+                        "waiting for review"
+                    } else {
+                        "nothing to review"
+                    },
+                ));
+                let digest = format!(
+                    "dream-{date}-{:x}",
+                    sha2::Sha256::digest(dream.keys.join(",").as_bytes())
+                );
+                if !applied.is_empty() {
+                    this.refresh_memory_index(cx);
+                    this.auto_card(
+                        applied,
+                        store.clone(),
+                        gertie_core::memory_extract::Proposal {
+                            ops: links,
+                            proposer: proposer.clone(),
+                            digest_hash: format!("auto-{digest}"),
+                            trigger: "dream",
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+                if !has_card {
+                    // Nothing for a human: the groups are spent now.
+                    for key in &dream.keys {
+                        let _ = store.mark_extracted(key, Some(session_id.0 as i64));
+                    }
+                    return;
+                }
+                let mut notes = judgement.reasons.clone();
+                for (id, rule) in &judgement.promotes {
+                    notes.push(format!("promote {id} to AGENTS.md as: - {rule}"));
+                }
+                if !judgement.dropped.is_empty() {
+                    notes.push(format!(
+                        "{} suggestion(s) dropped as invalid (see dreams/dream-{date}.md)",
+                        judgement.dropped.len()
+                    ));
+                }
+                this.memory_card(
+                    gertie_core::memory_extract::Proposal {
+                        ops: review,
+                        notes,
+                        proposer,
+                        digest_hash: digest,
+                        trigger: "dream",
+                        keeps: judgement.keeps,
+                        spends: dream.keys,
+                        ..Default::default()
+                    },
+                    store,
+                    session_id,
+                    cx,
+                );
+            });
+        }))
     }
 
     /// A new turn started: any turn-boundary pass in progress stops.
@@ -3717,6 +3865,8 @@ impl ChatView {
                 sha2::Sha256::digest(keys.join(",").as_bytes())
             ),
             trigger: "stale",
+            keeps: Vec::new(),
+            spends: Vec::new(),
         };
         self.memory_card(proposal, store, session_id, cx);
     }
@@ -3778,6 +3928,8 @@ impl ChatView {
             flagged: false,
             digest_hash,
             trigger: "verified",
+            keeps: Vec::new(),
+            spends: Vec::new(),
         };
         let session = self.session_id.unwrap_or(SessionId(0));
         self.memory_card(proposal, store, session, cx);
@@ -3813,6 +3965,8 @@ impl ChatView {
             flagged: false,
             digest_hash,
             trigger: "cleanup",
+            keeps: Vec::new(),
+            spends: Vec::new(),
         };
         self.memory_card(proposal, store.clone(), session_id, cx);
     }
@@ -3898,7 +4052,12 @@ impl ChatView {
             summary
         } else {
             format!(
-                "{summary}\n\nchecked against memory:\n{}",
+                "{summary}\n\n{}:\n{}",
+                if proposal.trigger == "dream" {
+                    "why"
+                } else {
+                    "checked against memory"
+                },
                 proposal.notes.join("\n")
             )
         };
@@ -3930,6 +4089,8 @@ impl ChatView {
         };
         let header = if proposal.flagged {
             "memory proposal (session used untrusted web content; review closely)"
+        } else if proposal.trigger == "dream" {
+            "memory dream (consolidation; keep applies every change listed)"
         } else {
             "memory proposal"
         };
@@ -5450,6 +5611,27 @@ impl ChatView {
                     {
                         let _ = store.drop_pending(&call.id);
                         let digest_hash = proposal.digest_hash.clone();
+                        // A dream's groups are spent by any answer
+                        // (#126), and its keeps clear their flags on yes.
+                        for key in &proposal.spends {
+                            let _ = store.mark_extracted(key, Some(session_id.0 as i64));
+                        }
+                        if matches!(decision, PermissionDecision::Approve) {
+                            for id in &proposal.keeps {
+                                let _ = store.clear_recheck(id);
+                                let _ = store.reverify_evidence(id);
+                            }
+                        }
+                        if proposal.trigger == "dream" {
+                            store.log_dream(&format!(
+                                "- reviewed: {}\n\n",
+                                if matches!(decision, PermissionDecision::Approve) {
+                                    "kept"
+                                } else {
+                                    "let go"
+                                }
+                            ));
+                        }
                         // Every verdict judges the proposer (#49).
                         let edited = std::mem::take(&mut self.proposal_edit);
                         let verdict = match decision {

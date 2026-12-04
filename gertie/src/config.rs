@@ -174,9 +174,9 @@ pub struct MemoryConfig {
     /// endpoint.
     #[serde(default)]
     pub extract_endpoint: Option<String>,
-    /// Dreaming cadence: consolidate (merge duplicates, archive
-    /// counter-dead entries, rebuild the index) at most this often,
-    /// riding the startup sweep. Absent or zero = never.
+    /// Dreaming cadence (#126): judge overlapping, flagged and unused
+    /// entries at most this often, in the quiet after a turn. Absent
+    /// is 7; zero is never.
     #[serde(default)]
     pub dream_days: Option<u64>,
     /// What extraction may write without review (#124): "links" (the

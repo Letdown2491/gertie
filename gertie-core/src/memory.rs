@@ -1305,6 +1305,9 @@ impl MemoryStore {
         self.store.with_connection(|connection| {
             for op in ops {
                 let (kind, origin) = review_kind(op, flagged);
+                // Dream ops (#126) are judged as their own kind, so
+                // acceptance of consolidation reads apart from extraction.
+                let origin = if trigger == "dream" { "dream" } else { origin };
                 let text = match op {
                     Op::Add { text, .. } => Some(text.as_str()),
                     _ => None,
@@ -1532,6 +1535,53 @@ impl MemoryStore {
             })
             .count();
         Ok((reviewed, approved, auto_ids.len(), replaced))
+    }
+
+    /// When a dream is due (#126): its stamp, `dreams/.last-dream` in
+    /// the project tier, is `days` old or missing. Zero days is never.
+    pub fn dream_due(&self, days: u64) -> bool {
+        if days == 0 {
+            return false;
+        }
+        std::fs::metadata(self.dream_stamp())
+            .and_then(|meta| meta.modified())
+            .map(|modified| {
+                modified
+                    .elapsed()
+                    .is_ok_and(|age| age.as_secs() >= days * 86_400)
+            })
+            .unwrap_or(true)
+    }
+
+    /// A dream ran: the cadence restarts from now.
+    pub fn stamp_dream(&self) {
+        let stamp = self.dream_stamp();
+        if let Some(dir) = stamp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(stamp, b"");
+    }
+
+    /// Appends a dream's changelog block to `dreams/dream-DATE.md` in the
+    /// project tier.
+    pub fn log_dream(&self, text: &str) {
+        let Ok(date) = self.today() else {
+            return;
+        };
+        let dir = self.root(Tier::Project).join("dreams");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut handle) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join(format!("dream-{date}.md")))
+        {
+            use std::io::Write;
+            let _ = handle.write_all(text.as_bytes());
+        }
+    }
+
+    fn dream_stamp(&self) -> PathBuf {
+        self.root(Tier::Project).join("dreams/.last-dream")
     }
 
     /// Keeps a proposal waiting for review across restarts (#124).
