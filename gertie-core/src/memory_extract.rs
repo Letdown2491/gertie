@@ -223,6 +223,9 @@ pub struct Proposal {
     /// a threshold mark their proposal, and the card says so.
     pub flagged: bool,
     pub digest_hash: String,
+    /// What started it (#124): settle, compaction, turn, verified,
+    /// cleanup or stale. The review record keeps it per verdict.
+    pub trigger: &'static str,
 }
 
 /// Parses the model's JSON array into ops. A parse failure is a None
@@ -238,7 +241,7 @@ const SUPPORT_MIN: usize = 12;
 /// Lowercased, whitespace collapsed, quotes and backticks dropped: the
 /// same fact quoted across a line break or with different quoting
 /// still matches.
-fn normalized(text: &str) -> String {
+pub fn normalized(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")

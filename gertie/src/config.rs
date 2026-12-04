@@ -179,6 +179,12 @@ pub struct MemoryConfig {
     /// riding the startup sweep. Absent or zero = never.
     #[serde(default)]
     pub dream_days: Option<u64>,
+    /// What extraction may write without review (#124): "links" (the
+    /// default: new links between current entries), "adds" (also new
+    /// entries that match nothing in memory), or "off". Changes to an
+    /// existing entry always wait for review.
+    #[serde(default)]
+    pub auto_apply: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -1262,6 +1268,15 @@ impl Config {
     /// Dreaming's cadence in days: your config's say, else 7 (the
     /// amended default, DESIGN.md "Defaults"; zero in the file still
     /// means never).
+    /// The automatic-write tier (#124); an unknown value is the default.
+    pub fn memory_auto_tier(&self) -> gertie_core::memory_turn::AutoTier {
+        self.memory
+            .as_ref()
+            .and_then(|memory| memory.auto_apply.as_deref())
+            .and_then(gertie_core::memory_turn::AutoTier::parse)
+            .unwrap_or_default()
+    }
+
     pub fn memory_dream_days(&self) -> u64 {
         self.memory.as_ref().and_then(|m| m.dream_days).unwrap_or(7)
     }

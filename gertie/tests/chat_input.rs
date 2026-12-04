@@ -509,6 +509,83 @@ fn fixture_with_memory() -> (Fixture, tempfile::TempDir) {
     (fixture, dir)
 }
 
+/// #124: a turn-boundary extraction applies a link between current
+/// entries by itself, on a card whose let go undoes it, and sends a
+/// change to an existing entry to the review card.
+#[test]
+fn an_automatic_link_lands_on_a_card_that_can_undo_it() {
+    let (mut fixture, dir) = fixture_with_memory();
+    std::fs::create_dir_all(dir.path().join("project")).unwrap();
+    std::fs::write(
+        dir.path().join("project/gotchas.md"),
+        "- [p1] helpful=0 harmful=0 deploys go through staging first [source: added: 2026-11-01]\n\
+         - [p2] helpful=0 harmful=0 staging runs on arm64 nodes [source: added: 2026-11-01]\n",
+    )
+    .unwrap();
+    let store = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .memory_store_for_test()
+            .expect("a store")
+    });
+    store.sync().unwrap();
+    fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        view.update(cx, |chat, cx| {
+            chat.offer_memory_for_test(
+                vec![
+                    gertie_core::Op::Link {
+                        from: "p2".into(),
+                        to: "p1".into(),
+                        relation: "builds_on".into(),
+                    },
+                    gertie_core::Op::Archive { id: "p1".into() },
+                ],
+                gertie_core::memory_turn::AutoTier::Links,
+                cx,
+            )
+        });
+    });
+    pump(&mut fixture, 5);
+    let linked = |store: &gertie_core::MemoryStore| {
+        store
+            .scan()
+            .into_iter()
+            .find(|entry| entry.id == "p2")
+            .is_some_and(|entry| !entry.links.is_empty())
+    };
+    assert!(linked(&store), "the link applied without a review");
+    assert_eq!(store.auto_changes(10).unwrap().len(), 1);
+    let archived = |store: &gertie_core::MemoryStore| {
+        store
+            .scan()
+            .into_iter()
+            .find(|entry| entry.id == "p1")
+            .is_some_and(|entry| entry.valid_until.is_some())
+    };
+    assert!(!archived(&store), "the archive waits for review");
+    assert_eq!(
+        shown(&mut fixture, &["proposal-0", "proposal-1"]),
+        vec![true, true],
+        "an automatic card and a review card"
+    );
+    fixture.act(|window, cx| window.click("let-go-0", cx));
+    pump(&mut fixture, 5);
+    assert!(!linked(&store), "let go undid the link");
+    assert!(store.auto_changes(10).unwrap()[0].undone);
+    assert!(!archived(&store), "the review card is still undecided");
+    // The waiting card is kept across restarts until it's decided.
+    let waiting = |store: &gertie_core::MemoryStore| store.stale_pending(0, Some(999)).unwrap();
+    assert_eq!(waiting(&store).len(), 1, "the review card is saved");
+    fixture.act(|window, cx| window.click("keep-1", cx));
+    pump(&mut fixture, 5);
+    assert!(archived(&store), "keep applied the archive");
+    assert!(waiting(&store).is_empty(), "a decided card no longer waits");
+}
+
 /// The settle's proposal is a seal in the words (#54): keep writes
 /// the entry, let it go writes nothing, and either way the seal stays
 /// as a record of the answer, its buttons gone.

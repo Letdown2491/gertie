@@ -558,6 +558,8 @@ pub enum Op {
 #[derive(Debug, Default)]
 pub struct ApplyReport {
     pub applied: Vec<String>,
+    /// The ids the batch's adds minted, in order.
+    pub added: Vec<String>,
     pub skipped: Vec<String>,
     /// Per supersede that flagged something: the superseded id and
     /// the entries now marked to recheck.
@@ -1286,13 +1288,348 @@ impl MemoryStore {
         flagged: bool,
         verdict: Verdict,
     ) -> rusqlite::Result<()> {
+        self.record_review_from(proposer, ops, flagged, verdict, "settle")
+    }
+
+    /// [`record_review`](Self::record_review), naming the path that
+    /// proposed the ops (#124): settle, turn, verified, stale, or auto
+    /// (an automatic write the human kept or undid).
+    pub fn record_review_from(
+        &self,
+        proposer: &str,
+        ops: &[Op],
+        flagged: bool,
+        verdict: Verdict,
+        trigger: &str,
+    ) -> rusqlite::Result<()> {
         self.store.with_connection(|connection| {
             for op in ops {
                 let (kind, origin) = review_kind(op, flagged);
+                let text = match op {
+                    Op::Add { text, .. } => Some(text.as_str()),
+                    _ => None,
+                };
                 connection.execute(
-                    "INSERT INTO memory_reviews (proposer, op, origin, verdict) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![proposer, kind, origin, verdict.as_str()],
+                    "INSERT INTO memory_reviews (proposer, op, origin, verdict, trigger, text) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![proposer, kind, origin, verdict.as_str(), trigger, text],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Adds the human rejected in the last `days` days (#124), as
+    /// normalized text: an extraction that suggests one again is
+    /// dropped before the card.
+    pub fn rejected_adds(&self, days: i64) -> rusqlite::Result<std::collections::HashSet<String>> {
+        self.store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT text FROM memory_reviews WHERE verdict = 'rejected' AND op = 'add' \
+                 AND text IS NOT NULL \
+                 AND reviewed_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+            )?;
+            let rows =
+                statement.query_map([format!("-{days} days")], |row| row.get::<_, String>(0))?;
+            rows.map(|text| text.map(|text| crate::memory_extract::normalized(&text)))
+                .collect()
+        })
+    }
+
+    /// Applies ops no human reviewed (#124), one at a time, and writes
+    /// each that landed to the changelog, where it can be undone.
+    pub fn apply_automatically(
+        &self,
+        session_id: Option<i64>,
+        ops: &[Op],
+    ) -> rusqlite::Result<Vec<AutoChange>> {
+        let mut changes = Vec::new();
+        for op in ops {
+            let (kind, from) = match op {
+                Op::Add { .. } => ("add", None),
+                Op::Link { from, .. } => ("link", Some(from.clone())),
+                _ => continue,
+            };
+            let report = self.apply(std::slice::from_ref(op), AUTO_BUDGET)?;
+            if report.applied.is_empty() {
+                continue;
+            }
+            let entry_id = from
+                .or_else(|| report.added.first().cloned())
+                .unwrap_or_default();
+            let detail = describe(op);
+            let id = self.store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO memory_autoapplied \
+                     (session_id, root, kind, entry_id, detail, op) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        session_id,
+                        self.root_key(tier_of(&entry_id)),
+                        kind,
+                        entry_id,
+                        detail,
+                        op_json(op).to_string()
+                    ],
+                )?;
+                Ok::<_, rusqlite::Error>(connection.last_insert_rowid())
+            })?;
+            changes.push(AutoChange {
+                id,
+                kind: kind.into(),
+                entry_id,
+                detail,
+                applied_at: String::new(),
+                undone: false,
+            });
+        }
+        Ok(changes)
+    }
+
+    /// The changelog of automatic writes in this store's tiers (#124),
+    /// newest first.
+    pub fn auto_changes(&self, limit: usize) -> rusqlite::Result<Vec<AutoChange>> {
+        let [project, global] = self.root_keys();
+        self.store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id, kind, entry_id, detail, applied_at, undone_at IS NOT NULL \
+                 FROM memory_autoapplied WHERE root IN (?1, ?2) ORDER BY id DESC LIMIT ?3",
+            )?;
+            let rows =
+                statement.query_map(rusqlite::params![project, global, limit as i64], |row| {
+                    Ok(AutoChange {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        entry_id: row.get(2)?,
+                        detail: row.get(3)?,
+                        applied_at: row.get(4)?,
+                        undone: row.get(5)?,
+                    })
+                })?;
+            rows.collect()
+        })
+    }
+
+    /// Undoes one automatic write (#124): an added entry's line goes,
+    /// an added link comes off its line. Refused once the entry has
+    /// moved on (replaced or retired, or another entry links to it),
+    /// since taking it out then would break more than it mends; the
+    /// reason comes back as the error.
+    pub fn undo_auto(&self, change_id: i64) -> Result<String, String> {
+        type Row = (String, String, String, bool);
+        let row: Option<Row> = self
+            .store
+            .with_connection(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT kind, entry_id, op, undone_at IS NOT NULL \
+                     FROM memory_autoapplied WHERE id = ?1",
+                )?;
+                let mut rows = statement.query_map([change_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                rows.next().transpose()
+            })
+            .map_err(|error| error.to_string())?;
+        let Some((kind, entry_id, op, undone)) = row else {
+            return Err("no such automatic change".into());
+        };
+        if undone {
+            return Ok(format!("{entry_id}: already undone"));
+        }
+        let entries = self.scan();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == entry_id)
+            .ok_or_else(|| format!("{entry_id} is no longer in memory"))?;
+        let path = self.root(tier_of(&entry_id)).join(&entry.file);
+        let result = match kind.as_str() {
+            "add" => {
+                if entry.valid_until.is_some() {
+                    return Err(format!(
+                        "{entry_id} was replaced or retired since; it stays as history"
+                    ));
+                }
+                if let Some(other) = entries
+                    .iter()
+                    .find(|other| other.links.iter().any(|link| link.to == entry_id))
+                {
+                    return Err(format!(
+                        "{} links to {entry_id} now; archive it in the memory panel instead",
+                        other.id
+                    ));
+                }
+                self.locked(|| remove_line(path, &entry_id).and_then(|()| self.sync()))
+                    .map(|()| format!("removed {entry_id}"))
+            }
+            "link" => {
+                let op: serde_json::Value =
+                    serde_json::from_str(&op).map_err(|error| error.to_string())?;
+                let link = Link {
+                    relation: op["relation"].as_str().unwrap_or_default().to_string(),
+                    to: op["to"].as_str().unwrap_or_default().to_string(),
+                };
+                let line = render_line(&MemoryEntry {
+                    links: entry
+                        .links
+                        .iter()
+                        .filter(|existing| **existing != link)
+                        .cloned()
+                        .collect(),
+                    ..entry.clone()
+                });
+                self.locked(|| {
+                    rewrite_line(path, &entry_id, |_| Ok(line)).and_then(|()| self.sync())
+                })
+                .map(|()| format!("unlinked {entry_id} from {}", link.to))
+            }
+            other => return Err(format!("{other} changes are not undone here")),
+        }
+        .map_err(|error| error.to_string())?;
+        self.store
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE memory_autoapplied SET undone_at = \
+                     strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1",
+                    [change_id],
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    /// The review record's evidence on extracted adds (#124), for
+    /// `memory_turn::promotion_case`: adds reviewed, approved unedited,
+    /// applied automatically (not undone), and of those, replaced
+    /// within a week.
+    pub fn promotion_inputs(&self) -> rusqlite::Result<(usize, usize, usize, usize)> {
+        let (reviewed, approved, auto_ids) = self.store.with_connection(|connection| {
+            let (reviewed, approved): (i64, i64) = connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(verdict = 'approved'), 0) FROM memory_reviews \
+                 WHERE op = 'add' AND origin = 'extracted' AND trigger != 'auto'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut statement = connection.prepare(
+                "SELECT entry_id FROM memory_autoapplied WHERE kind = 'add' AND undone_at IS NULL",
+            )?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok::<_, rusqlite::Error>((reviewed as usize, approved as usize, ids))
+        })?;
+        let entries = self.scan();
+        let replaced = auto_ids
+            .iter()
+            .filter_map(|id| entries.iter().find(|entry| &entry.id == id))
+            .filter(|entry| {
+                entry.superseded_by.is_some()
+                    && entry
+                        .added_at
+                        .as_deref()
+                        .zip(entry.valid_until.as_deref())
+                        .and_then(|(from, to)| days_between(from, to))
+                        .is_some_and(|days| days <= 7)
+            })
+            .count();
+        Ok((reviewed, approved, auto_ids.len(), replaced))
+    }
+
+    /// Keeps a proposal waiting for review across restarts (#124).
+    pub fn save_pending(&self, pending: &PendingProposal) -> rusqlite::Result<()> {
+        let ops = serde_json::Value::Array(pending.ops.iter().map(op_json).collect()).to_string();
+        self.store.with_connection(|connection| {
+            connection.execute(
+                "INSERT OR REPLACE INTO memory_pending \
+                 (key, session_id, root, proposer, flagged, trigger, ops) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    pending.key,
+                    pending.session_id,
+                    self.root_key(Tier::Project),
+                    pending.proposer,
+                    pending.flagged,
+                    pending.trigger,
+                    ops
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A proposal was decided: it no longer waits.
+    pub fn drop_pending(&self, key: &str) -> rusqlite::Result<()> {
+        self.store.with_connection(|connection| {
+            connection.execute("DELETE FROM memory_pending WHERE key = ?1", [key])?;
+            Ok(())
+        })
+    }
+
+    /// Proposals for this project that waited at least `hours` and
+    /// were never surfaced again (#124), from sessions other than
+    /// `current`, oldest first.
+    pub fn stale_pending(
+        &self,
+        hours: i64,
+        current: Option<i64>,
+    ) -> rusqlite::Result<Vec<PendingProposal>> {
+        type Row = (String, i64, String, bool, String, String);
+        let rows = self
+            .store
+            .with_connection(|connection| -> rusqlite::Result<Vec<Row>> {
+                let mut statement = connection.prepare(
+                    "SELECT key, session_id, proposer, flagged, trigger, ops FROM memory_pending \
+                 WHERE root = ?1 AND surfaced = 0 AND session_id IS NOT ?2 \
+                 AND created_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?3) \
+                 ORDER BY created_at",
+                )?;
+                let rows = statement.query_map(
+                    rusqlite::params![
+                        self.root_key(Tier::Project),
+                        current,
+                        format!("-{hours} hours")
+                    ],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )?;
+                rows.collect()
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(key, session_id, proposer, flagged, trigger, ops)| PendingProposal {
+                    key,
+                    session_id,
+                    proposer,
+                    flagged,
+                    trigger,
+                    ops: serde_json::from_str::<serde_json::Value>(&ops)
+                        .ok()
+                        .and_then(|value| value.as_array().cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(op_from_json)
+                        .collect(),
+                },
+            )
+            .collect())
+    }
+
+    /// Stale proposals are surfaced once (#124); after that they wait
+    /// without asking again.
+    pub fn mark_surfaced(&self, keys: &[String]) -> rusqlite::Result<()> {
+        self.store.with_connection(|connection| {
+            for key in keys {
+                connection.execute(
+                    "UPDATE memory_pending SET surfaced = 1 WHERE key = ?1",
+                    [key],
                 )?;
             }
             Ok(())
@@ -1705,6 +2042,7 @@ impl MemoryStore {
                 } => self
                     .add_entry(file, text, source.clone(), evidence)
                     .map(|id| {
+                        report.added.push(id.clone());
                         added = Some(id);
                     }),
                 Op::Update { id, text } => self.update_entry(id, text),
@@ -2648,6 +2986,97 @@ fn parse_ids(list: &str) -> Option<Vec<String>> {
 }
 
 /// An entry's source sessions: a merge joins them with ", ".
+/// The text budget of one automatic write (#124), in tokens.
+const AUTO_BUDGET: usize = 200;
+
+/// One automatic write (#124), as the changelog keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoChange {
+    pub id: i64,
+    /// `add` or `link`.
+    pub kind: String,
+    pub entry_id: String,
+    pub detail: String,
+    pub applied_at: String,
+    pub undone: bool,
+}
+
+/// A proposal waiting on the human (#124).
+#[derive(Debug, Clone)]
+pub struct PendingProposal {
+    pub key: String,
+    pub session_id: i64,
+    pub proposer: String,
+    pub flagged: bool,
+    pub trigger: String,
+    pub ops: Vec<Op>,
+}
+
+/// An op as JSON, for the changelog and the pending inbox: the shape
+/// extraction returns, plus merge.
+pub fn op_json(op: &Op) -> serde_json::Value {
+    match op {
+        Op::Add {
+            file,
+            text,
+            source,
+            evidence,
+        } => serde_json::json!({
+            "op": "add", "file": file, "text": text, "source": source, "evidence": evidence
+        }),
+        Op::Update { id, text } => serde_json::json!({"op": "update", "id": id, "text": text}),
+        Op::Supersede { id, by } => serde_json::json!({"op": "supersede", "id": id, "by": by}),
+        Op::Archive { id } => serde_json::json!({"op": "archive", "id": id}),
+        Op::Merge { keep, drop, text } => {
+            serde_json::json!({"op": "merge", "keep": keep, "drop": drop, "text": text})
+        }
+        Op::Link { from, to, relation } => {
+            serde_json::json!({"op": "link", "from": from, "to": to, "relation": relation})
+        }
+    }
+}
+
+/// [`op_json`]'s inverse. None for anything it didn't write.
+pub fn op_from_json(value: &serde_json::Value) -> Option<Op> {
+    let field = |name: &str| value[name].as_str().map(str::to_string);
+    Some(match value["op"].as_str()? {
+        "add" => Op::Add {
+            file: field("file")?,
+            text: field("text")?,
+            source: field("source"),
+            evidence: value["evidence"]
+                .as_array()
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|path| path.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        "update" => Op::Update {
+            id: field("id")?,
+            text: field("text")?,
+        },
+        "supersede" => Op::Supersede {
+            id: field("id")?,
+            by: field("by"),
+        },
+        "archive" => Op::Archive { id: field("id")? },
+        "merge" => Op::Merge {
+            keep: field("keep")?,
+            drop: field("drop")?,
+            text: field("text")?,
+        },
+        "link" => Op::Link {
+            from: field("from")?,
+            to: field("to")?,
+            relation: field("relation")?,
+        },
+        _ => return None,
+    })
+}
+
 /// How an entry reached the model in a session (#127).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecallSource {
@@ -3008,6 +3437,26 @@ where
     std::fs::write(&path, out).map_err(io_error)
 }
 
+/// Takes the entry `id`'s line out of `path` (#124: undoing an
+/// automatic add).
+fn remove_line(path: PathBuf, id: &str) -> rusqlite::Result<()> {
+    let text = std::fs::read_to_string(&path).map_err(io_error)?;
+    let needle = format!("- [{id}]");
+    let mut removed = false;
+    let out: String = text
+        .split_inclusive('\n')
+        .filter(|line| {
+            let hit = !removed && line.trim_end_matches('\n').starts_with(&needle);
+            removed |= hit;
+            !hit
+        })
+        .collect();
+    if !removed {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    std::fs::write(&path, out).map_err(io_error)
+}
+
 fn io_error(error: std::io::Error) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(1), Some(error.to_string()))
 }
@@ -3117,6 +3566,51 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
             connection.execute(&format!("ALTER TABLE {table} ADD COLUMN root TEXT"), [])?;
         }
     }
+    // The review record's trigger and an add's text (#124): which path
+    // proposed it, and what a rejection said no to.
+    for (column, kind) in [
+        ("trigger", "TEXT NOT NULL DEFAULT 'settle'"),
+        ("text", "TEXT"),
+    ] {
+        let has = connection
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('memory_reviews') WHERE name = '{column}'"
+            ))?
+            .exists([])?;
+        if !has {
+            connection.execute(
+                &format!("ALTER TABLE memory_reviews ADD COLUMN {column} {kind}"),
+                [],
+            )?;
+        }
+    }
+    // Automatic writes (#124), each undoable, and proposals waiting on
+    // a human, kept across restarts so a closed window doesn't drop
+    // them.
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_autoapplied (
+             id INTEGER PRIMARY KEY,
+             session_id INTEGER,
+             root TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             entry_id TEXT NOT NULL,
+             detail TEXT NOT NULL,
+             op TEXT NOT NULL,
+             applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             undone_at TEXT
+         );
+         CREATE TABLE IF NOT EXISTS memory_pending (
+             key TEXT PRIMARY KEY,
+             session_id INTEGER NOT NULL,
+             root TEXT NOT NULL,
+             proposer TEXT NOT NULL,
+             flagged INTEGER NOT NULL,
+             trigger TEXT NOT NULL,
+             ops TEXT NOT NULL,
+             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+             surfaced INTEGER NOT NULL DEFAULT 0
+         );",
+    )?;
     let has_superseded_by = connection
         .prepare("SELECT 1 FROM pragma_table_info('memories') WHERE name = 'superseded_by'")?
         .exists([])?;
@@ -3297,6 +3791,154 @@ mod tests {
         assert_eq!(
             (health.acceptance[0].accepted, health.acceptance[0].reviewed),
             (1, 2)
+        );
+    }
+
+    /// #124: an automatic add and link land in the changelog, and undo
+    /// takes each back out; an entry something now links to stays.
+    #[test]
+    fn automatic_writes_are_logged_and_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, _sessions) = store_holding(&tmp, HEALTH_LINES);
+        let changes = memory
+            .apply_automatically(
+                Some(3),
+                &[
+                    Op::Add {
+                        file: "gotchas.md".into(),
+                        text: "release notes live in docs/releases".into(),
+                        source: None,
+                        evidence: Vec::new(),
+                    },
+                    Op::Link {
+                        from: "p2".into(),
+                        to: "p1".into(),
+                        relation: "builds_on".into(),
+                    },
+                    Op::Archive { id: "p4".into() },
+                ],
+            )
+            .unwrap();
+        assert_eq!(changes.len(), 2, "archive is never automatic: {changes:?}");
+        assert_eq!(changes[0].entry_id, "p6");
+        assert_eq!(memory.auto_changes(10).unwrap().len(), 2);
+
+        assert_eq!(
+            memory.undo_auto(changes[1].id).unwrap(),
+            "unlinked p2 from p1"
+        );
+        let p2 = memory
+            .scan()
+            .into_iter()
+            .find(|entry| entry.id == "p2")
+            .unwrap();
+        assert!(p2.links.is_empty());
+
+        // Something links to the new entry: undo refuses.
+        memory
+            .apply(
+                &[Op::Link {
+                    from: "p1".into(),
+                    to: "p6".into(),
+                    relation: "relates_to".into(),
+                }],
+                100,
+            )
+            .unwrap();
+        assert!(
+            memory
+                .undo_auto(changes[0].id)
+                .unwrap_err()
+                .contains("p1 links to p6")
+        );
+        // Without the link it goes.
+        let p1 = memory
+            .scan()
+            .into_iter()
+            .find(|entry| entry.id == "p1")
+            .unwrap();
+        rewrite_line(tmp.path().join("project-memory/gotchas.md"), "p1", |_| {
+            Ok(render_line(&MemoryEntry {
+                links: Vec::new(),
+                ..p1
+            }))
+        })
+        .unwrap();
+        memory.sync().unwrap();
+        assert_eq!(memory.undo_auto(changes[0].id).unwrap(), "removed p6");
+        assert!(!memory.scan().iter().any(|entry| entry.id == "p6"));
+        assert!(
+            memory
+                .auto_changes(10)
+                .unwrap()
+                .iter()
+                .all(|change| change.undone)
+        );
+        assert!(
+            memory
+                .undo_auto(changes[0].id)
+                .unwrap()
+                .contains("already undone")
+        );
+    }
+
+    /// #124: a waiting proposal survives a restart, surfaces once from
+    /// another session, and rejected adds are remembered by text.
+    #[test]
+    fn pending_proposals_and_rejections_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, _sessions) = store_holding(&tmp, HEALTH_LINES);
+        let ops = vec![
+            Op::Add {
+                file: "gotchas.md".into(),
+                text: "the `dev` container has  rust 1.92".into(),
+                source: None,
+                evidence: vec!["Cargo.toml".into()],
+            },
+            Op::Merge {
+                keep: "p1".into(),
+                drop: "p2".into(),
+                text: "both".into(),
+            },
+        ];
+        memory
+            .save_pending(&PendingProposal {
+                key: "k1".into(),
+                session_id: 7,
+                proposer: "ppq/glm".into(),
+                flagged: false,
+                trigger: "turn".into(),
+                ops: ops.clone(),
+            })
+            .unwrap();
+        assert!(
+            memory.stale_pending(0, Some(7)).unwrap().is_empty(),
+            "same session"
+        );
+        assert!(
+            memory.stale_pending(1, Some(8)).unwrap().is_empty(),
+            "not old enough"
+        );
+        let stale = memory.stale_pending(0, Some(8)).unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(
+            stale[0].ops.iter().map(op_json).collect::<Vec<_>>(),
+            ops.iter().map(op_json).collect::<Vec<_>>()
+        );
+        memory.mark_surfaced(&["k1".to_string()]).unwrap();
+        assert!(
+            memory.stale_pending(0, Some(8)).unwrap().is_empty(),
+            "surfaced once"
+        );
+        memory.drop_pending("k1").unwrap();
+
+        memory
+            .record_review_from("ppq/glm", &ops[..1], false, Verdict::Rejected, "turn")
+            .unwrap();
+        let rejected = memory.rejected_adds(30).unwrap();
+        assert!(
+            rejected.contains("the dev container has rust 1.92"),
+            "{rejected:?}"
         );
     }
 

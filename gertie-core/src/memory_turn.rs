@@ -1,0 +1,382 @@
+//! Turn-boundary extraction and automatic writes (#124): when a
+//! finished turn is worth an extraction pass, what a pass may apply
+//! without review, and when the review record says a tier has earned
+//! more trust.
+//!
+//! The pass itself is the session-end extraction (`memory_extract`)
+//! run sooner. What changes is the gate in front of it and the split
+//! behind it: tier 0 (on by default) applies new links between current
+//! entries; tier 1 (opt-in) also applies plain new adds; everything
+//! that changes an existing entry, and anything from a session that
+//! read untrusted content, still goes to the card.
+
+use crate::memory::{MemoryEntry, Op};
+use std::collections::HashSet;
+use std::path::Path;
+
+/// How much an extraction may apply without review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoTier {
+    /// Everything waits for review.
+    Off,
+    /// Tier 0: exact repeats are dropped without a note, and new links
+    /// between current entries apply.
+    #[default]
+    Links,
+    /// Tier 1: also new adds that match nothing in memory.
+    Adds,
+}
+
+impl AutoTier {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "links" => Some(Self::Links),
+            "adds" => Some(Self::Adds),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Links => "links",
+            Self::Adds => "adds",
+        }
+    }
+}
+
+/// What a session holds that an extraction could learn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Material {
+    pub user_turns: usize,
+    pub corrections: usize,
+}
+
+impl Material {
+    pub fn of(messages: &[crate::Message]) -> Self {
+        Self {
+            user_turns: messages
+                .iter()
+                .filter(|message| message.role == crate::Role::User)
+                .count(),
+            corrections: crate::memory_extract::corrections_from(messages).len(),
+        }
+    }
+}
+
+/// User turns a session needs before its first pass, and new ones
+/// before each pass after: a pass per turn would be a model call per
+/// turn, mostly for nothing.
+pub const FIRST_PASS_TURNS: usize = 4;
+pub const NEXT_PASS_TURNS: usize = 3;
+
+/// Whether a finished turn is worth a pass, given what the session
+/// held at the last one. A new correction always is: one denial with
+/// a reason is the whole lesson.
+pub fn worth_a_pass(now: Material, last: Option<Material>) -> bool {
+    match last {
+        None => now.corrections > 0 || now.user_turns >= FIRST_PASS_TURNS,
+        Some(last) => {
+            now.corrections > last.corrections
+                || now.user_turns >= last.user_turns + NEXT_PASS_TURNS
+        }
+    }
+}
+
+/// Drops what the human has already seen (#124): adds that repeat a
+/// proposal still waiting on a card, or one rejected lately, and links
+/// a waiting card already offers. An unnamed supersede goes with a
+/// dropped add, as in reconciliation: its pairing is no longer sure.
+/// Returns the ops kept and how many were dropped.
+pub fn drop_known(ops: Vec<Op>, waiting: &[Op], rejected: &HashSet<String>) -> (Vec<Op>, usize) {
+    let norm = crate::memory_extract::normalized;
+    let waiting_adds: HashSet<String> = waiting
+        .iter()
+        .filter_map(|op| match op {
+            Op::Add { text, .. } => Some(norm(text)),
+            _ => None,
+        })
+        .collect();
+    let before = ops.len();
+    let mut dropped_add = false;
+    let mut kept: Vec<Op> = ops
+        .into_iter()
+        .filter(|op| match op {
+            Op::Add { text, .. } => {
+                let known = waiting_adds.contains(&norm(text)) || rejected.contains(&norm(text));
+                dropped_add |= known;
+                !known
+            }
+            Op::Link { from, to, relation } => !waiting.iter().any(|other| {
+                matches!(other, Op::Link { from: f, to: t, relation: r }
+                    if f == from && t == to && r == relation)
+            }),
+            _ => true,
+        })
+        .collect();
+    if dropped_add {
+        kept.retain(|op| !matches!(op, Op::Supersede { by: None, .. }));
+    }
+    let dropped = before - kept.len();
+    (kept, dropped)
+}
+
+/// Splits a reconciled proposal into what applies now and what goes
+/// to the card. A flagged session (untrusted content) applies nothing.
+/// A link applies at tier 0 when both ends are current entries. An add
+/// applies at tier 1 when it isn't a correction (the user's own words
+/// get the closer read), resembles no current entry, isn't paired with
+/// a supersede, and belongs to this project rather than a nested one.
+pub fn split_tiers(
+    ops: Vec<Op>,
+    entries: &[MemoryEntry],
+    flagged: bool,
+    tier: AutoTier,
+    workspace: Option<&Path>,
+) -> (Vec<Op>, Vec<Op>) {
+    if flagged || tier == AutoTier::Off {
+        return (Vec::new(), ops);
+    }
+    let current = |id: &str| {
+        entries
+            .iter()
+            .any(|entry| entry.id == id && entry.valid_until.is_none())
+    };
+    let paired = ops
+        .iter()
+        .any(|op| matches!(op, Op::Supersede { by: None, .. }));
+    let (mut auto, mut review) = (Vec::new(), Vec::new());
+    for op in ops {
+        let automatic = match &op {
+            Op::Link { from, to, relation } => {
+                current(from)
+                    && current(to)
+                    && crate::memory::RELATIONS.contains(&relation.as_str())
+            }
+            Op::Add {
+                text,
+                source,
+                evidence,
+                ..
+            } => {
+                tier == AutoTier::Adds
+                    && !paired
+                    && source.as_deref() != Some(crate::memory::CORRECTION_SOURCE)
+                    && crate::memory_reconcile::check_shape(text).is_none()
+                    && crate::memory_reconcile::similar(entries, "p", text, evidence).is_empty()
+                    && workspace
+                        .and_then(|workspace| {
+                            crate::memory::nested_destination(workspace, evidence)
+                        })
+                        .is_none()
+            }
+            _ => false,
+        };
+        if automatic {
+            auto.push(op);
+        } else {
+            review.push(op);
+        }
+    }
+    (auto, review)
+}
+
+/// At tier 0 and above an exact repeat is dropped without a note: the
+/// card has nothing to say about a fact memory already holds.
+pub fn quiet_notes(notes: Vec<String>, tier: AutoTier) -> Vec<String> {
+    if tier == AutoTier::Off {
+        return notes;
+    }
+    notes
+        .into_iter()
+        .filter(|note| !note.starts_with("not proposed, already in memory"))
+        .collect()
+}
+
+/// When an op kind from an origin has earned a higher tier (#124): at
+/// least this many reviews,
+pub const PROMOTE_MIN_REVIEWS: usize = 30;
+/// this share of them approved unedited,
+pub const PROMOTE_MIN_APPROVED: f64 = 0.9;
+/// and this share at most of what was applied replaced within a week.
+pub const PROMOTE_MAX_REPLACED: f64 = 0.05;
+
+/// The review record's case for promoting adds to automatic (tier 1
+/// as the default): None until the evidence is in, else a line saying
+/// what it shows. Never acts on its own: the default is a release
+/// decision, made on this line.
+pub fn promotion_case(
+    reviewed: usize,
+    approved_unedited: usize,
+    applied: usize,
+    replaced_within_week: usize,
+) -> Option<String> {
+    if reviewed < PROMOTE_MIN_REVIEWS {
+        return None;
+    }
+    let approved = approved_unedited as f64 / reviewed as f64;
+    let replaced = if applied == 0 {
+        0.0
+    } else {
+        replaced_within_week as f64 / applied as f64
+    };
+    (approved >= PROMOTE_MIN_APPROVED && replaced <= PROMOTE_MAX_REPLACED).then(|| {
+        format!(
+            "extracted adds: {approved_unedited} of {reviewed} approved unedited ({:.0}%), \
+             {replaced_within_week} of {applied} replaced within a week; tier 1 has earned \
+             a look as the default",
+            approved * 100.0
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, text: &str, current: bool) -> MemoryEntry {
+        MemoryEntry {
+            id: id.into(),
+            file: "notes.md".into(),
+            text: text.into(),
+            helpful: 0,
+            harmful: 0,
+            source_session: None,
+            added_at: Some("2026-11-01".into()),
+            valid_until: (!current).then(|| "2026-11-20".into()),
+            superseded_by: None,
+            links: Vec::new(),
+            evidence: Vec::new(),
+            recheck: Vec::new(),
+        }
+    }
+
+    fn add(text: &str) -> Op {
+        Op::Add {
+            file: "notes.md".into(),
+            text: text.into(),
+            source: None,
+            evidence: Vec::new(),
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Op {
+        Op::Link {
+            from: from.into(),
+            to: to.into(),
+            relation: "builds_on".into(),
+        }
+    }
+
+    #[test]
+    fn a_pass_needs_new_turns_or_a_new_correction() {
+        let at = |user_turns, corrections| Material {
+            user_turns,
+            corrections,
+        };
+        assert!(!worth_a_pass(at(3, 0), None));
+        assert!(worth_a_pass(at(4, 0), None));
+        assert!(worth_a_pass(at(1, 1), None));
+        assert!(!worth_a_pass(at(6, 0), Some(at(4, 0))));
+        assert!(worth_a_pass(at(7, 0), Some(at(4, 0))));
+        assert!(worth_a_pass(at(5, 1), Some(at(4, 0))));
+        assert!(!worth_a_pass(at(5, 1), Some(at(4, 1))));
+    }
+
+    #[test]
+    fn what_the_human_already_saw_is_dropped() {
+        let rejected: HashSet<String> = ["the cache is warm at boot".to_string()].into();
+        let waiting = vec![add("Builds use the `dev` container"), link("p1", "p2")];
+        let ops = vec![
+            add("builds use the dev container"),
+            add("The cache is warm at boot"),
+            Op::Supersede {
+                id: "p4".into(),
+                by: None,
+            },
+            link("p1", "p2"),
+            link("p1", "p3"),
+            add("a new fact"),
+        ];
+        let (kept, dropped) = drop_known(ops, &waiting, &rejected);
+        assert_eq!(dropped, 4);
+        assert_eq!(kept.len(), 2);
+        assert!(matches!(&kept[0], Op::Link { to, .. } if to == "p3"));
+    }
+
+    #[test]
+    fn tiers_split_links_and_plain_adds_from_changes() {
+        let entries = vec![
+            entry("p1", "deploys go through the staging cluster first", true),
+            entry("p2", "the staging cluster runs on arm64 nodes", true),
+            entry("p3", "an old fact about the build", false),
+        ];
+        let ops = vec![
+            link("p1", "p2"),
+            link("p1", "p3"),
+            add("release notes live in docs/releases"),
+            add("deploys go through the staging cluster before production"),
+            Op::Archive { id: "p2".into() },
+        ];
+        let (auto, review) = split_tiers(ops.clone(), &entries, false, AutoTier::Links, None);
+        assert_eq!(auto.len(), 1, "only the link between current entries");
+        assert_eq!(review.len(), 4);
+
+        let (auto, review) = split_tiers(ops.clone(), &entries, false, AutoTier::Adds, None);
+        let auto_adds: Vec<&Op> = auto
+            .iter()
+            .filter(|op| matches!(op, Op::Add { .. }))
+            .collect();
+        assert_eq!(
+            auto_adds.len(),
+            1,
+            "the add that resembles p1 waits: {auto:?}"
+        );
+        assert!(review.iter().any(|op| matches!(op, Op::Archive { .. })));
+
+        let (auto, _) = split_tiers(ops.clone(), &entries, true, AutoTier::Adds, None);
+        assert!(auto.is_empty(), "untrusted content applies nothing");
+        let (auto, _) = split_tiers(ops, &entries, false, AutoTier::Off, None);
+        assert!(auto.is_empty());
+    }
+
+    #[test]
+    fn a_paired_add_and_a_correction_always_wait() {
+        let correction = Op::Add {
+            file: "notes.md".into(),
+            text: "never push to main directly".into(),
+            source: Some(crate::memory::CORRECTION_SOURCE.into()),
+            evidence: Vec::new(),
+        };
+        let (auto, _) = split_tiers(vec![correction], &[], false, AutoTier::Adds, None);
+        assert!(auto.is_empty());
+        let paired = vec![
+            add("signing moved to CI"),
+            Op::Supersede {
+                id: "p1".into(),
+                by: None,
+            },
+        ];
+        let (auto, _) = split_tiers(paired, &[], false, AutoTier::Adds, None);
+        assert!(auto.is_empty());
+    }
+
+    #[test]
+    fn repeats_go_quietly_above_tier_off() {
+        let notes = vec![
+            "not proposed, already in memory as p3: x".to_string(),
+            "resembles p4: \"y\"".to_string(),
+        ];
+        assert_eq!(quiet_notes(notes.clone(), AutoTier::Links).len(), 1);
+        assert_eq!(quiet_notes(notes, AutoTier::Off).len(), 2);
+    }
+
+    #[test]
+    fn promotion_waits_for_enough_good_reviews() {
+        assert_eq!(promotion_case(20, 20, 10, 0), None, "too few reviews");
+        assert_eq!(promotion_case(40, 30, 20, 0), None, "75% approved");
+        assert_eq!(promotion_case(40, 38, 20, 2), None, "10% replaced");
+        assert!(promotion_case(40, 38, 20, 1).is_some());
+    }
+}

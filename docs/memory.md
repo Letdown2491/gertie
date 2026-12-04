@@ -15,6 +15,8 @@ you open a new chat.
   keeping from it: **keep** them, **edit** (keeps them and opens the panel to change
   them), or **let it go**. Either way it never asks about that session again. Short
   sessions and hello-world chats don't produce one.
+- The same seal **between turns**: when the chat has been quiet for a little while after a few turns, Gertie looks for facts worth keeping without waiting for ✓. Sending a message stops it. A seal you leave unanswered for a day comes back once, in your next session in the project.
+- A seal marked **applied automatically** for the few changes too safe to ask about: by default, links between memories you already have. **Let it go** undoes them. Set `auto_apply = "adds"` under `[memory]` to also save brand-new facts this way, or `"off"` to review everything.
 - A **seal note** when the work relied on a memory, naming it; when a file it cites has
   changed, the note asks **still true** or **revise**.
 - A **weekly cleanup**: the first launch of each week merges duplicate memories and
@@ -22,8 +24,7 @@ you open a new chat.
   is plain markdown tracked by git, a bad cleanup is one `git checkout` away from
   undone.
 
-That's the whole interaction. Nothing enters memory without your approval, and turning
-it off is one switch in Settings.
+That's the whole interaction. Nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
 
 ## The two knobs
 

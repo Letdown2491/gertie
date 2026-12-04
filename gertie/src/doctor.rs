@@ -368,6 +368,26 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
                 println!("{line}");
             }
         }
+        // Automatic writes (#124): what landed unreviewed, what was
+        // undone, and whether the record argues for more.
+        let changes = memory.auto_changes(1000).unwrap_or_default();
+        if !changes.is_empty() {
+            let undone = changes.iter().filter(|change| change.undone).count();
+            println!(
+                "            {} applied automatically, {undone} undone (tier: {})",
+                changes.len(),
+                crate::config::Config::load()
+                    .map(|config| config.memory_auto_tier())
+                    .unwrap_or_default()
+                    .as_str()
+            );
+        }
+        if let Ok((reviewed, approved, applied, replaced)) = memory.promotion_inputs()
+            && let Some(case) =
+                gertie_core::memory_turn::promotion_case(reviewed, approved, applied, replaced)
+        {
+            println!("            {case}");
+        }
     }
 
     // The worktree ledger: every gertie-made worktree of this repo,
