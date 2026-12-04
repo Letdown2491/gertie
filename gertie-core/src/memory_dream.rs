@@ -321,16 +321,42 @@ fn share_slots(groups: Vec<Group>) -> Vec<Group> {
         })
         .collect();
     let mut out = Vec::new();
+    // Each entry is judged once per dream: an earlier group keeps it
+    // (on the daily driver's store p5 was judged flagged and alike,
+    // and kept twice).
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
     while out.len() < MAX_GROUPS && queues.iter().any(|queue| !queue.is_empty()) {
         for queue in &mut queues {
-            if out.len() < MAX_GROUPS
+            while out.len() < MAX_GROUPS
                 && let Some(group) = queue.pop_front()
             {
-                out.push(group);
+                if let Some(group) = without_taken(group, &taken) {
+                    taken.extend(group.entries.iter().map(|entry| entry.id.clone()));
+                    out.push(group);
+                    break;
+                }
             }
         }
     }
     out
+}
+
+/// A group less the entries an earlier group took, or `None` when
+/// what is left can't be judged: its subject is taken (a flagged,
+/// corrected or unused entry comes first), or fewer than two remain to
+/// compare (alike, shared file).
+fn without_taken(mut group: Group, taken: &std::collections::HashSet<String>) -> Option<Group> {
+    let compared = matches!(group.reason, Reason::Alike | Reason::SharedFile);
+    if !compared
+        && group
+            .entries
+            .first()
+            .is_some_and(|subject| taken.contains(&subject.id))
+    {
+        return None;
+    }
+    group.entries.retain(|entry| !taken.contains(&entry.id));
+    (!compared || group.entries.len() >= 2).then_some(group)
 }
 
 /// A file's text at the hash an entry recorded, when git still has it.
@@ -912,7 +938,12 @@ mod tests {
             files: Vec::new(),
         };
         let mut groups: Vec<Group> = (0..10).map(|_| group(Reason::Flagged)).collect();
-        groups.push(group(Reason::Alike));
+        // An alike group needs two entries to compare.
+        let (_tmp, store) = store(ALIKE, DECISIONS);
+        groups.push(Group {
+            entries: store.scan().into_iter().take(2).collect(),
+            ..group(Reason::Alike)
+        });
         groups.push(group(Reason::Unused));
         let picked: Vec<Reason> = share_slots(groups).iter().map(|g| g.reason).collect();
         assert_eq!(picked.len(), MAX_GROUPS);
@@ -921,6 +952,58 @@ mod tests {
             &[Reason::Flagged, Reason::Alike, Reason::Unused]
         );
         assert_eq!(picked.iter().filter(|r| **r == Reason::Flagged).count(), 6);
+    }
+
+    #[test]
+    fn an_entry_is_judged_once_per_dream() {
+        let (_tmp, store) = store(ALIKE, DECISIONS);
+        let entries = store.scan();
+        let pick = |ids: &[&str]| -> Vec<MemoryEntry> {
+            ids.iter()
+                .map(|id| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.id == *id)
+                        .expect("entry")
+                        .clone()
+                })
+                .collect()
+        };
+        let ids: Vec<&str> = entries
+            .iter()
+            .take(4)
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let group = |reason, ids: &[&str]| Group {
+            reason,
+            entries: pick(ids),
+            files: Vec::new(),
+        };
+        let picked = share_slots(vec![
+            group(Reason::Flagged, &[ids[0]]),
+            // Keeps the other three once the flagged one is taken.
+            group(Reason::Alike, &[ids[0], ids[1], ids[2]]),
+            // Only one left to compare: skipped.
+            group(Reason::SharedFile, &[ids[1], ids[3]]),
+            // Its subject was judged already: skipped.
+            group(Reason::Unused, &[ids[2]]),
+        ]);
+        let judged: Vec<(Reason, Vec<String>)> = picked
+            .iter()
+            .map(|group| {
+                (
+                    group.reason,
+                    group.entries.iter().map(|entry| entry.id.clone()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            judged,
+            vec![
+                (Reason::Flagged, vec![ids[0].to_string()]),
+                (Reason::Alike, vec![ids[1].to_string(), ids[2].to_string()]),
+            ]
+        );
     }
 
     #[test]
