@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Dreaming shows a changed file as a diff (#126); already in the tree via gpui-component.
+similar = "2.7"
 async-stream = "0.3"
 base64 = "0.22"
 futures-core = { version = "0.3", features = ["alloc"] }

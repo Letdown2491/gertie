@@ -21,6 +21,8 @@ pub const MAX_GROUPS: usize = 8;
 pub const MAX_GROUP: usize = 6;
 /// Characters of a cited file shown with a flagged entry, per version.
 const EXCERPT_CHARS: usize = 2000;
+/// Characters of a changed file's diff shown with a flagged entry.
+const DIFF_CHARS: usize = 4000;
 /// Tokens of new text a dream may propose across its ops.
 pub const DREAM_BUDGET: usize = 1200;
 /// Sessions an unused entry must have sat through (#127).
@@ -136,15 +138,23 @@ pub fn candidates(store: &MemoryStore) -> Vec<Group> {
         let mut files = Vec::new();
         for path in &changed {
             if let Some(cited) = entry.evidence.iter().find(|cited| &cited.path == path) {
-                if let Some(before) = recorded_version(store, &cited.hash) {
-                    files.push((format!("{path} when the entry was written"), before));
-                }
                 let now = store
                     .workspace_root()
-                    .and_then(|root| std::fs::read_to_string(root.join(path)).ok())
-                    .map(|text| excerpt(&text))
-                    .unwrap_or_else(|| "(the file is gone)".into());
-                files.push((format!("{path} now"), now));
+                    .and_then(|root| std::fs::read_to_string(root.join(path)).ok());
+                files.push(match (recorded_version(store, &cited.hash), now) {
+                    // The change itself, not a cut of the whole file: a
+                    // cut once let the model read "past the excerpt" as
+                    // "removed" and propose a wrong update.
+                    (Some(before), Some(now)) => (
+                        format!("{path}: what changed since the entry was written"),
+                        diff(&before, &now),
+                    ),
+                    (_, None) => (format!("{path} now"), "(the file is gone)".into()),
+                    (None, Some(now)) => (
+                        format!("{path} now (its earlier version is not in git)"),
+                        excerpt(&now),
+                    ),
+                });
             }
         }
         let mut members = vec![(*entry).clone()];
@@ -281,11 +291,46 @@ pub fn candidates(store: &MemoryStore) -> Vec<Group> {
         });
     }
 
-    groups
+    let fresh: Vec<Group> = groups
         .into_iter()
         .filter(|group| matches!(store.extracted(&group.key()), Ok(false)))
-        .take(MAX_GROUPS)
-        .collect()
+        .collect();
+    share_slots(fresh)
+}
+
+/// The dream's slots, taken in turns by kind (flagged first in each
+/// round), so a store with many changed files still gets its alike and
+/// unused entries judged. On the daily driver's store (2026-12-04)
+/// flagged entries alone took all eight slots.
+fn share_slots(groups: Vec<Group>) -> Vec<Group> {
+    const ORDER: [Reason; 5] = [
+        Reason::Flagged,
+        Reason::Corrections,
+        Reason::Alike,
+        Reason::SharedFile,
+        Reason::Unused,
+    ];
+    let mut queues: Vec<std::collections::VecDeque<Group>> = ORDER
+        .iter()
+        .map(|reason| {
+            groups
+                .iter()
+                .filter(|group| group.reason == *reason)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let mut out = Vec::new();
+    while out.len() < MAX_GROUPS && queues.iter().any(|queue| !queue.is_empty()) {
+        for queue in &mut queues {
+            if out.len() < MAX_GROUPS
+                && let Some(group) = queue.pop_front()
+            {
+                out.push(group);
+            }
+        }
+    }
+    out
 }
 
 /// A file's text at the hash an entry recorded, when git still has it.
@@ -300,7 +345,32 @@ fn recorded_version(store: &MemoryStore, hash: &str) -> Option<String> {
     output
         .status
         .success()
-        .then(|| excerpt(&String::from_utf8_lossy(&output.stdout)))
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// A unified diff with three lines of context, cut at [`DIFF_CHARS`]
+/// with a note saying the rest is unseen, not absent.
+fn diff(before: &str, now: &str) -> String {
+    let text = similar::TextDiff::from_lines(before, now)
+        .unified_diff()
+        .context_radius(3)
+        .to_string();
+    if text.is_empty() {
+        return "(no line changes)".into();
+    }
+    if text.len() <= DIFF_CHARS {
+        return text;
+    }
+    let mut end = DIFF_CHARS;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n... (the diff goes on for {} more characters, not shown; what isn't shown \
+         is unseen, not removed)",
+        &text[..end],
+        text.len() - end
+    )
 }
 
 fn excerpt(text: &str) -> String {
@@ -815,11 +885,42 @@ mod tests {
             flagged[0]
                 .files
                 .iter()
-                .any(|(title, text)| title == "src/pool.rs now" && text.contains("= 12")),
+                .any(|(title, text)| title.starts_with("src/pool.rs") && text.contains("= 12")),
             "{:?}",
             flagged[0].files
         );
-        assert!(prompt(flagged[0]).contains("### src/pool.rs now"));
+        assert!(prompt(flagged[0]).contains("### src/pool.rs"));
+    }
+
+    #[test]
+    fn a_diff_shows_the_change_and_says_when_it_is_cut() {
+        let before: String = (0..400).map(|n| format!("line {n}\n")).collect();
+        let now = before.replace("line 200\n", "line 200 changed\n");
+        let shown = diff(&before, &now);
+        assert!(shown.contains("-line 200\n+line 200 changed"), "{shown}");
+        assert!(!shown.contains("line 5\n"), "context only near the change");
+        assert_eq!(diff("a\n", "a\n"), "(no line changes)");
+        let rewritten: String = (0..2000).map(|n| format!("other {n}\n")).collect();
+        assert!(diff(&before, &rewritten).contains("unseen, not removed"));
+    }
+
+    #[test]
+    fn every_kind_gets_a_slot_before_any_gets_two() {
+        let group = |reason| Group {
+            reason,
+            entries: Vec::new(),
+            files: Vec::new(),
+        };
+        let mut groups: Vec<Group> = (0..10).map(|_| group(Reason::Flagged)).collect();
+        groups.push(group(Reason::Alike));
+        groups.push(group(Reason::Unused));
+        let picked: Vec<Reason> = share_slots(groups).iter().map(|g| g.reason).collect();
+        assert_eq!(picked.len(), MAX_GROUPS);
+        assert_eq!(
+            &picked[..3],
+            &[Reason::Flagged, Reason::Alike, Reason::Unused]
+        );
+        assert_eq!(picked.iter().filter(|r| **r == Reason::Flagged).count(), 6);
     }
 
     #[test]
