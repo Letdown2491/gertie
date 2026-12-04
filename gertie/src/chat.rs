@@ -3595,6 +3595,24 @@ impl ChatView {
                 proposal.notes.join("\n")
             )
         };
+        // Correction reach (#127): sessions that used an entry this card
+        // would retire.
+        let reach: Vec<String> = proposal
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                gertie_core::Op::Supersede { id, .. } | gertie_core::Op::Archive { id } => {
+                    store.reach_line(id)
+                }
+                gertie_core::Op::Merge { drop, .. } => store.reach_line(drop),
+                _ => None,
+            })
+            .collect();
+        let summary = if reach.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n\nused before:\n{}", reach.join("\n"))
+        };
         let summary = if proposal.unsupported.is_empty() {
             summary
         } else {

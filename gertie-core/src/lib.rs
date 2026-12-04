@@ -37,7 +37,8 @@ pub use agent_loop::{
 };
 pub use directory_instructions::INSTRUCTIONS_CAP;
 pub use memory::{
-    CorrectionStep, Link, MemoryEntry, MemoryHit, MemoryStore, Op, Tier, blob_hash, correction_walk,
+    CorrectionStep, Health, Link, MemoryEntry, MemoryHit, MemoryStore, Op, RecallSource, Tier,
+    blob_hash, correction_walk,
 };
 pub use permissions::{
     AskFilter, ModeScope, PendingAsk, PermissionBroker, PermissionMode, PromptSource, TurnToken,
@@ -283,6 +284,19 @@ impl SessionStore {
              );
              CREATE INDEX IF NOT EXISTS messages_by_session
                  ON messages(session_id, id);
+             -- The recall log (#127): every memory entry a session's
+             -- model was given, and how. Keyed by the tier root, since
+             -- ids are only unique within one.
+             CREATE TABLE IF NOT EXISTS memory_recalls (
+                 session_id INTEGER NOT NULL,
+                 root TEXT NOT NULL,
+                 entry_id TEXT NOT NULL,
+                 source TEXT NOT NULL,
+                 recalled_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                 PRIMARY KEY (session_id, root, entry_id, source)
+             );
+             CREATE INDEX IF NOT EXISTS memory_recalls_by_entry
+                 ON memory_recalls(root, entry_id);
              CREATE TABLE IF NOT EXISTS queued_followups (
                  id INTEGER PRIMARY KEY,
                  session_id INTEGER NOT NULL REFERENCES sessions(id),
@@ -1059,6 +1073,10 @@ impl SessionStore {
         )?;
         transaction.execute(
             "DELETE FROM queued_followups WHERE session_id = ?1",
+            [session_id.0 as i64],
+        )?;
+        transaction.execute(
+            "DELETE FROM memory_recalls WHERE session_id = ?1",
             [session_id.0 as i64],
         )?;
         transaction.execute("DELETE FROM sessions WHERE id = ?1", [session_id.0 as i64])?;

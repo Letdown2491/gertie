@@ -275,19 +275,7 @@ fn failed(result: &str) -> bool {
 /// The ids a `search_memory` result names, its `[p12] file, added …`
 /// hit lines (the format the tool writes, `gertie-tools` memory.rs).
 pub fn memory_hit_ids(result: &str) -> Vec<String> {
-    result
-        .lines()
-        .filter_map(|line| {
-            // View results carry the file's entry lines, which begin
-            // with the "- " bullet; search hits begin at the bracket.
-            let line = line.trim_start_matches("- ").trim_start();
-            let rest = line.strip_prefix('[')?;
-            let (id, after) = rest.split_once(']')?;
-            let valid =
-                !id.is_empty() && id.len() <= 16 && id.chars().all(|c| c.is_ascii_alphanumeric());
-            (valid && after.starts_with(' ')).then(|| id.to_string())
-        })
-        .collect()
+    gertie_core::memory::listed_ids(result)
 }
 
 /// A tool path as a normalized workspace-relative path: `./a/../b.rs`
