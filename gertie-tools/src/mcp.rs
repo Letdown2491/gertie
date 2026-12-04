@@ -192,7 +192,11 @@ impl McpClient {
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::null())
+            // Third-party code: none of your keys unless its own `env`
+            // config names them, which lands after (#147).
+            .env_clear()
+            .envs(crate::child_env());
         for (key, value) in env {
             cmd.env(key, value);
         }

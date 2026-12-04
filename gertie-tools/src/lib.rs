@@ -250,14 +250,81 @@ where
 
 /// Kills a command and everything it started: the child leads its own
 /// process group, so a `cargo build` under `sh -c` dies with the shell.
+/// One syscall (#147, from #3 by mptfire): no `kill` program to find on
+/// PATH, which a flatpak or a doctored PATH could lack or replace.
 fn kill_group(child: &mut std::process::Child) {
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    // SAFETY: killpg only sends a signal; the id is our own child's,
+    // which leads its group (process_group(0) at spawn).
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Environment names the config holds keys in (`api_key_env`): never
+/// passed to a child, whatever they look like (#147).
+static DENIED_ENV: std::sync::RwLock<std::collections::BTreeSet<String>> =
+    std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+/// Names the user's config passes through though they look like
+/// credentials (`[security] keep_env`, e.g. `GH_TOKEN` for `gh`).
+static KEPT_ENV: std::sync::RwLock<std::collections::BTreeSet<String>> =
+    std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+/// Tells the tools which environment names carry credentials (`denied`,
+/// added to what is known; a removed endpoint's key stays denied for the
+/// run) and which credential-shaped names the user lets through
+/// (`kept`, replaced). Called at startup and on every settings reload.
+pub fn set_credential_env(
+    denied: impl IntoIterator<Item = String>,
+    kept: impl IntoIterator<Item = String>,
+) {
+    if let Ok(mut known) = DENIED_ENV.write() {
+        known.extend(denied.into_iter().filter(|name| !name.is_empty()));
+    }
+    if let Ok(mut known) = KEPT_ENV.write() {
+        *known = kept.into_iter().collect();
+    }
+}
+
+/// Whether a variable name reads as a credential: API_KEY, TOKEN,
+/// SECRET, PASSWORD, PASSWD, CREDENTIAL or NSEC anywhere in it, case
+/// aside (from #3 by mptfire). `TOKENIZERS_PARALLELISM` tunes a
+/// tokenizer library and stays.
+fn secret_shaped(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if upper == "TOKENIZERS_PARALLELISM" {
+        return false;
+    }
+    [
+        "API_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "NSEC",
+    ]
+    .iter()
+    .any(|word| upper.contains(word))
+}
+
+/// The environment a child (a bash command, an MCP server) starts from
+/// (#147): Gertie's own, less the credentials, so a command the model
+/// runs can't read your API keys. A denylist, not an allowlist: PATH,
+/// HOME, SSH_AUTH_SOCK, toolchain settings and the rest pass, so builds
+/// and pushes work as they do in your shell. Names that aren't UTF-8
+/// pass through untouched.
+pub fn child_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let denied = DENIED_ENV.read().map(|set| set.clone()).unwrap_or_default();
+    let kept = KEPT_ENV.read().map(|set| set.clone()).unwrap_or_default();
+    std::env::vars_os()
+        .filter(|(name, _)| match name.to_str() {
+            Some(name) => kept.contains(name) || (!denied.contains(name) && !secret_shaped(name)),
+            None => true,
+        })
+        .collect()
 }
 
 macro_rules! rooted {
@@ -974,7 +1041,10 @@ impl Tool for Bash {
                     .arg(&args.command)
                     .current_dir(&root)
                     .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
+                    .stderr(std::process::Stdio::piped())
+                    // Without your keys (#147).
+                    .env_clear()
+                    .envs(child_env());
                 // Its own process group, so a kill reaches what it
                 // starts.
                 std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -1431,6 +1501,56 @@ mod tests {
         // New files and ordinary files open exactly as before.
         assert!(open_write_trunc_nofollow(&dir.path().join("brand-new.txt"), "new").is_ok());
         assert!(open_write_trunc_nofollow(&dir.path().join("real.txt"), "real").is_ok());
+    }
+
+    /// #147 (from #3 by mptfire): a command the model runs can't read
+    /// your keys. Credential-shaped names and the config's own key
+    /// names are withheld; `keep_env` lets one through; the working set
+    /// stays.
+    #[test]
+    fn bash_children_start_without_credentials() {
+        // SAFETY: test-only, names unique to this test.
+        unsafe {
+            std::env::set_var("GERTIE_T147_API_KEY", "shaped");
+            std::env::set_var("GERTIE_T147_PLAIN", "configured");
+            std::env::set_var("GERTIE_T147_TOKEN", "kept");
+            std::env::set_var("GERTIE_T147_VISIBLE", "fine");
+        }
+        set_credential_env(
+            ["GERTIE_T147_PLAIN".to_string()],
+            ["GERTIE_T147_TOKEN".to_string()],
+        );
+        let dir = workspace();
+        let tool = Bash::new(dir.path().into());
+        let seen = await_sync(tool.run(r#"{"command": "env"}"#)).unwrap();
+        assert!(!seen.contains("shaped"), "a key-shaped name leaked");
+        assert!(!seen.contains("configured"), "an api_key_env name leaked");
+        assert!(
+            seen.contains("GERTIE_T147_TOKEN=kept"),
+            "keep_env lets it through"
+        );
+        assert!(
+            seen.contains("GERTIE_T147_VISIBLE=fine"),
+            "ordinary names pass"
+        );
+        assert!(seen.contains("PATH="), "the working set stays");
+        assert!(secret_shaped("BRAVE_API_KEY") && secret_shaped("gh_token"));
+        assert!(!secret_shaped("TOKENIZERS_PARALLELISM") && !secret_shaped("SSH_AUTH_SOCK"));
+    }
+
+    /// #147: a timeout takes the whole tree, not just `sh`.
+    #[test]
+    fn a_timeout_kills_what_the_command_started() {
+        let dir = workspace();
+        let marker = dir.path().join("survived");
+        let tool = Bash::new(dir.path().into());
+        let command = format!("(sleep 3 && touch {}) & sleep 30", marker.display());
+        let result = await_sync(
+            tool.run(&serde_json::json!({ "command": command, "timeout": 1 }).to_string()),
+        );
+        assert!(result.unwrap_err().contains("timed out"));
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!marker.exists(), "a grandchild outlived the timeout");
     }
 
     #[test]

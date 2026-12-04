@@ -142,6 +142,13 @@ pub struct SecurityConfig {
     /// `Some` = the user's file set it.
     #[serde(default)]
     pub allow_private_fetch: Option<bool>,
+    /// Credential-shaped environment variables still passed to bash
+    /// commands and MCP servers (#147), e.g. `["GH_TOKEN"]` so `gh`
+    /// keeps working. Everything named like a key (API_KEY, TOKEN,
+    /// SECRET, PASSWORD...) and every `api_key_env` is withheld
+    /// otherwise. The user's file only: a project overlay can't set it.
+    #[serde(default)]
+    pub keep_env: Vec<String>,
 }
 
 /// `[routing]` (#43): a cheap, fast scout model for the reading work
@@ -1044,6 +1051,30 @@ impl Config {
     /// Loads the user config. A missing file is an empty config; a file
     /// that fails to parse is a *reported* error, never a silent fallback,
     /// the caller shows it in the UI.
+    /// The environment names this config holds keys in (#147): every
+    /// endpoint's and the search backend's `api_key_env`.
+    pub fn credential_env_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .endpoints
+            .iter()
+            .filter_map(|endpoint| endpoint.api_key_env.clone())
+            .collect();
+        names.extend(
+            self.search
+                .as_ref()
+                .and_then(|search| search.api_key_env.clone()),
+        );
+        names
+    }
+
+    /// Tells the tools what to withhold from child processes (#147).
+    pub fn register_credentials(&self) {
+        gertie_tools::set_credential_env(
+            self.credential_env_names(),
+            self.security.keep_env.clone(),
+        );
+    }
+
     pub fn load() -> Result<Self, String> {
         match Self::path() {
             Some(path) => Self::load_from(&path),

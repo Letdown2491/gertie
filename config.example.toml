@@ -65,6 +65,12 @@ api_key_env = "MY_API_KEY"
 # run free.
 # [security]
 # sandbox_bash = true
+#
+# Bash commands and MCP servers start without your credentials: every
+# api_key_env above, and any variable named like a key (API_KEY, TOKEN,
+# SECRET, PASSWORD, PASSWD, CREDENTIAL, NSEC). List the ones a command
+# genuinely needs, such as GH_TOKEN for `gh`. Only this file can set it.
+# keep_env = ["GH_TOKEN"]
 
 # The permission mode new sessions open in: "supervised" (every write
 # and command prompts), "accept_edits" (checkpointed file edits run
