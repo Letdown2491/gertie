@@ -205,7 +205,7 @@ Return ONLY the JSON array, no prose.\n\nSession:\n{digest}"
 
 /// One proposed op, parsed and ready for review. The proposal keeps
 /// the raw op so applying it after approval is the store's own path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Proposal {
     pub ops: Vec<Op>,
     /// Ops dropped because their support quote isn't in the session
@@ -226,6 +226,11 @@ pub struct Proposal {
     /// What started it (#124): settle, compaction, turn, verified,
     /// cleanup or stale. The review record keeps it per verdict.
     pub trigger: &'static str,
+    /// Flagged entries a dream judged still true (#126): approving the
+    /// card clears their flags.
+    pub keeps: Vec<String>,
+    /// Gate keys the decision spends, either way (a dream's groups).
+    pub spends: Vec<String>,
 }
 
 /// Parses the model's JSON array into ops. A parse failure is a None
@@ -403,9 +408,14 @@ pub async fn run_extraction(
     index: &str,
     touched: &[String],
 ) -> Result<String, String> {
-    let prompt = extraction_prompt(digest, index, touched);
+    complete(provider, &extraction_prompt(digest, index, touched)).await
+}
+
+/// One request, no tools, the stream drained to its text: the call
+/// extraction and dreaming (#126) both make.
+pub async fn complete(provider: Arc<dyn Provider>, prompt: &str) -> Result<String, String> {
     let request = Request {
-        messages: vec![crate::request::WireMessage::user(&prompt)],
+        messages: vec![crate::request::WireMessage::user(prompt)],
         tools: Vec::new(),
         // No output cap, the same budget a chat turn gets: a reasoning
         // model spends tokens on thinking before any content arrives,

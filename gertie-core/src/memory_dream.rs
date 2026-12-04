@@ -1,0 +1,940 @@
+//! Dreaming v2 (#126): consolidation that judges small groups and never
+//! rewrites the store.
+//!
+//! Three steps. Rust picks candidate groups with no model: entries that
+//! read alike or cite the same file, entries flagged by a changed file
+//! or a correction, corrections worth promoting to AGENTS.md, and
+//! entries no session has used. The model judges one group per call, in
+//! the op vocabulary plus `keep` and `promote`. Rust validates every op
+//! against the group (ids current and in the group, merges inside one
+//! tier and file, text within budget) and drops the rest with a reason.
+//! What survives goes to one review card; only new links apply on their
+//! own, through the automatic-write changelog (#124).
+
+use crate::memory::{MemoryEntry, MemoryStore, Op};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Groups judged per dream: a bound on the calls a dream makes.
+pub const MAX_GROUPS: usize = 8;
+/// Entries in one group, so the model judges a handful at a time.
+pub const MAX_GROUP: usize = 6;
+/// Characters of a cited file shown with a flagged entry, per version.
+const EXCERPT_CHARS: usize = 2000;
+/// Tokens of new text a dream may propose across its ops.
+pub const DREAM_BUDGET: usize = 1200;
+/// Sessions an unused entry must have sat through (#127).
+const UNUSED_SESSIONS: usize = 5;
+
+/// Why a group was picked; the prompt says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// An entry's cited file changed, or something it rested on was
+    /// corrected.
+    Flagged,
+    /// Corrections that repeat, or one confirmed often: rule material.
+    Corrections,
+    /// Entries that share most of their terms.
+    Alike,
+    /// Entries that cite the same file.
+    SharedFile,
+    /// Entries no session used despite chances to (#127).
+    Unused,
+}
+
+impl Reason {
+    fn describe(self) -> &'static str {
+        match self {
+            Reason::Flagged => {
+                "These entries are flagged: a file one cites has changed since it was written, \
+                 or an entry it rested on was corrected. Decide whether each still holds."
+            }
+            Reason::Corrections => {
+                "These are the user's corrections, repeated or confirmed. Decide whether one \
+                 is a standing rule that belongs in AGENTS.md, and whether any repeat another."
+            }
+            Reason::Alike => {
+                "These entries share most of their words. Some may state the same fact, or \
+                 contradict each other."
+            }
+            Reason::SharedFile => {
+                "These entries cite the same file. Some may overlap, contradict, or depend on \
+                 each other."
+            }
+            Reason::Unused => {
+                "No session has used these entries, though several touched what they are \
+                 about. Decide whether each still earns its place."
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::Flagged => "flagged",
+            Reason::Corrections => "corrections",
+            Reason::Alike => "alike",
+            Reason::SharedFile => "shared file",
+            Reason::Unused => "unused",
+        }
+    }
+}
+
+/// A candidate group: the entries, and for flagged ones, what their
+/// cited files were and are.
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub reason: Reason,
+    pub entries: Vec<MemoryEntry>,
+    /// (title, text) blocks shown after the entries.
+    pub files: Vec<(String, String)>,
+}
+
+impl Group {
+    /// Stable for one set of entries in one state: a group judged once
+    /// is not judged again until one of them changes.
+    pub fn key(&self) -> String {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(self.reason.as_str());
+        for entry in &self.entries {
+            hasher.update(&entry.id);
+            hasher.update(&entry.text);
+            hasher.update(entry.recheck.join(","));
+            for cited in &entry.evidence {
+                hasher.update(&cited.hash);
+            }
+        }
+        for (title, text) in &self.files {
+            hasher.update(title);
+            hasher.update(text);
+        }
+        format!("dream-{:x}", hasher.finalize())
+    }
+}
+
+fn tier(id: &str) -> char {
+    id.chars().next().unwrap_or('p')
+}
+
+/// The candidate step: no model, ordered by what most needs a look,
+/// at most [`MAX_GROUPS`], each group not yet judged in this state.
+pub fn candidates(store: &MemoryStore) -> Vec<Group> {
+    let entries = store.scan();
+    let current: Vec<&MemoryEntry> = entries
+        .iter()
+        .filter(|entry| entry.valid_until.is_none())
+        .collect();
+    let mut groups = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    // Flagged entries, one per group, with their files.
+    for entry in &current {
+        let changed = store.changed_evidence(entry);
+        if changed.is_empty() && entry.recheck.is_empty() {
+            continue;
+        }
+        let mut files = Vec::new();
+        for path in &changed {
+            if let Some(cited) = entry.evidence.iter().find(|cited| &cited.path == path) {
+                if let Some(before) = recorded_version(store, &cited.hash) {
+                    files.push((format!("{path} when the entry was written"), before));
+                }
+                let now = store
+                    .workspace_root()
+                    .and_then(|root| std::fs::read_to_string(root.join(path)).ok())
+                    .map(|text| excerpt(&text))
+                    .unwrap_or_else(|| "(the file is gone)".into());
+                files.push((format!("{path} now"), now));
+            }
+        }
+        let mut members = vec![(*entry).clone()];
+        for corrected in &entry.recheck {
+            if let Some(other) = entries.iter().find(|other| &other.id == corrected) {
+                members.push(other.clone());
+            }
+        }
+        seen.insert(entry.id.clone());
+        groups.push(Group {
+            reason: Reason::Flagged,
+            entries: members,
+            files,
+        });
+    }
+
+    // Entries alike, joined transitively, inside one tier.
+    let mut parent: BTreeMap<String, String> = BTreeMap::new();
+    fn find(parent: &mut BTreeMap<String, String>, id: &str) -> String {
+        let next = parent.get(id).cloned().unwrap_or_else(|| id.to_string());
+        if next == id {
+            return next;
+        }
+        let root = find(parent, &next);
+        parent.insert(id.to_string(), root.clone());
+        root
+    }
+    let owned: Vec<MemoryEntry> = current.iter().map(|entry| (*entry).clone()).collect();
+    for entry in &current {
+        let paths: Vec<String> = entry
+            .evidence
+            .iter()
+            .map(|cited| cited.path.clone())
+            .collect();
+        let prefix = tier(&entry.id).to_string();
+        let others: Vec<MemoryEntry> = owned
+            .iter()
+            .filter(|other| other.id != entry.id)
+            .cloned()
+            .collect();
+        for found in crate::memory_reconcile::similar(&others, &prefix, &entry.text, &paths) {
+            let (a, b) = (find(&mut parent, &entry.id), find(&mut parent, &found.id));
+            if a != b {
+                parent.insert(b, a);
+            }
+        }
+    }
+    let mut alike: BTreeMap<String, Vec<MemoryEntry>> = BTreeMap::new();
+    for entry in &current {
+        let root = find(&mut parent, &entry.id);
+        alike.entry(root).or_default().push((*entry).clone());
+    }
+    for (_, members) in alike {
+        if members.len() < 2 {
+            continue;
+        }
+        let corrections = members
+            .iter()
+            .all(|entry| entry.origin() == crate::memory::Origin::Correction);
+        for chunk in members.chunks(MAX_GROUP).filter(|chunk| chunk.len() >= 2) {
+            seen.extend(chunk.iter().map(|entry| entry.id.clone()));
+            groups.push(Group {
+                reason: if corrections {
+                    Reason::Corrections
+                } else {
+                    Reason::Alike
+                },
+                entries: chunk.to_vec(),
+                files: Vec::new(),
+            });
+        }
+    }
+
+    // A correction confirmed again and again is a rule.
+    for entry in &current {
+        if entry.origin() == crate::memory::Origin::Correction
+            && entry.helpful >= 2
+            && !seen.contains(&entry.id)
+        {
+            seen.insert(entry.id.clone());
+            groups.push(Group {
+                reason: Reason::Corrections,
+                entries: vec![(*entry).clone()],
+                files: Vec::new(),
+            });
+        }
+    }
+
+    // Entries citing one file, not already grouped.
+    let mut by_file: BTreeMap<String, Vec<MemoryEntry>> = BTreeMap::new();
+    for entry in &current {
+        if seen.contains(&entry.id) {
+            continue;
+        }
+        for cited in &entry.evidence {
+            by_file
+                .entry(cited.path.clone())
+                .or_default()
+                .push((*entry).clone());
+        }
+    }
+    for (_, members) in by_file {
+        let fresh: Vec<MemoryEntry> = members
+            .into_iter()
+            .filter(|entry| !seen.contains(&entry.id))
+            .collect();
+        if fresh.len() < 2 {
+            continue;
+        }
+        for chunk in fresh.chunks(MAX_GROUP).filter(|chunk| chunk.len() >= 2) {
+            seen.extend(chunk.iter().map(|entry| entry.id.clone()));
+            groups.push(Group {
+                reason: Reason::SharedFile,
+                entries: chunk.to_vec(),
+                files: Vec::new(),
+            });
+        }
+    }
+
+    // Entries nobody used, the most passed-over first.
+    let unused: Vec<MemoryEntry> = store
+        .retirement_candidates(UNUSED_SESSIONS)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|candidate| !seen.contains(&candidate.entry.id))
+        .map(|candidate| candidate.entry)
+        .take(MAX_GROUP)
+        .collect();
+    if !unused.is_empty() {
+        groups.push(Group {
+            reason: Reason::Unused,
+            entries: unused,
+            files: Vec::new(),
+        });
+    }
+
+    groups
+        .into_iter()
+        .filter(|group| matches!(store.extracted(&group.key()), Ok(false)))
+        .take(MAX_GROUPS)
+        .collect()
+}
+
+/// A file's text at the hash an entry recorded, when git still has it.
+fn recorded_version(store: &MemoryStore, hash: &str) -> Option<String> {
+    let root = store.workspace_root()?;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["cat-file", "-p", hash])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| excerpt(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn excerpt(text: &str) -> String {
+    if text.len() <= EXCERPT_CHARS {
+        return text.to_string();
+    }
+    let mut end = EXCERPT_CHARS;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n... ({} more characters)",
+        &text[..end],
+        text.len() - end
+    )
+}
+
+/// The one prompt a group gets.
+pub fn prompt(group: &Group) -> String {
+    let entries: String = group
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut line = format!("- [{}] {} (file {}", entry.id, entry.text, entry.file);
+            if let Some(added) = &entry.added_at {
+                line.push_str(&format!("; added {added}"));
+            }
+            line.push_str(match entry.origin() {
+                crate::memory::Origin::Correction => "; the user's correction",
+                crate::memory::Origin::Verified => "; a check seen passing",
+                crate::memory::Origin::Web => "; from a session that read web content",
+                crate::memory::Origin::Extracted => "; extracted from a session",
+                crate::memory::Origin::Direct => "; saved directly",
+            });
+            if !entry.evidence.is_empty() {
+                let paths: Vec<&str> = entry
+                    .evidence
+                    .iter()
+                    .map(|cited| cited.path.as_str())
+                    .collect();
+                line.push_str(&format!("; cites {}", paths.join(", ")));
+            }
+            if !entry.recheck.is_empty() {
+                line.push_str(&format!(
+                    "; rested on {}, which was corrected",
+                    entry.recheck.join(", ")
+                ));
+            }
+            if entry.valid_until.is_some() {
+                line.push_str("; already retired, context only");
+            }
+            line.push_str(")\n");
+            line
+        })
+        .collect();
+    let files: String = group
+        .files
+        .iter()
+        .map(|(title, text)| format!("\n### {title}\n{text}\n"))
+        .collect();
+    format!(
+        "You are consolidating a coding agent's long-term memory of a project. {}\n\n\
+         Judge only the entries below. Answer with a JSON array of ops, each with a short \
+         \"reason\":\n\
+         - {{\"op\":\"merge\",\"keep\":\"pA\",\"drop\":\"pB\",\"text\":\"...\"}}: two entries \
+         state the same fact; keep the older id, text is the one-line fact\n\
+         - {{\"op\":\"supersede\",\"id\":\"pOld\",\"by\":\"pNew\"}}: two entries contradict and \
+         one is newer or matches the file\n\
+         - {{\"op\":\"update\",\"id\":\"pN\",\"text\":\"...\"}}: still true, but the wording no \
+         longer matches the file\n\
+         - {{\"op\":\"archive\",\"id\":\"pN\"}}: no longer holds, nothing replaces it\n\
+         - {{\"op\":\"link\",\"from\":\"pA\",\"to\":\"pB\",\"relation\":\"builds_on\"}}: \
+         relation is one of relates_to, solves, causes, builds_on, replaces\n\
+         - {{\"op\":\"keep\",\"id\":\"pN\"}}: a flagged entry still holds as written\n\
+         - {{\"op\":\"promote\",\"id\":\"pN\",\"rule\":\"...\"}}: a correction that should be \
+         a standing AGENTS.md rule, written as one imperative line\n\
+         Return [] when nothing should change. Change nothing you are unsure of. Return ONLY \
+         the JSON array.\n\nEntries:\n{entries}{files}",
+        group.reason.describe()
+    )
+}
+
+/// One group's judgement, validated.
+#[derive(Debug, Clone, Default)]
+pub struct Judgement {
+    pub ops: Vec<Op>,
+    /// Flagged entries the model says still hold.
+    pub keeps: Vec<String>,
+    /// (id, AGENTS.md line).
+    pub promotes: Vec<(String, String)>,
+    /// One line per op kept, its reason, for the card.
+    pub reasons: Vec<String>,
+    /// What validation dropped, and why.
+    pub dropped: Vec<String>,
+}
+
+/// Parses the model's answer and keeps only ops the group allows. An
+/// unparseable answer is an error; a bad op is a dropped line.
+pub fn judge(raw: &str, group: &Group) -> Result<Judgement, String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let inner = inner
+        .strip_suffix("```")
+        .map(str::trim_end)
+        .unwrap_or(inner);
+    let value: serde_json::Value =
+        serde_json::from_str(inner).map_err(|error| format!("unparseable judgement: {error}"))?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| "a judgement must be a JSON array".to_string())?;
+    let member = |id: &str| {
+        group
+            .entries
+            .iter()
+            .find(|entry| entry.id == id && entry.valid_until.is_none())
+    };
+    let mut out = Judgement::default();
+    let mut retired: BTreeSet<String> = BTreeSet::new();
+    let mut spent = 0usize;
+    for item in items.iter().take(16) {
+        let field = |name: &str| {
+            item[name]
+                .as_str()
+                // Wide enough that an over-long text is seen as one and
+                // dropped, not cut to fit.
+                .map(|value| crate::sanitize_untrusted(value, 4096).trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let reason = field("reason").unwrap_or_default();
+        let kind = field("op").unwrap_or_default();
+        let mut drop = |why: String| out.dropped.push(format!("{kind}: {why}"));
+        let text_ok = |text: &str, spent: &mut usize| {
+            let cost = text.len() / 4 + 1;
+            if text.len() > 512 || *spent + cost > DREAM_BUDGET {
+                return false;
+            }
+            *spent += cost;
+            true
+        };
+        let op = match kind.as_str() {
+            "merge" => {
+                let (Some(keep), Some(gone), Some(text)) =
+                    (field("keep"), field("drop"), field("text"))
+                else {
+                    drop("needs keep, drop and text".into());
+                    continue;
+                };
+                match (member(&keep), member(&gone)) {
+                    (Some(a), Some(b)) if a.id != b.id => {
+                        if tier(&a.id) != tier(&b.id) || a.file != b.file {
+                            drop(format!("{keep} and {gone} are in different files or tiers"));
+                            continue;
+                        }
+                        if !text_ok(&text, &mut spent) {
+                            drop("text over budget".into());
+                            continue;
+                        }
+                        if !retired.insert(gone.clone()) {
+                            drop(format!("{gone} is retired twice"));
+                            continue;
+                        }
+                        Op::Merge {
+                            keep,
+                            drop: gone,
+                            text,
+                        }
+                    }
+                    _ => {
+                        drop(format!(
+                            "{keep} or {gone} is not a current entry of the group"
+                        ));
+                        continue;
+                    }
+                }
+            }
+            "supersede" => {
+                let (Some(id), Some(by)) = (field("id"), field("by")) else {
+                    drop("needs id and by".into());
+                    continue;
+                };
+                if id == by || member(&id).is_none() || member(&by).is_none() {
+                    drop(format!(
+                        "{id} by {by} is not two current entries of the group"
+                    ));
+                    continue;
+                }
+                if !retired.insert(id.clone()) {
+                    drop(format!("{id} is retired twice"));
+                    continue;
+                }
+                Op::Supersede { id, by: Some(by) }
+            }
+            "update" => {
+                let (Some(id), Some(text)) = (field("id"), field("text")) else {
+                    drop("needs id and text".into());
+                    continue;
+                };
+                if member(&id).is_none() {
+                    drop(format!("{id} is not a current entry of the group"));
+                    continue;
+                }
+                if !text_ok(&text, &mut spent) {
+                    drop("text over budget".into());
+                    continue;
+                }
+                Op::Update { id, text }
+            }
+            "archive" => {
+                let Some(id) = field("id") else {
+                    drop("needs id".into());
+                    continue;
+                };
+                if member(&id).is_none() || !retired.insert(id.clone()) {
+                    drop(format!(
+                        "{id} is not a current entry of the group, or retired twice"
+                    ));
+                    continue;
+                }
+                Op::Archive { id }
+            }
+            "link" => {
+                let (Some(from), Some(to)) = (field("from"), field("to")) else {
+                    drop("needs from and to".into());
+                    continue;
+                };
+                let relation = field("relation").unwrap_or_else(|| "relates_to".into());
+                if from == to
+                    || member(&from).is_none()
+                    || member(&to).is_none()
+                    || !crate::memory::RELATIONS.contains(&relation.as_str())
+                {
+                    drop(format!(
+                        "{from} {relation} {to} is not a link the group allows"
+                    ));
+                    continue;
+                }
+                Op::Link { from, to, relation }
+            }
+            "keep" => {
+                match field("id").filter(|id| member(id).is_some()) {
+                    Some(id) => {
+                        out.reasons.push(format!("keep {id}: {reason}"));
+                        out.keeps.push(id);
+                    }
+                    None => drop("not a current entry of the group".into()),
+                }
+                continue;
+            }
+            "promote" => {
+                match (field("id").filter(|id| member(id).is_some()), field("rule")) {
+                    (Some(id), Some(rule)) if rule.len() <= 300 => {
+                        out.reasons.push(format!("promote {id}: {reason}"));
+                        out.promotes.push((id, rule));
+                    }
+                    _ => drop("needs a group entry and a one-line rule".into()),
+                }
+                continue;
+            }
+            other => {
+                drop(format!("unknown op {other:?}"));
+                continue;
+            }
+        };
+        out.reasons.push(format!("{}: {reason}", describe_op(&op)));
+        out.ops.push(op);
+    }
+    Ok(out)
+}
+
+fn describe_op(op: &Op) -> String {
+    match op {
+        Op::Merge { keep, drop, .. } => format!("merge {drop} into {keep}"),
+        Op::Supersede { id, by } => format!("supersede {id} by {}", by.as_deref().unwrap_or("?")),
+        Op::Update { id, .. } => format!("update {id}"),
+        Op::Archive { id } => format!("archive {id}"),
+        Op::Link { from, to, relation } => format!("link {from} {relation} {to}"),
+        Op::Add { file, .. } => format!("add to {file}"),
+    }
+}
+
+/// Entries voted wrong (harmful two or more past helpful): archives
+/// proposed without a model, for the same card. Votes are the human's
+/// own judgement, but the archive still waits for review.
+pub fn voted_down(entries: &[MemoryEntry]) -> Vec<Op> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.valid_until.is_none() && entry.harmful >= 2 && entry.harmful >= entry.helpful + 2
+        })
+        .map(|entry| Op::Archive {
+            id: entry.id.clone(),
+        })
+        .collect()
+}
+
+/// One dream's outcome across its groups.
+#[derive(Debug, Clone, Default)]
+pub struct Dream {
+    pub judgement: Judgement,
+    /// Group keys judged (spent once the card is decided).
+    pub keys: Vec<String>,
+    /// Groups whose call or answer failed.
+    pub failed: Vec<String>,
+}
+
+/// Judges each group with one call. Ops that touch an id an earlier
+/// group already retired are dropped; the vote pass leads.
+pub async fn dream(
+    provider: Arc<dyn crate::Provider>,
+    groups: Vec<Group>,
+    entries: &[MemoryEntry],
+) -> Dream {
+    let mut out = Dream::default();
+    for op in voted_down(entries) {
+        if let Op::Archive { id } = &op {
+            out.judgement
+                .reasons
+                .push(format!("archive {id}: voted wrong in the memory panel"));
+        }
+        out.judgement.ops.push(op);
+    }
+    for group in groups {
+        let raw = crate::memory_extract::complete(provider.clone(), &prompt(&group)).await;
+        match raw.and_then(|raw| judge(&raw, &group)) {
+            Ok(judgement) => {
+                out.keys.push(group.key());
+                let taken: BTreeSet<String> = out.judgement.ops.iter().flat_map(op_ids).collect();
+                for (op, reason) in judgement.ops.into_iter().zip(
+                    judgement
+                        .reasons
+                        .iter()
+                        .filter(|line| !line.starts_with("keep ") && !line.starts_with("promote ")),
+                ) {
+                    if op_ids(&op).iter().any(|id| taken.contains(id)) {
+                        out.judgement
+                            .dropped
+                            .push(format!("{}: another group changed it", describe_op(&op)));
+                        continue;
+                    }
+                    out.judgement.reasons.push(reason.clone());
+                    out.judgement.ops.push(op);
+                }
+                out.judgement.reasons.extend(
+                    judgement
+                        .reasons
+                        .into_iter()
+                        .filter(|line| line.starts_with("keep ") || line.starts_with("promote ")),
+                );
+                out.judgement.keeps.extend(judgement.keeps);
+                out.judgement.promotes.extend(judgement.promotes);
+                out.judgement.dropped.extend(judgement.dropped);
+            }
+            Err(error) => out
+                .failed
+                .push(format!("{}: {error}", group.reason.as_str())),
+        }
+    }
+    out
+}
+
+/// The ids an op changes (a link changes its `from` line).
+fn op_ids(op: &Op) -> Vec<String> {
+    match op {
+        Op::Merge { keep, drop, .. } => vec![keep.clone(), drop.clone()],
+        Op::Supersede { id, .. } | Op::Update { id, .. } | Op::Archive { id } => vec![id.clone()],
+        Op::Link { .. } | Op::Add { .. } => Vec::new(),
+    }
+}
+
+/// The changelog line block for `dreams/dream-DATE.md`.
+pub fn changelog(date: &str, dream: &Dream, applied: &[String], outcome: &str) -> String {
+    let mut text = format!("## dream {date}\n\n");
+    for line in &dream.judgement.reasons {
+        text.push_str(&format!("- proposed: {line}\n"));
+    }
+    for (id, rule) in &dream.judgement.promotes {
+        text.push_str(&format!("- promote {id} to AGENTS.md: {rule}\n"));
+    }
+    for line in applied {
+        text.push_str(&format!("- applied automatically: {line}\n"));
+    }
+    for line in &dream.judgement.dropped {
+        text.push_str(&format!("- dropped: {line}\n"));
+    }
+    for line in &dream.failed {
+        text.push_str(&format!("- failed: {line}\n"));
+    }
+    text.push_str(&format!("- {outcome}\n\n"));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Event, Request};
+
+    /// Answers each call with the next reply, and keeps the prompts.
+    struct Scripted {
+        replies: std::sync::Mutex<Vec<String>>,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Scripted {
+        fn new(replies: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                replies: std::sync::Mutex::new(
+                    replies.iter().rev().map(|r| r.to_string()).collect(),
+                ),
+                prompts: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl crate::Provider for Scripted {
+        fn stream(&self, request: Request) -> futures_core::stream::BoxStream<'static, Event> {
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(format!("{:?}", request.messages));
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| "[]".into());
+            Box::pin(futures_util::stream::iter(vec![
+                Event::Token { delta: reply },
+                Event::Done,
+            ]))
+        }
+    }
+
+    /// A store over a tempdir workspace, `lines` in gotchas.md and
+    /// `others` in decisions.md, with src/pool.rs on disk.
+    fn store(lines: &str, others: &str) -> (tempfile::TempDir, MemoryStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let tier = tmp.path().join(".gertie/memory");
+        std::fs::create_dir_all(&tier).unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/pool.rs"),
+            "pub const POOL_SIZE: usize = 8;\n",
+        )
+        .unwrap();
+        let hash = crate::blob_hash(b"pub const POOL_SIZE: usize = 8;\n");
+        std::fs::write(tier.join("gotchas.md"), lines.replace("HASH", &hash)).unwrap();
+        std::fs::write(tier.join("decisions.md"), others.replace("HASH", &hash)).unwrap();
+        let store = MemoryStore::open(
+            tier,
+            tmp.path().join("global"),
+            Arc::new(crate::SessionStore::open(std::path::Path::new(":memory:")).unwrap()),
+        );
+        (tmp, store)
+    }
+
+    const ALIKE: &str = "\
+        - [p1] helpful=0 harmful=0 integration tests need the postgres container running locally first [source: added: 2026-10-01]\n\
+        - [p2] helpful=0 harmful=0 start the postgres container locally before running integration tests [source: added: 2026-11-01]\n\
+        - [p3] helpful=0 harmful=0 POOL_SIZE in src/pool.rs must stay 8 for the CI runners [source: added: 2026-10-01] [evidence: src/pool.rs@HASH]\n";
+    const DECISIONS: &str = "\
+        - [p4] helpful=0 harmful=0 raise POOL_SIZE in src/pool.rs to 16 for throughput [source: added: 2026-11-15] [evidence: src/pool.rs@HASH]\n";
+
+    #[test]
+    fn candidates_group_alike_entries_and_shared_files_once() {
+        let (_tmp, store) = store(ALIKE, DECISIONS);
+        let groups = candidates(&store);
+        let shape: Vec<(Reason, Vec<String>)> = groups
+            .iter()
+            .map(|group| {
+                (
+                    group.reason,
+                    group.entries.iter().map(|entry| entry.id.clone()).collect(),
+                )
+            })
+            .collect();
+        assert!(
+            shape.contains(&(Reason::Alike, vec!["p1".into(), "p2".into()])),
+            "{shape:?}"
+        );
+        assert!(
+            shape.iter().any(|(reason, ids)| *reason != Reason::Flagged
+                && ids.contains(&"p3".to_string())
+                && ids.contains(&"p4".to_string())),
+            "the pool entries meet: {shape:?}"
+        );
+        // A judged group is not judged again in the same state.
+        for group in &groups {
+            store.mark_extracted(&group.key(), None).unwrap();
+        }
+        assert!(candidates(&store).is_empty());
+    }
+
+    #[test]
+    fn a_flagged_entry_comes_with_its_file_now() {
+        let (tmp, store) = store(ALIKE, DECISIONS);
+        std::fs::write(
+            tmp.path().join("src/pool.rs"),
+            "pub const POOL_SIZE: usize = 12;\n",
+        )
+        .unwrap();
+        let groups = candidates(&store);
+        let flagged: Vec<&Group> = groups
+            .iter()
+            .filter(|group| group.reason == Reason::Flagged)
+            .collect();
+        assert_eq!(flagged.len(), 2, "p3 and p4 cite the changed file");
+        assert!(
+            flagged[0]
+                .files
+                .iter()
+                .any(|(title, text)| title == "src/pool.rs now" && text.contains("= 12")),
+            "{:?}",
+            flagged[0].files
+        );
+        assert!(prompt(flagged[0]).contains("### src/pool.rs now"));
+    }
+
+    #[test]
+    fn a_dream_proposes_merges_and_supersedes_and_drops_what_the_group_forbids() {
+        let (_tmp, store) = store(ALIKE, DECISIONS);
+        let groups: Vec<Group> = candidates(&store)
+            .into_iter()
+            .filter(|group| group.reason != Reason::Unused)
+            .collect();
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        let provider = Scripted::new(&[
+            r#"[{"op":"merge","keep":"p1","drop":"p2","text":"start the postgres container before integration tests","reason":"same fact"},
+                {"op":"archive","id":"p9","reason":"not in the group"}]"#,
+            r#"```json
+            [{"op":"supersede","id":"p3","by":"p4","reason":"p4 is newer"},
+             {"op":"merge","keep":"p3","drop":"p4","text":"x","reason":"different files"},
+             {"op":"update","id":"p4","text":"TEXT","reason":"too long"}]
+            ```"#
+                .replace("TEXT", &"y".repeat(600))
+                .as_str(),
+        ]);
+        let entries = store.scan();
+        let dream = crate::testing::block_on(dream(provider.clone(), groups, &entries));
+        let kinds: Vec<String> = dream.judgement.ops.iter().map(describe_op).collect();
+        assert_eq!(kinds, vec!["merge p2 into p1", "supersede p3 by p4"]);
+        assert_eq!(
+            dream.judgement.dropped.len(),
+            3,
+            "{:?}",
+            dream.judgement.dropped
+        );
+        assert!(
+            dream
+                .judgement
+                .dropped
+                .iter()
+                .any(|line| line.contains("p9"))
+        );
+        assert!(
+            dream
+                .judgement
+                .dropped
+                .iter()
+                .any(|line| line.contains("different files"))
+        );
+        assert!(
+            dream
+                .judgement
+                .dropped
+                .iter()
+                .any(|line| line.contains("budget"))
+        );
+        assert_eq!(dream.keys.len(), 2);
+        let prompts = provider.prompts.lock().unwrap();
+        assert!(
+            prompts[0].contains("[p1]") && !prompts[0].contains("[p4]"),
+            "one group per call"
+        );
+    }
+
+    #[test]
+    fn a_flagged_entry_is_kept_and_a_repeated_correction_promoted() {
+        let (tmp, store) = store(
+            "- [p1] helpful=3 harmful=0 never run cargo on the host, use the build script [source: correction; added: 2026-10-01]\n",
+            DECISIONS,
+        );
+        std::fs::write(
+            tmp.path().join("src/pool.rs"),
+            "pub const POOL_SIZE: usize = 16;\n",
+        )
+        .unwrap();
+        let groups = candidates(&store);
+        let reasons: Vec<Reason> = groups.iter().map(|group| group.reason).collect();
+        assert_eq!(reasons, vec![Reason::Flagged, Reason::Corrections]);
+        let provider = Scripted::new(&[
+            r#"[{"op":"keep","id":"p4","reason":"the file now says 16"}]"#,
+            r#"[{"op":"promote","id":"p1","rule":"Never run cargo on the host; use ./scripts/build.sh.","reason":"confirmed three times"}]"#,
+        ]);
+        let dream = crate::testing::block_on(dream(provider, groups, &store.scan()));
+        assert_eq!(dream.judgement.keeps, vec!["p4".to_string()]);
+        assert_eq!(
+            dream.judgement.promotes,
+            vec![(
+                "p1".to_string(),
+                "Never run cargo on the host; use ./scripts/build.sh.".to_string()
+            )]
+        );
+        assert!(dream.judgement.ops.is_empty());
+        let log = changelog("2026-12-04", &dream, &[], "waiting for review");
+        assert!(
+            log.contains("promote p1 to AGENTS.md: Never run cargo"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn votes_propose_archives_and_a_bad_answer_fails_its_group_only() {
+        let (_tmp, store) = store(
+            "- [p1] helpful=0 harmful=3 the deploy needs a VPN [source: added: 2026-10-01]\n",
+            "",
+        );
+        let entries = store.scan();
+        assert_eq!(voted_down(&entries).len(), 1);
+        let group = Group {
+            reason: Reason::Alike,
+            entries: entries.clone(),
+            files: Vec::new(),
+        };
+        let provider = Scripted::new(&["not json"]);
+        let dream = crate::testing::block_on(dream(provider, vec![group], &entries));
+        assert_eq!(dream.judgement.ops.len(), 1, "the vote archive stands");
+        assert_eq!(dream.failed.len(), 1);
+        assert!(
+            dream.keys.is_empty(),
+            "a failed group is judged again next time"
+        );
+    }
+}

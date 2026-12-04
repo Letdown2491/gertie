@@ -178,9 +178,10 @@ api_key_env = "MY_API_KEY"
 ## Endpoint name for the session-end extraction call. Absent = the
 ## scout's, if [routing] names one, else the session's own endpoint.
 #extract_endpoint = "ppq"
-## Consolidate (merge duplicates, archive counter-dead entries,
-## rebuild the index) at most this often, riding the startup sweep.
-## Default 7; zero = never.
+## Consolidate at most this often (days): small groups of overlapping,
+## flagged or unused memories, judged one model call per group, in a
+## quiet moment after a turn. Suggestions wait on one card; only new
+## links apply without asking. Default 7; zero = never.
 #dream_days = 7
 ## What extraction may write without asking (each on a card whose
 ## "let it go" undoes it): "links" (default: links between memories

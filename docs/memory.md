@@ -19,10 +19,7 @@ you open a new chat.
 - A seal marked **applied automatically** for the few changes too safe to ask about: by default, links between memories you already have. **Let it go** undoes them. Set `auto_apply = "adds"` under `[memory]` to also save brand-new facts this way, or `"off"` to review everything.
 - A **seal note** when the work relied on a memory, naming it; when a file it cites has
   changed, the note asks **still true** or **revise**.
-- A **weekly cleanup**: the first launch of each week merges duplicate memories and
-  archives ones you marked wrong. It writes a changelog you can read, and since memory
-  is plain markdown tracked by git, a bad cleanup is one `git checkout` away from
-  undone.
+- A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for **keep**. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
 
 That's the whole interaction. Nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
 
@@ -37,7 +34,7 @@ remembered without asking. Documented in `config.example.toml`.
 ## If something's remembered wrong
 
 Open the memory panel and mark it **wrong**, or **forget** it outright; entries marked
-wrong often enough get archived by the weekly cleanup. Or edit the files directly, they're plain markdown at
+wrong often enough are offered for archiving at the weekly cleanup. Or edit the files directly, they're plain markdown at
 `.gertie/memory/` (facts about this repo, committable) and
 `~/.local/share/gertie/memory/` (facts about you, all projects). Every entry traces
 back to the session that produced it, so a wrong memory shows its receipt.

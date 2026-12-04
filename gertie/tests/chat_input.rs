@@ -586,6 +586,101 @@ fn an_automatic_link_lands_on_a_card_that_can_undo_it() {
     assert!(waiting(&store).is_empty(), "a decided card no longer waits");
 }
 
+/// Answers every request with one canned reply.
+struct CannedReply(String);
+
+impl gertie_core::Provider for CannedReply {
+    fn stream(
+        &self,
+        _request: gertie_core::Request,
+    ) -> futures_util::stream::BoxStream<'static, gertie_core::Event> {
+        Box::pin(futures_util::stream::iter(vec![
+            gertie_core::Event::Token {
+                delta: self.0.clone(),
+            },
+            gertie_core::Event::Done,
+        ]))
+    }
+}
+
+/// #126: a dream judges a group of alike entries; its new link applies
+/// on an undoable card, its merge waits on the dream card, and keep
+/// applies it and logs the review in dreams/.
+#[test]
+fn a_dream_links_on_its_own_and_merges_only_when_kept() {
+    let (mut fixture, dir) = fixture_with_memory();
+    std::fs::create_dir_all(dir.path().join("project")).unwrap();
+    std::fs::write(
+        dir.path().join("project/gotchas.md"),
+        "- [p1] helpful=0 harmful=0 integration tests need the postgres container running locally first [source: added: 2026-10-01]\n\
+         - [p2] helpful=0 harmful=0 start the postgres container locally before running integration tests [source: added: 2026-11-01]\n\
+         - [p3] helpful=0 harmful=0 the postgres container for integration tests listens locally on port 5433 [source: added: 2026-11-02]\n",
+    )
+    .unwrap();
+    let store = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .memory_store_for_test()
+            .expect("a store")
+    });
+    store.sync().unwrap();
+    let reply = r#"[{"op":"merge","keep":"p1","drop":"p2","text":"start the postgres container before integration tests","reason":"same fact"},
+                    {"op":"link","from":"p3","to":"p1","relation":"relates_to","reason":"same container"}]"#;
+    let task = fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        view.update(cx, |chat, cx| {
+            chat.dream_for_test(Arc::new(CannedReply(reply.into())), cx)
+        })
+    });
+    assert!(task.is_some(), "a first dream is due");
+    let task = task.unwrap();
+    fixture.cx.run_until_parked();
+    drop(task);
+    pump(&mut fixture, 5);
+    let entry = |id: &str| {
+        store
+            .scan()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .unwrap()
+    };
+    assert!(!entry("p3").links.is_empty(), "the link applied on its own");
+    assert!(
+        entry("p2").valid_until.is_none(),
+        "the merge waits for review"
+    );
+    assert!(dir.path().join("project/dreams/.last-dream").exists());
+    fixture.act(|window, cx| window.click("keep-1", cx));
+    pump(&mut fixture, 5);
+    assert!(entry("p2").valid_until.is_some(), "keep merged p2 into p1");
+    let log: String = std::fs::read_dir(dir.path().join("project/dreams"))
+        .unwrap()
+        .flatten()
+        .filter(|file| file.file_name().to_string_lossy().starts_with("dream-"))
+        .map(|file| std::fs::read_to_string(file.path()).unwrap())
+        .collect();
+    assert!(
+        log.contains("proposed: merge p2 into p1: same fact"),
+        "{log}"
+    );
+    assert!(
+        log.contains("applied automatically: link p3 relates_to p1"),
+        "{log}"
+    );
+    assert!(log.contains("reviewed: kept"), "{log}");
+    // The groups are spent: the cadence and the gate both say no.
+    let again = fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        view.update(cx, |chat, cx| {
+            chat.dream_for_test(Arc::new(CannedReply("[]".into())), cx)
+        })
+    });
+    assert!(again.is_none(), "not due again for a week");
+}
+
 /// The settle's proposal is a seal in the words (#54): keep writes
 /// the entry, let it go writes nothing, and either way the seal stays
 /// as a record of the answer, its buttons gone.
