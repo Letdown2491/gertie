@@ -916,7 +916,9 @@ impl Tool for Bash {
     fn description(&self) -> String {
         "Run a shell command in the workspace via `sh -c`. Output \
          (stdout and stderr) is captured and truncated; long-running \
-         commands are killed at the timeout. Requires approval."
+         commands are killed at the timeout. Requires approval. Give a \
+         `description`: a few plain words saying what the command does, \
+         shown to the person watching."
             .into()
     }
 
@@ -925,6 +927,7 @@ impl Tool for Bash {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "the shell command"},
+                "description": {"type": "string", "description": "what the command does, in a few plain words for the person watching, e.g. \"Read the config loader\" or \"Run the tests\""},
                 "timeout": {"type": "integer", "description": "seconds before the command is killed (default 30)"}
             },
             "required": ["command"]

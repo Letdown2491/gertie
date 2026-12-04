@@ -3152,7 +3152,7 @@ fn a_chat_only_turn_keeps_the_last_work_in_view() {
             .work_lines_for_test()
     });
     assert!(
-        lines.iter().any(|line| line.contains("cargo test")),
+        lines.iter().any(|line| line.contains("Ran the tests")),
         "the last work stays in view: {lines:?}"
     );
 }
