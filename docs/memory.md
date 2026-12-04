@@ -21,15 +21,11 @@ you open a new chat.
   changed, the note asks **still true** or **revise**.
 - A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for **keep**. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
 
-That's the whole interaction. Nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
+That's the whole interaction. Beyond the links on an **applied automatically** seal, nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
 
 ## The two knobs
 
-Settings has a Memory section: a switch for memory itself and a switch for
-the weekly cleanup. Like every setting there, a switch saves the moment you flip it.
-One thing stays in `config.toml` on purpose: `extract_endpoint` (which model makes
-the proposals). Proposals only ever apply through your answer on the seal: nothing is
-remembered without asking. Documented in `config.example.toml`.
+Settings has a Memory section: a switch for memory itself and a switch for the weekly cleanup. Like every setting there, a switch saves the moment you flip it. Two things stay in `config.toml` on purpose: `extract_endpoint` (which model makes the proposals) and `auto_apply` (what may apply without asking: `"links"` by default, `"adds"` for new facts too, `"off"` for nothing). Everything else applies only through your answer on the seal. Documented in `config.example.toml`.
 
 ## If something's remembered wrong
 
@@ -54,9 +50,7 @@ and credentials in config or env, never in either.
 Memory is markdown files, one line per fact, each carrying its source session and a
 date. A capped index (600 tokens) is shown to the model every request, frozen per
 session so prompt caching works; everything else the model fetches on demand with a
-search tool. Proposals come from one cheap model call at session end. The cleanup is a
-deterministic pass, no model, so it can't invent a merge. Nothing is ever deleted;
-superseded entries gain a marker and stay in the file for history.
+search tool. Proposals come from one model call over the conversation, at session end and, a few times in a long session, between turns; ones you turned down in the last month aren't suggested again. The weekly cleanup picks small groups of entries in Rust (alike, sharing a file, flagged, never used) and asks the model about each group on its own; every suggestion is checked against its group, so it can only merge, retire or link entries it was shown. Nothing is ever deleted; superseded entries gain a marker and stay in the file for history.
 
 An entry is one line, with its markers in brackets at the end:
 
@@ -72,11 +66,15 @@ An entry is one line, with its markers in brackets at the end:
 - `[superseded by: p31; valid until: ...]` says what replaced an entry and when. An
   entry retired with nothing to replace it says only `[valid until: ...]`.
 
+## Memory from a cloned repo
+
+A repo can ship its own `.gertie/memory`, so Gertie treats those files as untrusted text. The files an entry cites are read only when they resolve inside the workspace and are ordinary files of reasonable size: an entry citing `~/.ssh/id_rsa`, `/etc/passwd` or `/dev/zero` is treated as citing a missing file, never read. Review a cloned repo's memory the way you'd review its `AGENTS.md`.
+
 ## Where an entry came from
 
 Every entry the model sees says how it got there, so it can weigh it: `[from: correction]` is your own rule, from a denial where you said why; `[from: verified]` is a check Gertie saw pass; `[from: extracted]` came from an earlier session's proposals; `[from: web, verify]` came from a session that read web content, and the model is told to check it against the code before acting on it. Unmarked entries were saved directly. The memory panel says the same in words.
 
-Proposals have to show their source. Each fact the session-end model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved. It also prints a memory health summary: entries by state, flags waiting for you, how many current entries no session has used yet, and acceptance by kind of proposal. Gertie keeps a log of which entries each session was given, so retiring an entry tells you which earlier sessions used it.
+Proposals have to show their source. Each fact the model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved. It also prints a memory health summary: entries by state, flags waiting for you, how many current entries no session has used yet, and acceptance by kind of proposal. Gertie keeps a log of which entries each session was given, so retiring an entry tells you which earlier sessions used it.
 
 ## Checks that passed
 
