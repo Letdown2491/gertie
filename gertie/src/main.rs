@@ -45,9 +45,12 @@ fn main() {
         Ok(gertie::cli::Command::Eval {
             config,
             baselines,
+            runs,
             endpoints,
             settings,
-        }) => std::process::exit(gertie::eval::run(config, endpoints, settings, baselines)),
+        }) => std::process::exit(gertie::eval::run(
+            config, endpoints, settings, baselines, runs,
+        )),
         Err(error) => {
             eprintln!("error: {}\n\n{}", error.0, gertie::cli::usage());
             std::process::exit(2);
