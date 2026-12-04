@@ -489,7 +489,7 @@ pub struct ChatView {
     turn_extract: Option<gpui_kit::Task<()>>,
     /// Per session, what it held at its last finished pass, so a pass
     /// runs only on new material.
-    extract_marks: std::collections::HashMap<u64, gertie_core::memory_turn::Material>,
+    extract_marks: std::collections::HashMap<u64, gertie_core::memory_turn::Passes>,
     /// Automatic writes waiting on keep or undo (#124), by card id: the
     /// changelog rows and the proposal they came from.
     pending_memory_undo: std::collections::HashMap<
@@ -3455,8 +3455,15 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 // A pass that ran, whatever it found, spends the
                 // material it saw; an error spends nothing.
-                if proposal.is_ok() {
-                    this.extract_marks.insert(session_id.0, material);
+                if proposal.is_ok() && turn {
+                    let count = last_mark.map_or(0, |mark| mark.count) + 1;
+                    this.extract_marks.insert(
+                        session_id.0,
+                        gertie_core::memory_turn::Passes {
+                            last: material,
+                            count,
+                        },
+                    );
                 }
                 match proposal {
                     Err(error) => {

@@ -66,20 +66,35 @@ impl Material {
 }
 
 /// User turns a session needs before its first pass, and new ones
-/// before each pass after: a pass per turn would be a model call per
-/// turn, mostly for nothing.
+/// before its second; the gap doubles after each pass (3, 6, 12...).
+/// A flat gap was a model call every three turns: replayed over the
+/// daily driver's sessions (2026-12-04), one 350-turn session would
+/// have made 117 passes, each re-reading the session's digest. Doubling
+/// with the cap made 22 across all sessions, at most 6 in one.
 pub const FIRST_PASS_TURNS: usize = 4;
 pub const NEXT_PASS_TURNS: usize = 3;
+/// Turn-boundary passes per session, whatever happens; settle still
+/// runs its own pass after.
+pub const MAX_TURN_PASSES: usize = 6;
 
-/// Whether a finished turn is worth a pass, given what the session
-/// held at the last one. A new correction always is: one denial with
+/// What a session had at its last pass, and how many it has had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Passes {
+    pub last: Material,
+    pub count: usize,
+}
+
+/// Whether a finished turn is worth a pass, given the session's passes
+/// so far. A new correction always is, within the cap: one denial with
 /// a reason is the whole lesson.
-pub fn worth_a_pass(now: Material, last: Option<Material>) -> bool {
-    match last {
+pub fn worth_a_pass(now: Material, before: Option<Passes>) -> bool {
+    match before {
         None => now.corrections > 0 || now.user_turns >= FIRST_PASS_TURNS,
-        Some(last) => {
-            now.corrections > last.corrections
-                || now.user_turns >= last.user_turns + NEXT_PASS_TURNS
+        Some(before) if before.count >= MAX_TURN_PASSES => false,
+        Some(before) => {
+            let gap = NEXT_PASS_TURNS << (before.count.saturating_sub(1)).min(8);
+            now.corrections > before.last.corrections
+                || now.user_turns >= before.last.user_turns + gap
         }
     }
 }
@@ -275,13 +290,21 @@ mod tests {
             user_turns,
             corrections,
         };
+        let after = |last, count| Some(Passes { last, count });
         assert!(!worth_a_pass(at(3, 0), None));
         assert!(worth_a_pass(at(4, 0), None));
         assert!(worth_a_pass(at(1, 1), None));
-        assert!(!worth_a_pass(at(6, 0), Some(at(4, 0))));
-        assert!(worth_a_pass(at(7, 0), Some(at(4, 0))));
-        assert!(worth_a_pass(at(5, 1), Some(at(4, 0))));
-        assert!(!worth_a_pass(at(5, 1), Some(at(4, 1))));
+        assert!(!worth_a_pass(at(6, 0), after(at(4, 0), 1)));
+        assert!(worth_a_pass(at(7, 0), after(at(4, 0), 1)));
+        assert!(worth_a_pass(at(5, 1), after(at(4, 0), 1)));
+        assert!(!worth_a_pass(at(5, 1), after(at(4, 1), 1)));
+        // The gap doubles: 3 after the first pass, 6 after the second.
+        assert!(!worth_a_pass(at(12, 0), after(at(7, 0), 2)));
+        assert!(worth_a_pass(at(13, 0), after(at(7, 0), 2)));
+        assert!(!worth_a_pass(at(24, 0), after(at(13, 0), 3)));
+        assert!(worth_a_pass(at(25, 0), after(at(13, 0), 3)));
+        // The cap holds even for a correction.
+        assert!(!worth_a_pass(at(90, 5), after(at(40, 0), MAX_TURN_PASSES)));
     }
 
     #[test]
