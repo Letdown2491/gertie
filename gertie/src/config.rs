@@ -134,6 +134,14 @@ pub struct SecurityConfig {
     /// set it; `None` = unset, a lower tier decides.
     #[serde(default)]
     pub sandbox_bash: Option<bool>,
+    /// What a sandboxed command may reach on the network (#148):
+    /// "off" (the default; the sandbox limits writes only), "tcp"
+    /// (TCP connects and binds refused, kernel 6.7+) or "all" (its own
+    /// network namespace: no TCP, UDP, DNS or ICMP). Anything but "off"
+    /// turns the sandbox on. An unknown value reads as "all": a typo
+    /// fails closed.
+    #[serde(default)]
+    pub sandbox_network: Option<String>,
     /// Let web_fetch reach private-network targets, localhost dev
     /// servers, the LAN, tailnets. Off by default: the model has no
     /// business probing a router or a cloud-metadata endpoint. The
@@ -271,6 +279,10 @@ pub struct ProjectSecurity {
     /// built-in default, only the user's file may un-sandbox.
     #[serde(default)]
     pub sandbox_bash: Option<Inheritable<bool>>,
+    /// "tcp" or "all" (#148): a repo may close the network, never open
+    /// it; "off" here stands down to your config's choice.
+    #[serde(default)]
+    pub sandbox_network: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -1185,6 +1197,46 @@ impl Config {
         })
     }
 
+    /// The sandbox's network policy (#148): your config, else the
+    /// repo overlay's (which may only close), else open.
+    pub fn resolve_sandbox_network(
+        &self,
+        overlay: Option<&ProjectOverlay>,
+    ) -> gertie_tools::sandbox::Network {
+        use gertie_tools::sandbox::Network;
+        let parse = |raw: &str| Network::parse(raw).unwrap_or(Network::All);
+        if let Some(raw) = &self.security.sandbox_network {
+            return parse(raw);
+        }
+        overlay
+            .and_then(|overlay| overlay.security.as_ref())
+            .and_then(|security| security.sandbox_network.as_deref())
+            .map(parse)
+            .unwrap_or_default()
+    }
+
+    /// Whether bash runs sandboxed: `sandbox_bash`, or any network
+    /// policy (closing the network needs the sandbox to carry it).
+    pub fn sandbox_on(&self, overlay: Option<&ProjectOverlay>) -> bool {
+        self.resolve_sandbox_bash(overlay).value
+            || self.resolve_sandbox_network(overlay) != gertie_tools::sandbox::Network::Open
+    }
+
+    /// The sandbox for bash in `root`, when one is on, with its
+    /// network policy.
+    pub fn sandbox_for(
+        &self,
+        root: &Path,
+        overlay: Option<&ProjectOverlay>,
+    ) -> Option<std::sync::Arc<gertie_tools::sandbox::Sandbox>> {
+        self.sandbox_on(overlay).then(|| {
+            std::sync::Arc::new(
+                gertie_tools::sandbox::Sandbox::new(root.to_path_buf())
+                    .with_network(self.resolve_sandbox_network(overlay)),
+            )
+        })
+    }
+
     /// The private-fetch gate: your config, else closed. Open is a
     /// posture only the user's config may name. A repo's dev server
     /// may be the whole point of the checkout, but the repo does not
@@ -1681,6 +1733,40 @@ mod tests {
     /// The chain: your config outranks the repo's overlay, which
     /// outranks the built-in default; explicit "inherit" in the
     /// overlay stands down to the default.
+    /// #148: the network policy is yours, else the repo's (which may
+    /// only close it), else open; a typo fails closed; any policy turns
+    /// the sandbox on.
+    #[test]
+    fn sandbox_network_resolves_and_fails_closed() {
+        use gertie_tools::sandbox::Network;
+        let overlay: ProjectOverlay =
+            toml::from_str("[security]\nsandbox_network = \"all\"").unwrap();
+        let user = |raw: Option<&str>| {
+            let mut config = Config::default();
+            config.security.sandbox_network = raw.map(str::to_string);
+            config
+        };
+        assert_eq!(user(None).resolve_sandbox_network(None), Network::Open);
+        assert!(!user(None).sandbox_on(None));
+        assert_eq!(
+            user(None).resolve_sandbox_network(Some(&overlay)),
+            Network::All
+        );
+        assert_eq!(
+            user(Some("off")).resolve_sandbox_network(Some(&overlay)),
+            Network::Open
+        );
+        assert_eq!(
+            user(Some("tcp")).resolve_sandbox_network(None),
+            Network::Tcp
+        );
+        assert_eq!(
+            user(Some("tpc")).resolve_sandbox_network(None),
+            Network::All
+        );
+        assert!(user(Some("tcp")).sandbox_on(None));
+    }
+
     #[test]
     fn settings_resolve_user_over_project_over_default() {
         let overlay: ProjectOverlay = toml::from_str(

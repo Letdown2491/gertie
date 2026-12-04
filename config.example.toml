@@ -65,6 +65,16 @@ api_key_env = "MY_API_KEY"
 # run free.
 # [security]
 # sandbox_bash = true
+#
+# What a sandboxed command may reach on the network. "off" (the
+# default) leaves it open, so builds fetch and pushes push. "tcp"
+# refuses TCP connections and listening ports (Linux 6.7+); DNS and
+# other UDP still pass. "all" runs each command in its own network
+# namespace: nothing gets out, DNS included (needs unprivileged user
+# namespaces). Either turns the sandbox on. Where the kernel can't
+# enforce it, sandboxed commands fail instead of running open. A
+# repo's .gertie/config.toml may close the network, never open it.
+# sandbox_network = "tcp"
 
 # The permission mode new sessions open in: "supervised" (every write
 # and command prompts), "accept_edits" (checkpointed file edits run
