@@ -22,6 +22,11 @@ api_key_env = "MY_API_KEY"
 # workspace_state = false    # skip the branch, uncommitted files, recent
 #                            # commits and toolchain pins each turn starts
 #                            # with; unset = on. gertie eval state measures it
+# reasoning_effort = "low"   # how long the model thinks before answering:
+#                            # low, medium, high, xhigh or max. Unset sends
+#                            # nothing and the provider's default applies.
+#                            # Most of a slow turn is thinking: lower is
+#                            # faster and cheaper, higher for hard work
 
 # A local model needs no key:
 # [[endpoints]]

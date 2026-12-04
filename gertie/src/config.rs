@@ -492,6 +492,12 @@ pub struct EndpointConfig {
     /// anything; a stalled reply is retried once, then reported.
     #[serde(default)]
     pub stall_timeout_secs: Option<u64>,
+    /// How hard the model reasons before answering (#132): "low",
+    /// "medium", "high", "xhigh" or "max". Absent: nothing is sent and
+    /// the provider's default applies. Lower is faster and cheaper;
+    /// most of a slow turn's wait is the model thinking.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// `~` or `~/…` at the start of an endpoint's base_url expands to the
@@ -541,6 +547,10 @@ impl EndpointConfig {
             api_key,
             context_window: self.context_window,
             vision: self.vision.unwrap_or(true),
+            reasoning_effort: self
+                .reasoning_effort
+                .as_deref()
+                .and_then(gertie_providers::Effort::parse),
             stall_timeout: self
                 .stall_timeout_secs
                 .filter(|secs| *secs > 0)
@@ -681,6 +691,26 @@ impl ConfigEdits {
             }
             if let Some(window) = endpoint.context_window {
                 table.insert("context_window", toml_edit::value(window as i64));
+            }
+            // The keys the form doesn't show still round-trip: a save
+            // from the panel must never drop a hand-written setting.
+            if let Some(effort) = &endpoint.reasoning_effort {
+                table.insert("reasoning_effort", toml_edit::value(effort.clone()));
+            }
+            if let Some(writes) = endpoint.memory_writes {
+                table.insert("memory_writes", toml_edit::value(writes));
+            }
+            if let Some(guidance) = &endpoint.tool_guidance {
+                table.insert("tool_guidance", toml_edit::value(guidance.clone()));
+            }
+            if let Some(vision) = endpoint.vision {
+                table.insert("vision", toml_edit::value(vision));
+            }
+            if let Some(state) = endpoint.workspace_state {
+                table.insert("workspace_state", toml_edit::value(state));
+            }
+            if let Some(secs) = endpoint.stall_timeout_secs {
+                table.insert("stall_timeout_secs", toml_edit::value(secs as i64));
             }
             endpoints.push(table);
         }
@@ -1578,6 +1608,7 @@ mod tests {
     fn endpoint(name: &str, model: &str) -> EndpointConfig {
         EndpointConfig {
             stall_timeout_secs: None,
+            reasoning_effort: None,
             name: name.into(),
             base_url: format!("https://{name}.example.com/v1"),
             model: model.into(),
@@ -1988,6 +2019,44 @@ default_mode = "full_access"
         assert!(config.selected_endpoint().is_none());
     }
 
+    /// #132: a Settings save keeps every endpoint key, the ones the
+    /// form doesn't show included, and the effort resolves onto the
+    /// endpoint (a typo resolves to none rather than a bad request).
+    #[test]
+    fn a_settings_save_keeps_every_endpoint_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[[endpoints]]\nname = \"ppq\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
+             reasoning_effort = \"low\"\nmemory_writes = true\ntool_guidance = \"terse\"\n\
+             vision = false\nworkspace_state = false\nstall_timeout_secs = 600\n\n\
+             [[endpoints]]\nname = \"typo\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
+             reasoning_effort = \"loww\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        ConfigEdits {
+            endpoints: loaded.endpoints.clone(),
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let saved = Config::load_from(&path).unwrap();
+        let ppq = &saved.endpoints[0];
+        assert_eq!(ppq.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(ppq.memory_writes, Some(true));
+        assert_eq!(ppq.tool_guidance.as_deref(), Some("terse"));
+        assert_eq!(ppq.vision, Some(false));
+        assert_eq!(ppq.workspace_state, Some(false));
+        assert_eq!(ppq.stall_timeout_secs, Some(600));
+        assert_eq!(
+            ppq.resolve().reasoning_effort,
+            Some(gertie_providers::Effort::Low)
+        );
+        assert_eq!(saved.endpoints[1].resolve().reasoning_effort, None);
+    }
+
     #[test]
     fn edits_write_mcp_servers_and_sandbox() {
         let dir = tempfile::tempdir().unwrap();
@@ -2329,6 +2398,7 @@ default_mode = "full_access"
         let mut config = Config::default();
         config.endpoints.push(EndpointConfig {
             stall_timeout_secs: None,
+            reasoning_effort: None,
             name: "ppq".into(),
             base_url: "https://api.ppq.ai/v1".into(),
             model: "glm-5.3-flash".into(),

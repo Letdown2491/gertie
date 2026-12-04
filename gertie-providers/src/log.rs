@@ -175,6 +175,7 @@ mod tests {
             vision: true,
             wire: crate::Wire::OpenAI,
             stall_timeout: None,
+            reasoning_effort: None,
         };
         record(&endpoint, "stalled: no reply\nfrom ppq");
         record(&endpoint, "attempt 2 of 3: 502");

@@ -173,7 +173,12 @@ async fn fall_back(
             // turn tells a slow reply from a stalled one (#91).
             // A call being written (#97) is shown, not committed to: a
             // retry or a fallback after it changes nothing.
-            if matches!(event, Event::Heard | Event::CallWriting { .. }) {
+            // A retry's wait (#132) is shown the same way: the turn
+            // says why it is quiet.
+            if matches!(
+                event,
+                Event::Heard | Event::CallWriting { .. } | Event::Waiting { .. }
+            ) {
                 if sender.send(event).is_err() {
                     return;
                 }
@@ -259,9 +264,9 @@ async fn fall_back(
 
 /// One endpoint's full retry policy. Ok when the stream completed, Err
 /// with the reason once retries are exhausted (auth/config errors
-/// return immediately). Retry delays are silent: an Event::Error is
-/// terminal for the turn, so a "retrying" note would kill the turn it
-/// was trying to save.
+/// return immediately). A transient's short delay is silent; a rate
+/// limit's longer wait is shown with Event::Waiting (#132), never as an
+/// Event::Error, which would end the turn it was trying to save.
 async fn with_retries(
     scoped: &RequestScoped,
     request: &Request,
@@ -273,14 +278,17 @@ async fn with_retries(
     loop {
         tries += 1;
         let _ = sender.send(Event::Started);
-        let (message, limited) = match attempt(scoped, request, sender).await {
+        let (message, asked) = match attempt(scoped, request, sender).await {
             Outcome::Done => return Ok(()),
             Outcome::Fatal(message) => {
                 crate::log::record(&scoped.endpoint, &format!("failed: {message}"));
                 return Err(Terminal::Error(message));
             }
-            Outcome::Transient(message) => (message, false),
-            Outcome::Limited(message) => (message, true),
+            Outcome::Transient(message) => (message, None),
+            Outcome::Limited {
+                message,
+                retry_after,
+            } => (message, Some(retry_after)),
             // One more try after a stall; a second is the endpoint
             // being down, not a blip, and the turn hears so in minutes
             // rather than after every retry's full wait (#91).
@@ -290,26 +298,53 @@ async fn with_retries(
                 if stalls >= 2 {
                     return Err(Terminal::Error(format!("{message}, twice")));
                 }
-                (message, false)
+                (message, None)
             }
             // Asking again unchanged can only overflow again.
             Outcome::Overflow { message, limit } => {
                 return Err(Terminal::Overflow { message, limit });
             }
         };
+        let max_attempts = if asked.is_some() {
+            crate::MAX_LIMITED_ATTEMPTS
+        } else {
+            crate::MAX_ATTEMPTS
+        };
         crate::log::record(
             &scoped.endpoint,
-            &format!("attempt {tries} of {}: {message}", crate::MAX_ATTEMPTS),
+            &format!("attempt {tries} of {max_attempts}: {message}"),
         );
-        if tries >= crate::MAX_ATTEMPTS {
+        // A limit asking for longer than a turn should sit still is a
+        // quota: end limited now rather than wait it out (#132).
+        if let Some(Some(wait)) = asked
+            && wait > crate::MAX_RETRY_AFTER
+        {
+            return Err(Terminal::Limited(format!(
+                "{message} (asks to wait {}s)",
+                wait.as_secs()
+            )));
+        }
+        if tries >= max_attempts {
             let message = format!("{message} (after {tries} attempts)");
-            return Err(if limited {
-                Terminal::Limited(message)
-            } else {
-                Terminal::Error(message)
+            return Err(match asked {
+                Some(_) => Terminal::Limited(message),
+                None => Terminal::Error(message),
             });
         }
-        tokio::time::sleep(crate::backoff(tries)).await;
+        match asked {
+            Some(wait) => {
+                let wait = crate::limited_backoff(tries, wait);
+                let _ = sender.send(Event::Waiting {
+                    message: Some(format!(
+                        "Rate limited, retrying in {}s…",
+                        wait.as_secs_f64().round() as u64
+                    )),
+                });
+                tokio::time::sleep(wait).await;
+                let _ = sender.send(Event::Waiting { message: None });
+            }
+            None => tokio::time::sleep(crate::backoff(tries)).await,
+        }
     }
 }
 
