@@ -530,8 +530,7 @@ dropped below its no-adaptation baseline, no consolidation may ever regenerate t
    untrusted web/repo content. One call to the extraction model (default the daily driver;
    `extract_endpoint` pins another) proposes delta ops, add/update/supersede/archive/link,
    which merge deterministically in Rust under a token budget with dedup. The default gate is
-   a review inbox: proposed ops render as a diff the user approves; auto-apply-with-changelog
-   is the opt-in.
+   a review inbox: proposed ops render as a diff the user approves. Since 2.2.0 (#124) the same pass also runs between turns, and links between current entries apply with a changelog and an undo by default (`auto_apply = "links"`); new facts applying unasked (`"adds"`) is the opt-in.
    **Corrections (#44)** are the most valuable thing a session holds and used to be invisible:
    a denial with the user's reason lives in a tool row, and the digest skipped tool rows. The
    digest now carries each one in place (`user (rejected bash \`rm -rf target\`): use cargo

@@ -56,6 +56,7 @@ Whichever model you pick, the harness does the parts weaker models skip:
 - **The workspace up front.** Each turn starts with the branch, the uncommitted changes and the project's pinned tool versions, so the model doesn't spend its first calls finding them.
 - **Replies that admit they're incomplete.** A reply cut off by the output limit or a dropped connection says so, and its tool calls don't run. A server that goes silent shows as stalled rather than thinking forever. A request too big for the model is compacted and sent again, once.
 - **A nudge out of loops.** The same call failing the same way again gets a note to change course, and errors the model has since fixed fold away in the history it sees.
+- **Patient with busy servers.** A rate-limited request waits as long as the server asks (up to a minute) and tries again, a few times, before the turn gives up and says why. Each endpoint can set `reasoning_effort`, how long its model thinks before answering, under Settings, Endpoints.
 - **Local models, found.** **Find local models** under Settings, Endpoints looks for model servers on this computer (127.0.0.1 only, no keys sent) and reads each model's context window.
 - **Eyes on the work.** `screenshot` renders a page (your dev server, or an HTML file in
   the project) in headless Chromium, light or dark, viewport-sized or the full page, or
@@ -63,7 +64,7 @@ Whichever model you pick, the harness does the parts weaker models skip:
   shows the picture. A model that can't read images gets `vision = false` on its
   endpoint and a note in place of each picture.
 
-`gertie eval memory` and `gertie eval nav` measure each configured model (memory use, and how much faster the map finds code) and suggest settings for it. `gertie eval agents`, `state`, `handoff` and `nostr` check the built-in agents' reports, answers about the workspace, long hands-off tasks, and posting only when asked.
+`gertie eval memory` and `gertie eval nav` measure each configured model (memory use, and how much faster the map finds code) and suggest settings for it. `gertie eval memory` runs each model with memory, with the files alone and with nothing, so you see what memory adds, and `--runs 3` repeats it to show rates instead of one lucky run. `gertie eval agents`, `state`, `handoff` and `nostr` check the built-in agents' reports, answers about the workspace, long hands-off tasks, and posting only when asked.
 
 ## Checkpoints and rewind
 
@@ -125,23 +126,19 @@ for your team's conventions.
 
 ## Memory
 
-The agent remembers across sessions, and you control every entry. Facts it proposes
-arrive as a seal in the words; keep, edit, or let them go. Entries cite the files they
+The agent remembers across sessions, and you control every entry. Facts it proposes arrive as a seal in the words, after a few turns while you work or when you settle the session; keep, edit, or let them go. Links between memories you already have apply on their own, on a seal whose **let it go** undoes them. Once a week, in a quiet moment, the model looks over memories that overlap, are flagged or have never been used and suggests merges and retirements on one seal; it writes what it did to `dreams/` beside your memories. Entries cite the files they
 came from and are flagged when those files change; correcting an entry flags the ones
 that rested on it, for you to keep or archive. Rules that must always apply belong in
 `AGENTS.md` instead (one in a subdirectory applies when the agent works under it); the
 memory button in the composer lists what this chat used and learned, each with keep,
 edit and forget, and "see all" opens everything it remembers, by topic: each entry says
 where it came from, and you can mark it still true or wrong, edit it, or forget it.
-[docs/memory.md](memory.md) has the details.
+`gertie doctor` sums up the store: entries by state, flags waiting for you, entries no session has used, and how often you accept what it suggests. [docs/memory.md](memory.md) has the details.
 
 ## Two panes and Gertie's face
 
 The chat is two panes. **Words** on the left, on paper: your messages, quiet; Gertie's reasoning in a serif; each step's number (①) at the end of the paragraph that announced it, like a footnote; memory as seal notes. A note says which entry the work relied on and, when a file it cites has changed, asks **still true** or **revise**. What the settle proposes to remember comes as a "new" seal with **keep**, **edit** or **let it go**. **Work** on the right, in ink: the session's work log. While a turn runs, a pinned line says what is happening now, and each step joins the list the moment the model starts it, not once it's done. Steps read as what they did, not as raw commands: "Read lines 10–40 of chat.rs", "Ran the tests: 112 passed", "Looked at PR #133". The words come from a short description the model gives with each command, or from Gertie's own reading of the command when it gives none. Click a line for the command and its full output. A command waiting for your approval always shows the command itself. When it ends, a one-sentence summary ("2 files changed, the check passed.") sits over the files touched. An edit card shows the file, the size of the change, where in the file it sits, and the diff on demand; a check card shows its command, its last lines and how many tests passed. **Commit these changes** and **Review the whole diff** sit under them. **What Gertie sent** shows the exact request behind a question, section by section, with what each part cost in tokens.
-The window splits in half at the seam: the sidebar and the words on the left, the work
-on the right, so opening the sidebar narrows the words, never the work. A turn that only
-talked folds the work side to a strip; when half the window would leave the words too
-narrow to read, the work side opens over them instead. A card waiting on your OK always shows.
+The window splits in half at the seam: the sidebar and the words on the left, the work on the right, so opening the sidebar narrows the words, never the work. A turn that only talked leaves the last work in view. When half the window would leave the words too narrow to read, the work side opens over them instead. A card waiting on your OK always shows.
 
 Between the panes sits Gertie's face, from the app icon, inside a thin ring that fills
 as the turn goes from reading to working to checking. The face says the rest:
@@ -187,6 +184,6 @@ and keep a record of the results.
 
 ## Doctor
 
-`gertie doctor` checks the setup end to end: config resolution, endpoint and key,
-MCP servers, agent pins, the session store, and whether a newer release exists.
-Exit 0 means ready; every line says what it checked and what it found.
+`gertie doctor` checks the setup end to end: config resolution, endpoint and key, MCP servers, agent pins, the session store, memory's health, and whether a newer release exists. Exit 0 means ready; every line says what it checked and what it found.
+
+When a turn feels slow, `providers.log` in Gertie's data folder (`~/.local/share/gertie/`) says where the time went: each reply's wait for its first word, its thinking and its answer, slow tools, and how long it waited on you. It holds timings and names only, never a prompt or a reply.

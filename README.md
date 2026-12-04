@@ -1,7 +1,8 @@
 # Gertie
 
-A fast, native coding-agent harness. GPU-rendered UI, a headless core that is a plain
-library, and everything local: sessions in SQLite, zero telemetry, no accounts.
+A coding agent for the Linux desktop. You say what you want done; Gertie reads the code, edits files and runs commands in your repo, shows every step as it happens, and asks before it changes anything. It works with any model you point it at, remembers what it learns about your project, and keeps everything on your machine.
+
+Under the hood: a native, GPU-rendered app, a headless core that is a plain Rust library, sessions in SQLite, zero telemetry and no accounts.
 
 <p align="center">
   <img src="assets/gertie-chat.png" alt="Gertie: two panes, the conversation on the left and the work it caused on the right, with Gertie's face on the seam between them" width="960">
@@ -51,19 +52,16 @@ fronts, nothing shared over the network.
   starts a chat in its own `git worktree`, so two agents can edit the
   same repo without colliding. Stop ends a running turn and cancels the model's
   request, so a stopped reply stops costing output tokens.
-- **Two panes, one face**: paper for words, ink for work, each half the window.
-  Gertie's reasoning reads in a serif on the left, numbered where it caused work (click
-  a number to jump to its card, and back); the work it caused (edit cards with their
-  diffs, checks with their counts, the checkpoints) sits on the right, newest first,
-  under a one-sentence summary. Gertie's face sits on the seam and says where the turn
+- **Two panes, one face**: paper for words, ink for work, each half the window. Gertie's reasoning reads in a serif on the left, numbered where it caused work (click a number to jump to its card, and back); the work it caused sits on the right in plain words ("Read lines 10–40 of chat.rs", "Ran the tests: 112 passed"), with edit cards and their diffs, checks with their counts, and the checkpoints, under a one-sentence summary. Gertie's face sits on the seam and says where the turn
   is: reading, working, checking, waiting on you, done, check failed. Memory it relied
   on shows as a seal note, and what it wants to remember is a seal you keep or let go.
   The composer holds the permission level, this chat's memory and the model, with the
   room left to think as a ring beside the model; it stays one slim line until your
   prompt wraps, then gives the text the full width.
+- **Memory that looks after itself**: Gertie keeps the facts worth keeping as plain markdown in your repo, each traced to the session it came from and the files that support it. It suggests new ones between turns, links related ones on its own (each link can be undone), and once a week looks over overlapping, outdated and unused entries and suggests what to merge or retire. You keep or let go every suggestion. `gertie doctor` shows the store's health.
 - **Any endpoint**: speaks the OpenAI-compatible wire (ppq.ai, OpenRouter, Ollama,
   vLLM, Gemini's compat endpoint) plus a native Anthropic adapter. Fallback chains: when
-  an endpoint dies before producing content, the next one takes over invisibly.
+  an endpoint dies before producing content, the next one takes over invisibly. Each endpoint can set how long its model thinks (`reasoning_effort`), and a rate-limited request waits as the server asks and tries again instead of failing the turn.
 - **Editable settings**: a modal over the window with four sections (chat behavior,
   endpoints, memory, tools & agents); each change saves as you make it, through
   `toml_edit`, so your config comments and hand-written keys survive (MCP `args` and
@@ -75,11 +73,14 @@ fronts, nothing shared over the network.
 
 ## Install
 
-**Release binary (Linux x64, Wayland or X11):** grab `gertie` from the
-[latest release](https://github.com/Letdown2491/gertie/releases/latest), put it on
-your PATH, and you need the client libraries it links (on Debian/Ubuntu:
-`libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev
-libwayland-dev libxcb1-dev libvulkan-dev`).
+Gertie runs on Linux, on Wayland or X11, with GPU rendering. Every [release](https://github.com/Letdown2491/gertie/releases/latest) carries:
+
+- **Debian and Ubuntu:** the `.deb` (`sudo apt install ./gertie_*_amd64.deb`).
+- **Fedora and friends:** the `.rpm` (`sudo dnf install ./gertie-*.x86_64.rpm`).
+- **Flatpak:** a bundle for x86_64 and aarch64 (`flatpak install --user gertie-*-linux-x86_64.flatpak`; its runtime comes from Flathub). Gertie is also in [Orchard](https://github.com/Letdown2491/orchard), a flatpak store that verifies what it installs.
+- **The bare binary:** `gertie`, for your PATH. It needs the usual client libraries (on Debian/Ubuntu: `libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libvulkan-dev`).
+
+`SHA256SUMS` lists every file's checksum.
 
 **From source** (Rust 1.97+, Linux on Wayland or X11 with GPU rendering):
 
@@ -94,9 +95,7 @@ plain `cargo build` works too: `gertie` needs the usual Wayland/X11 client libra
 `scripts/install-user.sh` installs a container build into `~/.local` with its desktop
 entry and icon: the release binary by default, `--debug` for the debug one.)
 
-Releases are cut by pushing a `v*` tag: CI builds the Linux binary, smoke-checks it,
-and attaches it to the release with generated notes. `gertie doctor --check-updates`
-compares your installed version against the newest tag.
+`gertie doctor --check-updates` compares your installed version against the newest release.
 
 ## Quick start
 
@@ -123,10 +122,7 @@ api_key_env = "MY_API_KEY"
 Keys resolve from the environment first (`MY_API_KEY` above); a local server needs
 no key at all.
 
-**Memory and instructions**: Gertie remembers across sessions. Facts it proposes at
-session end land as a seal in the conversation you keep, edit or let go, and the
-memory panel shows everything it remembers, where each entry came from, and what needs
-a look; rules that must always apply go
+**Memory and instructions**: Gertie remembers across sessions. Facts it proposes, between turns or when you settle a session, land as a seal in the conversation you keep, edit or let go, and the memory panel shows everything it remembers, where each entry came from, and what needs a look; rules that must always apply go
 in `AGENTS.md` at the repo root (or `~/.config/gertie/AGENTS.md` for global ones). An
 `AGENTS.md` in a subdirectory scopes its rules to that part of the tree: Gertie loads it
 the first time it reads or edits a file under it. All are plain markdown you can edit by
@@ -158,20 +154,12 @@ version of this whole list.
   screen, or a remote page.
 - MCP tools are third-party code: descriptions are sanitized untrusted input and every
   call prompts: the user is the capability system.
-- Long-term memory is advisory and auditable: plain markdown files you can read and
-  edit, every entry traced to its source session, nothing enters memory without your
-  approval by default. See [docs/memory.md](docs/memory.md).
+- Long-term memory is advisory and auditable: plain markdown files you can read and edit, every entry traced to its source session. By default the only change that applies without asking is a link between two memories you already have, shown on a card that undoes it; every new fact and every change to an entry waits for you (`auto_apply` in `[memory]` sets this). A memory file a cloned repo ships is untrusted: the files it cites are read only inside the workspace. See [docs/memory.md](docs/memory.md).
 - Nostr is off until you log in, and Gertie never holds your key: it pairs with your NIP-46 signer app, which signs each post. Logged in, Gertie talks to your configured relays and the signer's. Every post, reply, reaction and repost shows its exact text and waits for your click, in every permission mode, and only the leader can post (workers can't). Notes read from relays are fenced as untrusted text, and a note is taken only from a relay answer that matches its id.
 
 ## Status
 
-**2.1.0**: the work you can follow. Each step shows on the work side as soon as the model starts it, numbered in the chat at the end of the paragraph that announced it, and the whole session's work is one log with its checkpoints. Memory says where every entry came from and what supports it, nested projects keep their own, and Gertie can find local models, recover from a request that's too big, and read and post to nostr through your own signer. 2.0.0 brought the two-panes window (#54): words and work side by side, Gertie's face on the seam, and memory you can read and correct from the chat. Earlier releases brought the memory
-trust arc (superseded entries point at their replacement, recall fires on touch,
-corrections flag what rested on them), the repo map, the project check before a turn
-ends, and screenshots the agent can look at. Feature-complete against
-[DESIGN.md](DESIGN.md) (see "The original 'Deferred' row" for every decision and its
-rationale). New to the tool? [The tour](docs/TOUR.md)
-walks the whole surface in ten minutes.
+**2.2.0**: faster turns, and memory that looks after itself. Each endpoint can set how long its model thinks, rate limits are waited out instead of failing the turn, and a timing log shows where a slow turn's time went. Memory is suggested between turns, checked against what's already known when it's written, and tidied once a week by the model, with every change but a link waiting for you; `gertie doctor` reports its health. The work side says what each step did in plain words. 2.1.0 brought the work you can follow (each step live, numbered in the chat, one log per session) and nostr through your own signer; 2.0.0 brought the two-panes window. Feature-complete against [DESIGN.md](DESIGN.md), which records every decision and its rationale. New to Gertie? [The tour](docs/TOUR.md) walks the whole surface in ten minutes.
 
 ## License
 

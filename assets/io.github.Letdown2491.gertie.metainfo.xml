@@ -25,6 +25,14 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.2.0" date="2026-12-04">
+      <description>
+        <p>Faster turns: each endpoint can set how long its model thinks, a rate-limited request waits as the server asks and tries again instead of failing the turn, and a timing log shows where a slow turn's time went.</p>
+        <p>Memory that looks after itself: facts are suggested between turns as well as at the end, checked against what is already known when they are written, and tidied once a week by the model, which suggests merges and retirements for overlapping, outdated and unused entries. Only links between existing memories apply without asking, each with an undo. The doctor reports memory's health.</p>
+        <p>The work side says what each step did in plain words, such as "Read lines 10 to 40 of chat.rs" or "Ran the tests: 112 passed", with the full command and output a click away.</p>
+        <p>Hardened: the files a memory cites are read only inside the workspace, so a cloned repo's memory can't point Gertie at files elsewhere on your computer.</p>
+      </description>
+    </release>
     <release version="2.1.0" date="2026-12-02">
       <description>
         <p>The work you can follow: each step appears on the work side the moment the model starts it, under a pinned line saying what is happening now. The chat numbers each step at the end of the paragraph that announced it; click a number to open its card. The whole session's work is one log, with its checkpoints as places in it.</p>
