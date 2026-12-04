@@ -350,6 +350,8 @@ impl Tool for Status {
          beside the transcript. Call it when the goal sharpens or the \
          next step changes, typically at the start of multi-step work \
          and when the plan shifts, never as per-turn boilerplate. \
+         Send it alongside your next tool call, never alone: a reply \
+         with only this call costs a whole round trip. \
          Both fields are short: the goal one sentence, the next step \
          a phrase. Omit a field to keep what you said before."
             .into()

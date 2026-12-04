@@ -1447,6 +1447,8 @@ fn system_prompt_for(root: &Path, skill_index: &str, instructions: Option<&str>)
     );
     prompt.push_str("\n\n");
     prompt.push_str(VOICE_SECTION);
+    prompt.push_str("\n\n");
+    prompt.push_str(gertie_core::ROUNDS_SECTION);
     // The status tool feeds the live column beside the transcript:
     // without a nudge the model never discovers it (the hand test
     // found NEXT empty on a real session). Call when the goal
@@ -1456,7 +1458,8 @@ fn system_prompt_for(root: &Path, skill_index: &str, instructions: Option<&str>)
          sharpens or your next step changes (goal: what you're doing \
          and why; next: what you'll do after the current step). It is \
          cheap, read-only, and keeps the user's status column honest; \
-         skip it if the goal hasn't changed.",
+         skip it if the goal hasn't changed. Send it in the same reply \
+         as your next tool call, never in a reply of its own.",
     );
     if !skill_index.is_empty() {
         prompt.push_str("\n\n");
@@ -1628,6 +1631,8 @@ mod tests {
     fn the_system_prompt_always_carries_the_voice() {
         let prompt = system_prompt_for(Path::new("/w"), "", None).unwrap();
         assert!(prompt.contains("## Voice"));
+        // How to spend rounds rides every prompt too.
+        assert!(prompt.contains(gertie_core::ROUNDS_SECTION));
 
         // The skill index still appends when present.
         let prompt = system_prompt_for(Path::new("/w"), "## Skills\n\n- **x**, y\n", None).unwrap();

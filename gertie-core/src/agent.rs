@@ -79,6 +79,18 @@ fn escape_envelope_delimiters(text: &str) -> String {
         .join("\n")
 }
 
+/// How to spend rounds (#134): every system prompt carries it, the leader's
+/// and each worker's, config-defined workers included. Each reply is a
+/// full model round trip, and rounds, not tools, are most of a turn's
+/// wait: two-thirds of rounds in real sessions made a single call.
+pub const ROUNDS_SECTION: &str = "## Rounds\n\n\
+     Every reply you send costs a full round trip to the model, and \
+     those round trips are most of the user's wait. When you need several \
+     things that don't depend on each other (files to read, searches, \
+     read-only commands), ask for all of them in one reply as parallel \
+     tool calls, or chain related shell commands in one bash call. Wait \
+     for a result only when the next call needs it.";
+
 /// The registry shipped with gertie: one worker per distinct *posture*
 /// (what it may touch, what it answers for), not per vibe. A config
 /// `[[agents]]` entry with the same name replaces the built-in; extra
@@ -798,7 +810,7 @@ impl AgentTool {
                 memory_index: None,
                 repo_map: None,
                 memory: self.memory.clone(),
-                system_prompt: Some(self.system_prompt.clone()),
+                system_prompt: Some(format!("{}\n\n{ROUNDS_SECTION}", self.system_prompt)),
             });
 
             // Drive the worker turn; its asks are already in the shared
@@ -1190,6 +1202,16 @@ mod tests {
         assert!(envelope.contains("no em dashes"));
         assert!(envelope.contains("A brief file has been written for you:"));
         assert!(envelope.contains("Do the thing."));
+        // Every worker hears how to spend rounds, whatever its own
+        // prompt says.
+        let system = seen[0]
+            .messages
+            .iter()
+            .find(|message| message.role == crate::Role::System)
+            .and_then(|message| message.content.as_deref())
+            .expect("the worker's system prompt");
+        assert!(system.starts_with("work hard"), "{system}");
+        assert!(system.contains(ROUNDS_SECTION), "{system}");
     }
 
     #[test]
