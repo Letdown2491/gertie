@@ -1121,8 +1121,19 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // closed, and reopening a chat is no yes.
                             // A tool that speaks for the user (a post)
                             // asks in every mode (#108).
+                            // A write to a file that runs later
+                            // (git hooks, AGENTS.md, .envrc) always
+                            // asks short of full access (#146).
+                            let runs_later = checkpoint_target
+                                .as_deref()
+                                .zip(workspace_root.as_deref())
+                                .is_some_and(|(target, root)| {
+                                    crate::permissions::runs_later(root, target)
+                                });
                             let pre_approved = !resumed_ids.contains(&call.id)
                                 && !tool.always_asks()
+                                && (!runs_later
+                                    || permission_mode == PermissionMode::FullAccess)
                                 && permission_mode.auto_allows(
                                     checkpoint_target.is_some(),
                                     contained,
@@ -4213,6 +4224,90 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// #146 (from #4 by mptfire): an edit to a file that runs later
+    /// asks in accept_edits and auto, at any depth; ordinary edits
+    /// still run unasked, and full access asks nothing.
+    #[test]
+    fn edits_to_files_that_run_later_always_ask() {
+        for (mode, path, asks) in [
+            (PermissionMode::AcceptEdits, ".git/hooks/pre-commit", true),
+            (PermissionMode::AcceptEdits, "AGENTS.md", true),
+            (PermissionMode::Auto, "docs/AGENTS.md", true),
+            (PermissionMode::Auto, ".envrc", true),
+            (PermissionMode::Auto, ".gertie/memory/gotchas.md", true),
+            (
+                PermissionMode::AcceptEdits,
+                "deep/.git/modules/x/config",
+                true,
+            ),
+            (PermissionMode::AcceptEdits, ".vscode/tasks.json", true),
+            (PermissionMode::AcceptEdits, "src/main.rs", false),
+            (PermissionMode::FullAccess, ".git/hooks/pre-commit", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let provider = Arc::new(ScriptedProvider {
+                seen: std::sync::Mutex::new(Vec::new()),
+                scripts: std::sync::Mutex::new(vec![
+                    vec![
+                        Event::ToolCall {
+                            id: "c1".into(),
+                            name: "write_file".into(),
+                            arguments: format!(r#"{{"path": "{path}"}}"#),
+                        },
+                        Event::Done,
+                    ],
+                    vec![Event::Done],
+                ]),
+            });
+            let writer: Arc<dyn Tool> = Arc::new(StubTool::new("write_file", true, "wrote"));
+            let (mut spec, broker) = turn(
+                provider,
+                registry(&[writer]),
+                Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                "",
+            );
+            spec.snapshots = Some(Arc::new(
+                SnapshotStore::open(&tmp.path().join("snaps")).unwrap(),
+            ));
+            spec.workspace_root = Some(workspace.path().to_path_buf());
+            spec.permission_mode = mode;
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let events = drain(run_turn(spec), &broker, |_| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PermissionDecision::Approve
+            });
+            assert_eq!(tool_result(&events, "write_file"), "wrote", "{path}");
+            assert_eq!(
+                asked.load(std::sync::atomic::Ordering::Relaxed) == 1,
+                asks,
+                "{mode:?} {path}"
+            );
+        }
+    }
+
+    /// A worktree chat's root sits under the main checkout's
+    /// `.gertie/worktrees/`: its own files are ordinary, its own
+    /// `.git` and `AGENTS.md` are not.
+    #[test]
+    fn a_worktree_root_is_an_ordinary_workspace() {
+        let main = tempfile::tempdir().unwrap();
+        let root = main.path().join(".gertie/worktrees/feat-x");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(!crate::permissions::runs_later(
+            &root,
+            &root.join("src/main.rs")
+        ));
+        assert!(crate::permissions::runs_later(
+            &root,
+            &root.join("AGENTS.md")
+        ));
+        assert!(crate::permissions::runs_later(
+            &root,
+            &root.join(".git/config")
+        ));
     }
 
     #[test]

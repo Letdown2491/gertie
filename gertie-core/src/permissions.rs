@@ -237,6 +237,46 @@ impl PermissionMode {
     }
 }
 
+/// Whether `path` (a write's resolved target) is one whose content runs
+/// later, outside any sandbox (#146, from #4 by mptfire): `.git/`
+/// (hooks and config fire on the next git command), `.gertie/` (the
+/// next session's overlay and memory), `AGENTS.md` (the next session's
+/// instructions), `.envrc` (the next `cd`), and the config other
+/// programs execute for you (`.cargo/` build wrappers, `.vscode/`
+/// tasks, `.githooks/`, `.husky/`, `.devcontainer/`). No mode short of
+/// full access pre-approves a write there: an unasked edit is how
+/// injected text becomes code. Judged on the workspace-relative part
+/// only, so a worktree chat rooted under `.gertie/worktrees/` writes
+/// its own files normally.
+pub fn runs_later(root: &std::path::Path, path: &std::path::Path) -> bool {
+    const NAMES: [&str; 9] = [
+        ".git",
+        ".gertie",
+        "AGENTS.md",
+        ".envrc",
+        ".cargo",
+        ".vscode",
+        ".githooks",
+        ".husky",
+        ".devcontainer",
+    ];
+    let canonical = root.canonicalize().ok();
+    let relative = path.strip_prefix(root).ok().or_else(|| {
+        canonical
+            .as_deref()
+            .and_then(|root| path.strip_prefix(root).ok())
+    });
+    // Outside the workspace is not pre-approvable anyway; say yes so a
+    // caller that forgot that still asks.
+    let Some(relative) = relative else {
+        return true;
+    };
+    relative.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if NAMES.iter().any(|known| name == std::ffi::OsStr::new(known)))
+    })
+}
+
 impl std::str::FromStr for PermissionMode {
     type Err = ();
 
