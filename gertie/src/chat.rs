@@ -3275,6 +3275,9 @@ impl ChatView {
         let Some(store) = self.memory_store.clone() else {
             return;
         };
+        // Entries already saved as status (#125) go to the same card,
+        // as archives: offered on settle, never applied unreviewed.
+        self.maybe_propose_cleanup(&store, session_id, cx);
         let Some(provider) = self.memory_extract_provider.clone() else {
             return;
         };
@@ -3472,6 +3475,39 @@ impl ChatView {
         };
         let session = self.session_id.unwrap_or(SessionId(0));
         self.memory_card(proposal, store, session, cx);
+    }
+
+    /// Puts the store's current status-shaped entries (#125) on a
+    /// review card as archives, once per set: a denied set is marked
+    /// consumed and returns only when the set of ids changes.
+    fn maybe_propose_cleanup(
+        &mut self,
+        store: &Arc<gertie_core::MemoryStore>,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((ops, notes, digest_hash)) =
+            gertie_core::memory_reconcile::status_cleanup(&store.scan())
+        else {
+            return;
+        };
+        if !matches!(store.extracted(&digest_hash), Ok(false))
+            || self
+                .pending_memory_apply
+                .values()
+                .any(|(proposal, _, _)| proposal.digest_hash == digest_hash)
+        {
+            return;
+        }
+        let proposal = gertie_core::memory_extract::Proposal {
+            ops,
+            unsupported: Vec::new(),
+            notes,
+            proposer: "gertie".into(),
+            flagged: false,
+            digest_hash,
+        };
+        self.memory_card(proposal, store.clone(), session_id, cx);
     }
 
     /// The review card: one pending card in the transcript, approved
