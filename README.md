@@ -148,7 +148,7 @@ version of this whole list.
 - API keys resolve from the environment (`api_key_env`), never required in the config
   file; a literal key is allowed but flagged in the status line.
 - Tool calls: reads auto-approved; `web_fetch` shows a card with its URL before it
-  dials; writes and bash prompt with a diff; bash can be Landlock-sandboxed at the
+  dials; writes and bash prompt with a diff; an edit to a file that runs later (git hooks and config, `AGENTS.md`, `.envrc`, `.gertie/`, `.cargo/`, `.vscode/` and the like) asks in every mode short of full access; bash can be Landlock-sandboxed at the
   kernel level (opt-in). `screenshot` asks before capturing; the auto mode runs a
   capture of a project page or a localhost dev server unasked, never a window, the
   screen, or a remote page.
