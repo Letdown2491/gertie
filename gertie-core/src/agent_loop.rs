@@ -392,8 +392,9 @@ impl TurnSpec {
 /// observed prompt size crosses 80% of the window, history is replaced
 /// by a budgeted selection (verbatim prefixes, no summarizer model)
 /// plus a safe tail before the next request.
-/// Tools faster than this stay out of the timing log (#135): the log
-/// is capped, and a turn's slow time is never its instant reads.
+/// Tools and turn steps faster than this stay out of the timing log
+/// (#135): the log is capped, and a turn's slow time is never its
+/// instant reads.
 const SLOW_TOOL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A turn's bounds in the timing log (#135): "started" on creation,
@@ -440,10 +441,16 @@ fn seconds(elapsed: std::time::Duration) -> String {
 
 /// Logs a tool run that took long enough to matter (#135).
 fn log_tool(source: crate::PromptSource, name: &str, elapsed: std::time::Duration) {
+    log_slow(source, &format!("tool {name} ran"), elapsed);
+}
+
+/// Logs a step of the turn that took long enough to matter (#135):
+/// "repo map ready in 21.4s".
+fn log_slow(source: crate::PromptSource, what: &str, elapsed: std::time::Duration) {
     if elapsed >= SLOW_TOOL {
         crate::timing_log::record(
             timing_subject(source),
-            &format!("tool {name} ran {}", seconds(elapsed)),
+            &format!("{what} {}", seconds(elapsed)),
         );
     }
 }
@@ -513,8 +520,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         // what the session holds so far (the user's words, files already
         // touched, files live memory cites); later turns reuse the
         // frozen text.
+        let turn_started = std::time::Instant::now();
         let repo_map_text = match &repo_map {
             Some(map) => {
+                let built_at = std::time::Instant::now();
                 let cited: Vec<String> = memory
                     .as_ref()
                     .and_then(|store| {
@@ -526,15 +535,23 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     .flat_map(|entry| entry.evidence.into_iter().map(|evidence| evidence.path))
                     .collect();
                 let hints = crate::repo_map::hints_from(&history.lock().await, cited);
-                map.text(hints).await
+                let text = map.text(hints).await;
+                log_slow(prompt_source, "repo map ready in", built_at.elapsed());
+                text
             }
             None => None,
         };
         // The workspace state (#55) joins the turn's message only now,
         // after the map read the user's words: the map, and so the
         // cached prefix, is the same with the block on or off.
-        if fresh_message
-            && let Some(body) = workspace_state.as_ref().and_then(|gather| gather())
+        let gathered_at = std::time::Instant::now();
+        let gathered = if fresh_message {
+            workspace_state.as_ref().and_then(|gather| gather())
+        } else {
+            None
+        };
+        log_slow(prompt_source, "workspace state gathered in", gathered_at.elapsed());
+        if let Some(body) = gathered
             && let Some(message) = history.lock().await.last_mut()
             && message.role == Role::User
         {
@@ -763,6 +780,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         let current = history.lock().await;
                         (current.len(), call_ids(&current))
                     };
+                    if round == 1 {
+                        log_slow(prompt_source, "first request sent after", turn_started.elapsed());
+                    }
                     let mut stream = provider.stream(request);
                     let mut assistant_text = String::new();
                     let mut calls: Vec<ToolCall> = Vec::new();
