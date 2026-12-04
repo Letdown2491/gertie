@@ -245,3 +245,20 @@ A read-through of everything since 2.0.0 (73 commits, about 16,000 lines) for pe
 - Dependencies: `cargo audit` reports no vulnerabilities. The one new warning, heapless 0.8 (RUSTSEC-2026-0580) through nostr's faster-hex, is in heapless's pool, which faster-hex doesn't use. The rest arrive through gpui.
 
 Left open: laying out a long work log still costs about 40 ms a frame with 300 rows. The fix is a virtualized list, which touches scroll-follow, checkpoint jumps and card opening, so it gets its own issue.
+
+## Code audit for 2.2.0 (2026-12-04)
+
+A read-through of everything since 2.1.0 (11 pull requests, about 7,300 lines) for security, resource use, leaks and performance, focused on what is new in kind: memory that writes without asking (automatic links and adds, the dream's links, their undo), the dream reading the repo, the recall log, rate-limit retries, the timing log and the shell command reader. Fixed in the audit itself:
+
+- Memory files are plain text a cloned repo can ship, and the paths an entry cites were read as written. Citations were only checked when Gertie wrote them, so a hostile `.gertie/memory` could cite `../../.ssh/id_rsa` or `/etc/passwd`, and the dream would send that file's contents to the model provider. Hashing citations had the same gap, and `/dev/zero` hung it. Every read of a cited file now goes through one check: inside the workspace after resolving links, a regular file, at most 10 MB. A citation that fails reads as missing.
+- The dream passed an entry's recorded hash to `git cat-file` unchecked; only a hex object id reaches git now.
+- A server's `Retry-After: 1e300` crashed the app (the conversion to a duration panics on overflow). An unusable wait now reads as none.
+- Two chats idle in the same project could each start a dream before either recorded it, so the same suggestions arrived on two cards at twice the cost. A project now dreams once at a time, and a dream stamp the disk refuses still counts for the rest of the run, so a read-only memory folder doesn't mean a dream at every pause.
+- Memory proposals shown once and left unanswered stayed in the inbox forever. They now go after 30 days.
+- The memory review cards built their JSON with Rust's debug format, which writes an invisible character such as a zero-width space as `\u{200b}`. JSON can't read that, so the card lost its text. They now use a JSON writer.
+- An entry could be judged twice in one dream, flagged and alike, and kept twice. Each entry is now judged once per dream (#143).
+- The work log reads each command into words; the words are memoized per row like the line endings, so the frame cost is unchanged (50 ms open and 12 ms folded with 300 steps, the same as before the change, measured side by side in a release build).
+
+Checked and left as they are: automatic writes only touch current entries, never apply from a proposal flagged for web content, and send adds bound for a nested project to review; a dream's links only join current entries of the group it was shown, with a known relation; rate-limited retries stop after four tries and never wait more than a minute; the timing log holds tool names and durations only, capped at 256 KB; the command reader is a label only, and a command waiting on approval always shows itself. The one new dependency, `similar`, was already in the tree through gpui-component. `cargo audit` was not available in the build volume this time, and no other dependency changed since 2.1.0.
+
+Still open from 2.1.0: the virtualized work log (#113), now planned for 2.3.

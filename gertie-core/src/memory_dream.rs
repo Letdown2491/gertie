@@ -140,7 +140,8 @@ pub fn candidates(store: &MemoryStore) -> Vec<Group> {
             if let Some(cited) = entry.evidence.iter().find(|cited| &cited.path == path) {
                 let now = store
                     .workspace_root()
-                    .and_then(|root| std::fs::read_to_string(root.join(path)).ok());
+                    .and_then(|root| crate::memory::read_cited(&root, path))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
                 files.push(match (recorded_version(store, &cited.hash), now) {
                     // The change itself, not a cut of the whole file: a
                     // cut once let the model read "past the excerpt" as
@@ -361,6 +362,11 @@ fn without_taken(mut group: Group, taken: &std::collections::HashSet<String>) ->
 
 /// A file's text at the hash an entry recorded, when git still has it.
 fn recorded_version(store: &MemoryStore, hash: &str) -> Option<String> {
+    // The hash comes from a memory file, which a cloned repo can ship:
+    // only a hex object id reaches git, never an option.
+    if hash.len() < 4 || hash.len() > 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
     let root = store.workspace_root()?;
     let output = std::process::Command::new("git")
         .arg("-C")

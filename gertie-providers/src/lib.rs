@@ -941,9 +941,11 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Durati
             .ok()
             .filter(|value| value.is_finite() && *value >= 0.0)
     };
+    // try_: a server's "1e300" is a wait past any limit, not a panic
+    // (from_secs_f64 panics when the value overflows; 2.2.0 audit).
     read("retry-after-ms")
-        .map(|ms| Duration::from_secs_f64(ms / 1000.0))
-        .or_else(|| read("retry-after").map(Duration::from_secs_f64))
+        .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+        .or_else(|| read("retry-after").and_then(|secs| Duration::try_from_secs_f64(secs).ok()))
 }
 
 /// Tries a rate-limited request gets (#132): one more than a transient,
@@ -2145,6 +2147,9 @@ mod tests {
             None
         );
         assert_eq!(retry_after(&headers(&[("retry-after", "-3")])), None);
+        // Overflow reads as no usable wait, not a crash (2.2.0 audit).
+        assert_eq!(retry_after(&headers(&[("retry-after", "1e300")])), None);
+        assert_eq!(retry_after(&headers(&[("retry-after-ms", "1e300")])), None);
         assert_eq!(retry_after(&headers(&[])), None);
     }
 
