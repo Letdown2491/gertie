@@ -460,6 +460,32 @@ fn log_slow(source: crate::PromptSource, what: &str, elapsed: std::time::Duratio
     }
 }
 
+/// Writes a recall-log row per id (#127). Best effort: a failed write
+/// never touches the turn.
+fn record_use(
+    memory: Option<&crate::MemoryStore>,
+    session: Option<crate::SessionId>,
+    source: crate::RecallSource,
+    ids: &[String],
+) {
+    if let (Some(memory), Some(session)) = (memory, session) {
+        let _ = memory.record_recalls(session.0 as i64, source, ids);
+    }
+}
+
+/// Whether a call's result lists memory entries the model now has in
+/// front of it (#127): a search, or a read of a memory topic file.
+fn memory_use_of(call: &ToolCall) -> Option<crate::RecallSource> {
+    let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    let field = |key: &str| args.get(key).and_then(|value| value.as_str()).unwrap_or("");
+    match call.name.as_str() {
+        "search_memory" => Some(crate::RecallSource::Search),
+        "memory" if field("command") == "view" => Some(crate::RecallSource::Read),
+        "read_file" if field("path").contains(".gertie/memory") => Some(crate::RecallSource::Read),
+        _ => None,
+    }
+}
+
 pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     let TurnSpec {
         provider,
@@ -496,6 +522,16 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     let specs = tool_specs(&tools, tool_guidance);
     Box::pin(async_stream::stream! {
         let _clock = TurnClock::start(prompt_source);
+        // The recall log (#127): the frozen index is in front of the
+        // model from the first request.
+        if let Some(index) = &memory_index {
+            record_use(
+                memory.as_deref(),
+                checkpoint_session,
+                crate::RecallSource::Index,
+                &crate::memory::listed_ids(index),
+            );
+        }
         // A resume turn pushes nothing: history already ends with what
         // the model should continue from.
         let fresh_message = user_message.is_some();
@@ -1200,6 +1236,18 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     Ok(text) => crate::strip_invisible(&text),
                     Err(text) => format!("error: {}", crate::strip_invisible(&text)),
                 };
+                // The recall log (#127): a search hit or a read of a
+                // memory file put those entries in front of the model.
+                if !result.starts_with("error:")
+                    && let Some(source) = memory_use_of(&call)
+                {
+                    record_use(
+                        memory.as_deref(),
+                        checkpoint_session,
+                        source,
+                        &crate::memory::listed_ids(&result),
+                    );
+                }
                 // Directory instructions: the first call that reaches
                 // under a nested AGENTS.md carries it in its result
                 // (directory_instructions.rs has the why). Any tool
@@ -1227,6 +1275,12 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             &history.lock().await,
                         )
                     {
+                        record_use(
+                            Some(memory),
+                            checkpoint_session,
+                            crate::RecallSource::Recall,
+                            &crate::memory_recall::recalled_ids(&block),
+                        );
                         result.push_str(&block);
                     }
                 }
@@ -2232,6 +2286,90 @@ mod tests {
 
         let result = tool_result(&events, "ask_user");
         assert_eq!(result, "sqlite", "the clicked option reached the model");
+    }
+
+    /// #127: a turn records what memory reached its model: the index
+    /// at the start, a recall block when a cited file is touched, and a
+    /// search's hits. Only the sources that happened are written.
+    #[test]
+    fn a_turn_logs_the_memory_its_model_was_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".gertie/memory")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn main() {}\n").unwrap();
+        let sessions =
+            Arc::new(crate::SessionStore::open(std::path::Path::new(":memory:")).unwrap());
+        let memory = Arc::new(crate::MemoryStore::open(
+            root.join(".gertie/memory"),
+            root.join("global-memory"),
+            sessions.clone(),
+        ));
+        memory
+            .apply(
+                &[crate::Op::Add {
+                    file: "gotchas.md".into(),
+                    text: "lib.rs must stay free of unsafe".into(),
+                    source: None,
+                    evidence: vec!["src/lib.rs".into()],
+                }],
+                10_000,
+            )
+            .unwrap();
+        let session = sessions.create_session("logged").unwrap();
+        let call = |id: &str, name: &str, args: serde_json::Value| Event::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.to_string(),
+        };
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    call("r1", "read_file", serde_json::json!({"path": "src/lib.rs"})),
+                    call(
+                        "s1",
+                        "search_memory",
+                        serde_json::json!({"query": "deploy"}),
+                    ),
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let read = StubTool::new("read_file", false, "fn main() {}");
+        let search = StubTool::new("search_memory", false, "[p7] deploys.md: deploy on Fridays");
+        let (mut spec, broker) = turn(
+            provider,
+            registry(&[Arc::new(read), Arc::new(search)]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        spec.memory = Some(memory.clone());
+        spec.memory_index = Some("- [p2] helpful=0 harmful=0 an indexed fact".into());
+        spec.checkpoint_session = Some(session);
+        spec.workspace_root = Some(root.clone());
+        drain(run_turn(spec), &broker, |_call| PermissionDecision::Approve);
+
+        let rows: Vec<(String, String)> = sessions.with_connection(|connection| {
+            let mut statement = connection
+                .prepare("SELECT entry_id, source FROM memory_recalls ORDER BY entry_id, source")
+                .unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        });
+        let pair = |id: &str, source: &str| (id.to_string(), source.to_string());
+        assert_eq!(
+            rows,
+            vec![
+                pair("p1", "recall"),
+                pair("p2", "index"),
+                pair("p7", "search")
+            ]
+        );
     }
 
     /// A tool that takes its time: a build, a test run.

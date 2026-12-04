@@ -349,6 +349,27 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         }
     }
 
+    // Memory health (#127): what the store holds and how it's used,
+    // from local data alone.
+    if let Some(data_dir) = crate::config::Config::data_dir()
+        && let Ok(sessions) = gertie_core::SessionStore::open(&data_dir.join("sessions.db"))
+    {
+        let memory = gertie_core::MemoryStore::open(
+            workspace_root.join(".gertie/memory"),
+            data_dir.join("memory"),
+            std::sync::Arc::new(sessions),
+        );
+        if let Ok(health) = memory.health() {
+            let retiring = memory
+                .retirement_candidates(RETIREMENT_SESSIONS)
+                .map(|candidates| candidates.len())
+                .unwrap_or(0);
+            for line in health_lines(&health, retiring) {
+                println!("{line}");
+            }
+        }
+    }
+
     // The worktree ledger: every gertie-made worktree of this repo,
     // removed or kept and why. Report-only until --clean-worktrees,
     // a diagnostic never deletes; the flag is a deliberate choice.
@@ -424,4 +445,87 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
 
 fn read_config(path: &Path) -> Result<crate::config::Config, String> {
     crate::config::Config::load_from(path)
+}
+
+/// Sessions an unused entry must have sat through before doctor counts
+/// it as a retirement candidate (#127).
+const RETIREMENT_SESSIONS: usize = 5;
+
+/// The memory health summary as doctor prints it (#127).
+fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
+    if health.current + health.replaced + health.retired == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "health      {} current, {} replaced, {} retired",
+        health.current, health.replaced, health.retired
+    )];
+    let mut flags = Vec::new();
+    if health.evidence_changed > 0 {
+        flags.push(format!("{} with changed evidence", health.evidence_changed));
+    }
+    if health.recheck > 0 {
+        flags.push(format!("{} to recheck", health.recheck));
+    }
+    if !flags.is_empty() {
+        lines.push(format!("            flagged: {}", flags.join(", ")));
+    }
+    lines.push(format!(
+        "            {} current never used by a session (recall, search or read){}",
+        health.never_used,
+        if retiring > 0 {
+            format!(", {retiring} of them passed over in {RETIREMENT_SESSIONS}+ sessions")
+        } else {
+            String::new()
+        }
+    ));
+    if health.replaced_within_week > 0 {
+        lines.push(format!(
+            "            {} replaced within a week of being written",
+            health.replaced_within_week
+        ));
+    }
+    for acceptance in health.acceptance.iter().take(6) {
+        lines.push(format!(
+            "            {} proposals ({}): {} of {} accepted",
+            acceptance.op, acceptance.origin, acceptance.accepted, acceptance.reviewed
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #127: the summary says each count once, and skips what's zero.
+    #[test]
+    fn the_health_summary_reads_plainly() {
+        assert!(health_lines(&gertie_core::Health::default(), 0).is_empty());
+        let health = gertie_core::Health {
+            current: 40,
+            replaced: 6,
+            retired: 2,
+            evidence_changed: 3,
+            recheck: 0,
+            replaced_within_week: 2,
+            never_used: 25,
+            acceptance: vec![gertie_core::memory::Acceptance {
+                op: "add".into(),
+                origin: "extracted".into(),
+                accepted: 9,
+                reviewed: 12,
+            }],
+        };
+        assert_eq!(
+            health_lines(&health, 4),
+            vec![
+                "health      40 current, 6 replaced, 2 retired",
+                "            flagged: 3 with changed evidence",
+                "            25 current never used by a session (recall, search or read), 4 of them passed over in 5+ sessions",
+                "            2 replaced within a week of being written",
+                "            add proposals (extracted): 9 of 12 accepted",
+            ]
+        );
+    }
 }

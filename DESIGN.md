@@ -462,14 +462,7 @@ because a changed file does not make a belief wrong, it makes it unverified, and
 human decides. Age-based decay was rejected for the same reason (no schedule has survived
 validation); this marks *which* beliefs the code moved under, not how old they are.
 
-**Retroactive correction.** A supersede walks one hop back: live entries that `builds_on`
-or `solves` the corrected one, and live entries sharing a source session, gain
-`[recheck: p12]` on their line (the replacement never does). The flag is a file marker,
-not a transcript card, so it survives restarts and travels with the repo; the panel
-answers it with keep (clear the flag) or archive, and editing stays the files' job. The
-index and `search_memory` carry it, so the model re-checks too. One hop, never
-transitive: a correction of a flagged entry starts its own walk. A recall log (which
-sessions used an entry, so a correction could name past work) is deferred.
+**Retroactive correction.** A supersede walks one hop back: live entries that `builds_on` or `solves` the corrected one, and live entries sharing a source session, gain `[recheck: p12]` on their line (the replacement never does). The flag is a file marker, not a transcript card, so it survives restarts and travels with the repo; the panel answers it with keep (clear the flag) or archive, and editing stays the files' job. The index and `search_memory` carry it, so the model re-checks too. One hop, never transitive: a correction of a flagged entry starts its own walk. The recall log (#127) names past work: every entry a session's model was given is a row in `memory_recalls` (session, tier root, id, and how: `index`, `recall`, `search` or `read`), and a supersede or archive, from `remember` or a review card, lists the sessions that used the entry. Only recall, search and read count as use: the index lists nearly every entry in every session, so its rows say nothing about which entries earn their place. The same rows feed `gertie doctor`'s health summary and dreaming's retirement candidates: current entries no session used though at least five later sessions touched their cited files (or, citing none, ran in the workspace with memory in front of the model). A candidate goes to dreaming to judge; a recall count alone never archives anything.
 
 **Read path: frozen index, fetched body.** Cache prefixes build tools→system→messages, and any
 byte change busts everything after the change, a mutable index inside the system prompt is a

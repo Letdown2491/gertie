@@ -78,7 +78,7 @@ An entry is one line, with its markers in brackets at the end:
 
 Every entry the model sees says how it got there, so it can weigh it: `[from: correction]` is your own rule, from a denial where you said why; `[from: verified]` is a check Gertie saw pass; `[from: extracted]` came from an earlier session's proposals; `[from: web, verify]` came from a session that read web content, and the model is told to check it against the code before acting on it. Unmarked entries were saved directly. The memory panel says the same in words.
 
-Proposals have to show their source. Each fact the session-end model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved.
+Proposals have to show their source. Each fact the session-end model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved. It also prints a memory health summary: entries by state, flags waiting for you, how many current entries no session has used yet, and acceptance by kind of proposal. Gertie keeps a log of which entries each session was given, so retiring an entry tells you which earlier sessions used it.
 
 ## Checks that passed
 

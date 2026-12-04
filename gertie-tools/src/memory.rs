@@ -514,6 +514,15 @@ fn remember_action(
         }
     };
 
+    // Correction reach (#127): the sessions that used a retired entry
+    // may have acted on it; naming them lets the user look back.
+    let reach_words = |id: &str| -> String {
+        store
+            .reach_line(id)
+            .map(|line| format!("; {line}, whose work may rest on it"))
+            .unwrap_or_default()
+    };
+
     match args.action.as_str() {
         "add" => {
             let text = one_line("text")?;
@@ -548,7 +557,11 @@ fn remember_action(
                     id: id.clone(),
                     by: Some(by.clone()),
                 }])?;
-                return Ok(format!("superseded {id} by {by}{}", flagged_words(&report)));
+                return Ok(format!(
+                    "superseded {id} by {by}{}{}",
+                    flagged_words(&report),
+                    reach_words(&id)
+                ));
             }
             let text = one_line("text")?;
             if let Some(shape) = gertie_core::memory_reconcile::check_shape(&text) {
@@ -575,9 +588,10 @@ fn remember_action(
             ])?;
             let added = new_id(&entries).unwrap_or_default();
             Ok(format!(
-                "added {added} to {file}{} and superseded {id} by it{}",
+                "added {added} to {file}{} and superseded {id} by it{}{}",
                 evidence_words(&args.evidence),
-                flagged_words(&report)
+                flagged_words(&report),
+                reach_words(&id)
             ))
         }
         "update" => {
@@ -596,7 +610,8 @@ fn remember_action(
             let id = need_id("id", args.id.as_ref())?;
             apply(vec![Op::Archive { id: id.clone() }])?;
             Ok(format!(
-                "archived {id}: it stays in the file as history, out of the index"
+                "archived {id}: it stays in the file as history, out of the index{}",
+                reach_words(&id)
             ))
         }
         "link" => {
@@ -2118,6 +2133,26 @@ mod tests {
         assert_eq!(p2.links[0].to, "p1");
         let p3 = entries.iter().find(|entry| entry.id == "p3").unwrap();
         assert!(p3.valid_until.is_some(), "archived, never deleted");
+    }
+
+    /// #127: retiring an entry a session used says which, so work that
+    /// rested on it can be looked at again.
+    #[test]
+    fn remember_names_the_sessions_a_retired_entry_reached() {
+        let (_tmp, store, tool) = seeded(
+            "- [p1] helpful=0 harmful=0 sign releases with the local key [source: added: 2026-11-01]\n\
+             - [p2] helpful=0 harmful=0 nobody read this [source: added: 2026-11-01]\n",
+        );
+        store
+            .record_recalls(4, gertie_core::RecallSource::Recall, &["p1".to_string()])
+            .unwrap();
+        let out = remember(&tool, json!({"action": "archive", "id": "p1"})).unwrap();
+        assert!(
+            out.contains("p1 was used in 1 earlier session (session 4)"),
+            "{out}"
+        );
+        let out = remember(&tool, json!({"action": "archive", "id": "p2"})).unwrap();
+        assert!(!out.contains("was used"), "{out}");
     }
 
     #[test]

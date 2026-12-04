@@ -1305,6 +1305,225 @@ impl MemoryStore {
         review_stats(&self.store, window)
     }
 
+    /// Records that `ids` reached the model in `session_id`, and how
+    /// (#127). Repeats within a session and source collapse to one row.
+    /// An id's tier is its prefix; ids of no tier are skipped.
+    pub fn record_recalls(
+        &self,
+        session_id: i64,
+        source: RecallSource,
+        ids: &[String],
+    ) -> rusqlite::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.store.with_connection(|connection| {
+            for id in ids {
+                let tier = match id.chars().next() {
+                    Some('p') => Tier::Project,
+                    Some('g') => Tier::Global,
+                    _ => continue,
+                };
+                connection.execute(
+                    "INSERT OR IGNORE INTO memory_recalls (session_id, root, entry_id, source) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![session_id, self.root_key(tier), id, source.as_str()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The sessions that used `id` (#127): it reached their model by
+    /// recall, search or a read, not only by sitting in the index.
+    /// Oldest first, as (session id, title).
+    pub fn recalled_in(&self, id: &str) -> rusqlite::Result<Vec<(i64, String)>> {
+        let root = self.root_key(tier_of(id));
+        self.store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT DISTINCT r.session_id, coalesce(s.title, '') \
+                 FROM memory_recalls r LEFT JOIN sessions s ON s.id = r.session_id \
+                 WHERE r.root = ?1 AND r.entry_id = ?2 AND r.source != 'index' \
+                 ORDER BY r.session_id",
+            )?;
+            statement
+                .query_map(rusqlite::params![root, id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect()
+        })
+    }
+
+    /// Correction reach in words (#127): "p3 was used in 4 earlier
+    /// sessions ("Fix the build", "Release 2.1" and 2 more)". None
+    /// when no session used it.
+    pub fn reach_line(&self, id: &str) -> Option<String> {
+        let sessions = self.recalled_in(id).ok()?;
+        if sessions.is_empty() {
+            return None;
+        }
+        let shown: Vec<String> = sessions
+            .iter()
+            .rev()
+            .take(3)
+            .map(|(session, title)| {
+                if title.is_empty() {
+                    format!("session {session}")
+                } else {
+                    format!("\"{title}\"")
+                }
+            })
+            .collect();
+        let more = sessions.len() - shown.len();
+        Some(format!(
+            "{id} was used in {} earlier session{} ({}{})",
+            sessions.len(),
+            if sessions.len() == 1 { "" } else { "s" },
+            shown.join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            }
+        ))
+    }
+
+    /// Per entry, the number of sessions that used it (#127): recall,
+    /// search or a read. The index alone doesn't count: it lists
+    /// nearly every entry in every session, so it says nothing about
+    /// which ones earn their place.
+    pub fn use_counts(&self) -> rusqlite::Result<std::collections::HashMap<String, usize>> {
+        let [project, global] = self.root_keys();
+        self.store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT entry_id, count(DISTINCT session_id) FROM memory_recalls \
+                 WHERE root IN (?1, ?2) AND source != 'index' GROUP BY root, entry_id",
+            )?;
+            statement
+                .query_map(rusqlite::params![project, global], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+                })?
+                .collect()
+        })
+    }
+
+    /// Current entries no session has used though many had the chance
+    /// (#127): at least `min_sessions` sessions since the entry was
+    /// added touched one of its cited files, or, for an entry citing
+    /// none, ran in its workspace with memory in front of the model.
+    /// Candidates for dreaming to judge, never to archive on this
+    /// count alone.
+    pub fn retirement_candidates(
+        &self,
+        min_sessions: usize,
+    ) -> rusqlite::Result<Vec<RetirementCandidate>> {
+        let used = self.use_counts()?;
+        let workspace = self
+            .workspace_root()
+            .map(|root| root.display().to_string())
+            .unwrap_or_default();
+        let entries: Vec<MemoryEntry> = self
+            .scan()
+            .into_iter()
+            .filter(|entry| entry.valid_until.is_none() && !used.contains_key(&entry.id))
+            .collect();
+        self.store.with_connection(|connection| {
+            let mut candidates = Vec::new();
+            for entry in entries {
+                let since = entry.added_at.clone().unwrap_or_default();
+                let chances: i64 = if entry.evidence.is_empty() {
+                    let root = self.root_key(tier_of(&entry.id));
+                    connection.query_row(
+                        "SELECT count(DISTINCT s.id) FROM sessions s \
+                         WHERE s.created_at >= ?1 \
+                         AND (?2 = '' OR s.workspace_root = ?2 OR ?4 = 'g') \
+                         AND EXISTS (SELECT 1 FROM memory_recalls r \
+                                     WHERE r.session_id = s.id AND r.root = ?3)",
+                        rusqlite::params![since, workspace, root, tier_of(&entry.id).prefix()],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    for evidence in &entry.evidence {
+                        let mut statement = connection.prepare(
+                            "SELECT DISTINCT m.session_id FROM messages m \
+                             JOIN sessions s ON s.id = m.session_id \
+                             WHERE s.created_at >= ?1 AND m.role = 'tool' \
+                             AND instr(coalesce(m.tool_arguments, ''), ?2) > 0",
+                        )?;
+                        let rows = statement
+                            .query_map(rusqlite::params![since, evidence.path], |row| {
+                                row.get::<_, i64>(0)
+                            })?;
+                        for row in rows {
+                            seen.insert(row?);
+                        }
+                    }
+                    seen.len() as i64
+                };
+                if chances as usize >= min_sessions {
+                    candidates.push(RetirementCandidate {
+                        entry,
+                        sessions: chances as usize,
+                    });
+                }
+            }
+            Ok(candidates)
+        })
+    }
+
+    /// The store's state from local data alone (#127), for `gertie
+    /// doctor`: entries by state, flags waiting, proposal acceptance
+    /// by op and origin, corrections that came fast, and entries no
+    /// session has used.
+    pub fn health(&self) -> rusqlite::Result<Health> {
+        let entries = self.scan();
+        let used = self.use_counts()?;
+        let mut health = Health::default();
+        for entry in &entries {
+            match (&entry.valid_until, &entry.superseded_by) {
+                (None, _) => {
+                    health.current += 1;
+                    if !used.contains_key(&entry.id) {
+                        health.never_used += 1;
+                    }
+                    if !self.changed_evidence(entry).is_empty() {
+                        health.evidence_changed += 1;
+                    }
+                    if !entry.recheck.is_empty() {
+                        health.recheck += 1;
+                    }
+                }
+                (Some(_), Some(_)) => {
+                    health.replaced += 1;
+                    if let (Some(added), Some(until)) = (&entry.added_at, &entry.valid_until)
+                        && days_between(added, until).is_some_and(|days| days <= 7)
+                    {
+                        health.replaced_within_week += 1;
+                    }
+                }
+                (Some(_), None) => health.retired += 1,
+            }
+        }
+        health.acceptance = self.store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT op, origin, sum(verdict != 'rejected'), count(*) \
+                 FROM memory_reviews GROUP BY op, origin ORDER BY count(*) DESC",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok(Acceptance {
+                        op: row.get(0)?,
+                        origin: row.get(1)?,
+                        accepted: row.get::<_, i64>(2)? as usize,
+                        reviewed: row.get::<_, i64>(3)? as usize,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(health)
+    }
+
     /// Whether this digest already went through extraction.
     pub fn extracted(&self, digest_hash: &str) -> rusqlite::Result<bool> {
         self.store.with_connection(|connection| {
@@ -2429,6 +2648,108 @@ fn parse_ids(list: &str) -> Option<Vec<String>> {
 }
 
 /// An entry's source sessions: a merge joins them with ", ".
+/// How an entry reached the model in a session (#127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallSource {
+    /// Listed in the frozen index the session started with.
+    Index,
+    /// Attached to a tool result when the work touched a cited file.
+    Recall,
+    /// A `search_memory` hit.
+    Search,
+    /// Read from its topic file (the memory tool's view, or read_file).
+    Read,
+}
+
+impl RecallSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecallSource::Index => "index",
+            RecallSource::Recall => "recall",
+            RecallSource::Search => "search",
+            RecallSource::Read => "read",
+        }
+    }
+}
+
+/// A current entry nothing has used, with how many sessions had the
+/// chance (#127).
+#[derive(Debug, Clone)]
+pub struct RetirementCandidate {
+    pub entry: MemoryEntry,
+    pub sessions: usize,
+}
+
+/// Acceptance of one kind of proposed op from one origin (#49, #127).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acceptance {
+    pub op: String,
+    pub origin: String,
+    /// Approved or approved after an edit.
+    pub accepted: usize,
+    pub reviewed: usize,
+}
+
+/// A memory store's state from local data (#127).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Health {
+    pub current: usize,
+    /// Superseded by a named entry.
+    pub replaced: usize,
+    /// Archived, or superseded with no replacement named.
+    pub retired: usize,
+    pub evidence_changed: usize,
+    pub recheck: usize,
+    /// Replaced within a week of being written: a fact that was wrong
+    /// or fleeting when it was saved.
+    pub replaced_within_week: usize,
+    /// Current entries no session has used (recall, search, read).
+    pub never_used: usize,
+    pub acceptance: Vec<Acceptance>,
+}
+
+/// Whole days from one `YYYY-MM-DD` date to another, None when either
+/// doesn't parse.
+fn days_between(from: &str, to: &str) -> Option<i64> {
+    let day = |date: &str| -> Option<i64> {
+        let mut parts = date.get(..10)?.split('-');
+        let (year, month, day): (i64, i64, i64) = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
+        // Days from civil (Howard Hinnant), enough for a difference.
+        let year = if month <= 2 { year - 1 } else { year };
+        let era = year.div_euclid(400);
+        let yoe = year - era * 400;
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        Some(era * 146_097 + doe)
+    };
+    Some(day(to)? - day(from)?)
+}
+
+/// The entry ids a memory listing carries, in order, each once: index
+/// and topic-file lines (`- [p3] ...`) and search hits (`[p3] ...`).
+pub fn listed_ids(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start_matches("- ").trim_start();
+        let Some(rest) = line.strip_prefix('[') else {
+            continue;
+        };
+        let Some((id, after)) = rest.split_once(']') else {
+            continue;
+        };
+        let valid =
+            !id.is_empty() && id.len() <= 16 && id.chars().all(|c| c.is_ascii_alphanumeric());
+        if valid && after.starts_with(' ') && !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
 /// One hop of a correction walk, the reason a `[recheck: ...]` flag
 /// exists: `corrected` was superseded (by `replaced_by`, when the
 /// supersede named one), and `flagged` rested on it through
@@ -2822,6 +3143,176 @@ mod tests {
             ),
             store,
         )
+    }
+
+    /// A store whose project tier holds `lines` in gotchas.md.
+    fn store_holding(
+        tmp: &tempfile::TempDir,
+        lines: &str,
+    ) -> (MemoryStore, Arc<crate::SessionStore>) {
+        let (memory, sessions) = store_with_roots(tmp);
+        std::fs::create_dir_all(tmp.path().join("project-memory")).unwrap();
+        std::fs::write(tmp.path().join("project-memory/gotchas.md"), lines).unwrap();
+        (memory, sessions)
+    }
+
+    const HEALTH_LINES: &str = "\
+        - [p1] helpful=0 harmful=0 builds run through build.sh [source: added: 2026-11-01] [evidence: scripts/build.sh@0123456789ab]\n\
+        - [p2] helpful=0 harmful=0 tests need the dev container [source: added: 2026-11-01]\n\
+        - [p3] helpful=0 harmful=0 the old port is 8080 [source: added: 2026-11-01] [superseded by: p4; valid until: 2026-11-03]\n\
+        - [p4] helpful=0 harmful=0 the port is 9090 [source: added: 2026-11-03]\n\
+        - [p5] helpful=0 harmful=0 a retired fact [source: added: 2026-11-01] [archived: 2026-11-20]\n";
+
+    /// #127: each source is recorded once per session, the index alone
+    /// doesn't count as use, and reach names the sessions by title.
+    #[test]
+    fn the_recall_log_counts_use_not_mere_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, sessions) = store_holding(&tmp, HEALTH_LINES);
+        let one = sessions.create_session("Fix the build").unwrap();
+        let two = sessions.create_session("Release 2.1").unwrap();
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        memory
+            .record_recalls(one.0 as i64, RecallSource::Index, &ids(&["p1", "p2", "p4"]))
+            .unwrap();
+        memory
+            .record_recalls(one.0 as i64, RecallSource::Recall, &ids(&["p1"]))
+            .unwrap();
+        memory
+            .record_recalls(one.0 as i64, RecallSource::Recall, &ids(&["p1"]))
+            .unwrap();
+        memory
+            .record_recalls(two.0 as i64, RecallSource::Search, &ids(&["p1", "x9"]))
+            .unwrap();
+
+        let used = memory.use_counts().unwrap();
+        assert_eq!(used.get("p1"), Some(&2));
+        assert_eq!(used.get("p2"), None, "listed in the index is not used");
+        assert_eq!(
+            memory.recalled_in("p1").unwrap(),
+            vec![
+                (one.0 as i64, "Fix the build".to_string()),
+                (two.0 as i64, "Release 2.1".to_string())
+            ]
+        );
+        let reach = memory.reach_line("p1").unwrap();
+        assert!(
+            reach.starts_with("p1 was used in 2 earlier sessions"),
+            "{reach}"
+        );
+        assert!(reach.contains("\"Release 2.1\""), "{reach}");
+        assert_eq!(memory.reach_line("p2"), None);
+
+        // Deleting a session takes its rows with it.
+        sessions.delete_session(two).unwrap();
+        assert_eq!(memory.use_counts().unwrap().get("p1"), Some(&1));
+    }
+
+    /// #127: an unused entry becomes a candidate once enough later
+    /// sessions touched its cited file, or, citing none, ran with this
+    /// memory in front of the model. A used entry never does.
+    #[test]
+    fn retirement_candidates_need_chances_not_just_silence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, sessions) = store_holding(&tmp, HEALTH_LINES);
+        for n in 0..3 {
+            let session = sessions.create_session(&format!("s{n}")).unwrap();
+            sessions.set_session_workspace(session, &memory.workspace_root().unwrap());
+            sessions
+                .append_tool_result(
+                    session,
+                    None,
+                    &format!("c{n}"),
+                    "read_file",
+                    "{\"path\":\"scripts/build.sh\"}",
+                    "#!/bin/sh",
+                )
+                .unwrap();
+            memory
+                .record_recalls(session.0 as i64, RecallSource::Index, &["p4".to_string()])
+                .unwrap();
+        }
+        let ids = |candidates: Vec<RetirementCandidate>| {
+            candidates
+                .into_iter()
+                .map(|candidate| (candidate.entry.id, candidate.sessions))
+                .collect::<Vec<_>>()
+        };
+        // p1 (cites build.sh) and p2 (cites nothing) had three chances
+        // each; p4 too, being in the index. Retired entries never count.
+        assert_eq!(
+            ids(memory.retirement_candidates(3).unwrap()),
+            vec![
+                ("p1".to_string(), 3),
+                ("p2".to_string(), 3),
+                ("p4".to_string(), 3)
+            ]
+        );
+        assert!(memory.retirement_candidates(4).unwrap().is_empty());
+
+        let used = sessions.create_session("used it").unwrap();
+        memory
+            .record_recalls(used.0 as i64, RecallSource::Read, &["p1".to_string()])
+            .unwrap();
+        assert!(
+            !ids(memory.retirement_candidates(3).unwrap())
+                .iter()
+                .any(|(id, _)| id == "p1")
+        );
+    }
+
+    /// #127: the health summary counts states, fast corrections, unused
+    /// entries and acceptance per op and origin.
+    #[test]
+    fn health_reads_the_store_and_the_review_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, sessions) = store_holding(&tmp, HEALTH_LINES);
+        let session = sessions.create_session("s").unwrap();
+        memory
+            .record_recalls(session.0 as i64, RecallSource::Recall, &["p1".to_string()])
+            .unwrap();
+        let add = Op::Add {
+            file: "gotchas.md".into(),
+            text: "x".into(),
+            source: None,
+            evidence: Vec::new(),
+        };
+        memory
+            .record_review(
+                "gertie",
+                std::slice::from_ref(&add),
+                false,
+                Verdict::Approved,
+            )
+            .unwrap();
+        memory
+            .record_review("gertie", &[add], false, Verdict::Rejected)
+            .unwrap();
+
+        let health = memory.health().unwrap();
+        assert_eq!((health.current, health.replaced, health.retired), (3, 1, 1));
+        assert_eq!(health.replaced_within_week, 1, "p3 lasted two days");
+        assert_eq!(health.never_used, 2, "p2 and p4");
+        assert_eq!(health.acceptance.len(), 1);
+        assert_eq!(
+            (health.acceptance[0].accepted, health.acceptance[0].reviewed),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn listed_ids_read_index_lines_and_search_hits_once_each() {
+        let text = "- [p3] helpful=0 harmful=0 a fact\n[g2] gotchas.md: another\n\
+                    - [p3] again\n[not an id] x\n[p4]no space\nplain text";
+        assert_eq!(listed_ids(text), vec!["p3".to_string(), "g2".to_string()]);
+    }
+
+    #[test]
+    fn days_between_counts_calendar_days() {
+        assert_eq!(days_between("2026-11-01", "2026-11-03"), Some(2));
+        assert_eq!(days_between("2026-02-27", "2026-03-01"), Some(2));
+        assert_eq!(days_between("2025-12-31", "2026-01-01"), Some(1));
+        assert_eq!(days_between("soon", "2026-01-01"), None);
     }
 
     #[test]
