@@ -25,8 +25,7 @@ fronts, nothing shared over the network.
   ever recorded. Every turn is checkpointed (git-style snapshots) before file-mutating
   tools run.
 - **Permission broker**: reads are auto-approved; writes and shell commands prompt, with
-  the diff shown before you decide. Opt-in [Landlock](https://landlock.io) sandboxing
-  isolates bash children (system read-only, writes limited to the workspace and /tmp).
+  the diff shown before you decide. Opt-in [Landlock](https://landlock.io) sandboxing isolates bash children (system read-only, writes limited to the workspace and /tmp), and `sandbox_network` can close their network too: TCP only, or everything in a network namespace of its own.
 - **Subagents, not a monolith**: eight built-in agent types (explore, plan, implement,
   test, debug, review, research, librarian) dispatched by the leader; define your own in
   TOML, pinned to any configured endpoint: a council of three models can review one diff

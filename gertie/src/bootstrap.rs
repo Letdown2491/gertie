@@ -505,12 +505,7 @@ impl Bootstrap {
         }
         // Sandbox: opt-in Landlock isolation for bash children,
         // yours, else the repo overlay's, else off.
-        let sandbox = config
-            .resolve_sandbox_bash(overlay.as_ref())
-            .value
-            .then(|| {
-                std::sync::Arc::new(gertie_tools::sandbox::Sandbox::new(workspace_root.clone()))
-            });
+        let sandbox = config.sandbox_for(&workspace_root, overlay.as_ref());
         let mut tools = gertie_tools::builtin_tools_with(&workspace_root, sandbox);
         without_repo_map(&mut tools, &config);
         let mut root_independent: Vec<String> = Vec::new();
@@ -758,7 +753,7 @@ impl Bootstrap {
         let broker = Arc::new(gertie_core::PermissionBroker::new());
         let session_scope = gertie_core::SessionScope::new();
         let mode_scope = gertie_core::ModeScope::new();
-        let sandbox_bash = config.resolve_sandbox_bash(overlay.as_ref()).value;
+        let sandbox_bash = config.sandbox_on(overlay.as_ref());
         let default_mode = config.resolve_default_mode(overlay.as_ref()).value;
 
         // read_session: the model's way back into the record a context
@@ -895,9 +890,8 @@ impl Bootstrap {
             warnings.push(format!("project overlay: {error}"));
         }
 
-        let sandbox_bash = config.resolve_sandbox_bash(overlay.as_ref()).value;
-        let sandbox = sandbox_bash
-            .then(|| std::sync::Arc::new(gertie_tools::sandbox::Sandbox::new(root.clone())));
+        let sandbox_bash = config.sandbox_on(overlay.as_ref());
+        let sandbox = config.sandbox_for(&root, overlay.as_ref());
         let mut tools = gertie_tools::builtin_tools_with(&root, sandbox);
         without_repo_map(&mut tools, &self.live_config());
         {
