@@ -234,6 +234,19 @@ pub struct SessionSummary {
     pub idle_secs: Option<u64>,
 }
 
+/// The most a search snippet carries, in characters (#152). FTS5
+/// counts tokens, and one token (a minified blob, a base64 string) can
+/// be any length, so the store cuts after it.
+pub const SNIPPET_CAP: usize = 400;
+
+/// Cuts `text` to `cap` characters, saying so when it does.
+pub fn cap_chars(text: String, cap: usize) -> String {
+    match text.char_indices().nth(cap) {
+        None => text,
+        Some((end, _)) => format!("{}…[cut]", &text[..end]),
+    }
+}
+
 /// One full-text search hit: which session, what role, and a marked
 /// snippet (▶…◀ around the match).
 #[derive(Clone, Debug)]
@@ -816,7 +829,7 @@ impl SessionStore {
                 session_id: SessionId(row.get::<_, i64>(1)? as u64),
                 message_id: MessageId(row.get::<_, i64>(2)? as u64),
                 role: row.get(3)?,
-                snippet: row.get(4)?,
+                snippet: cap_chars(row.get(4)?, SNIPPET_CAP),
             })
         })?;
         rows.collect()
@@ -859,13 +872,16 @@ impl SessionStore {
     /// a compaction's selection points the model back to. A query
     /// scopes to full-text matches inside this session (quoted for
     /// FTS5, same as `search`); without one, the last `limit` messages
-    /// come back in order, snippet field carrying the whole content.
+    /// come back in order, snippet field carrying the whole content;
+    /// `before` pages back past a message id. Query snippets are capped
+    /// like `search`'s; whole contents are the caller's to bound.
     /// Read-only over the rows every surface already sees.
     pub fn read_session(
         &self,
         session_id: SessionId,
         query: Option<&str>,
         limit: usize,
+        before: Option<MessageId>,
     ) -> Result<Vec<HistoryHit>, rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
         match query {
@@ -876,10 +892,15 @@ impl SessionStore {
                      FROM messages
                      JOIN sessions ON sessions.id = messages.session_id
                      WHERE messages.session_id = ?1
+                       AND (?3 IS NULL OR messages.id < ?3)
                      ORDER BY messages.id DESC LIMIT ?2",
                 )?;
                 let rows = statement.query_map(
-                    rusqlite::params![session_id.0 as i64, limit as i64],
+                    rusqlite::params![
+                        session_id.0 as i64,
+                        limit as i64,
+                        before.map(|id| id.0 as i64)
+                    ],
                     Self::hit_row,
                 )?;
                 let mut hits: Vec<HistoryHit> = rows.collect::<Result<_, _>>()?;
@@ -901,9 +922,37 @@ impl SessionStore {
                     rusqlite::params![quoted, session_id.0 as i64, limit as i64],
                     Self::hit_row,
                 )?;
-                rows.collect()
+                rows.map(|hit| {
+                    hit.map(|mut hit| {
+                        hit.snippet = cap_chars(hit.snippet, SNIPPET_CAP);
+                        hit
+                    })
+                })
+                .collect()
             }
         }
+    }
+
+    /// One message of `session_id` in full, for paging a long one
+    /// (#152). None when the id isn't in that session.
+    pub fn session_message(
+        &self,
+        session_id: SessionId,
+        message_id: MessageId,
+    ) -> Result<Option<HistoryHit>, rusqlite::Error> {
+        use rusqlite::OptionalExtension as _;
+        let connection = self.connection.lock().unwrap();
+        connection
+            .query_row(
+                "SELECT sessions.title, messages.session_id, messages.id,
+                        messages.role, messages.content
+                 FROM messages
+                 JOIN sessions ON sessions.id = messages.session_id
+                 WHERE messages.session_id = ?1 AND messages.id = ?2",
+                rusqlite::params![session_id.0 as i64, message_id.0 as i64],
+                Self::hit_row,
+            )
+            .optional()
     }
 
     fn hit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryHit> {
@@ -2164,6 +2213,31 @@ mod tests {
         assert!(hits.is_empty());
     }
 
+    /// #152: one long token can't turn a search hit into a flood.
+    #[test]
+    fn search_snippets_have_a_cap() {
+        let store = memory_store();
+        let session = store.create_session("blob").unwrap();
+        let blob = format!("needle {}", "x".repeat(50_000));
+        store
+            .append_message(session, None, Role::Tool, &blob)
+            .unwrap();
+        let hits = store.search("needle", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].snippet.chars().count() <= SNIPPET_CAP + 10,
+            "{}",
+            hits[0].snippet.len()
+        );
+        assert!(hits[0].snippet.ends_with("…[cut]"));
+        let hits = store
+            .read_session(session, Some("needle"), 5, None)
+            .unwrap();
+        assert!(hits[0].snippet.chars().count() <= SNIPPET_CAP + 10);
+        assert_eq!(cap_chars("héllo".into(), 2), "hé…[cut]");
+        assert_eq!(cap_chars("short".into(), 400), "short");
+    }
+
     #[test]
     fn read_session_scopes_to_one_session_in_conversation_order() {
         let store = memory_store();
@@ -2182,19 +2256,41 @@ mod tests {
             .unwrap();
 
         // No query: the newest N, oldest first.
-        let hits = store.read_session(session, None, 3).unwrap();
+        let hits = store.read_session(session, None, 3, None).unwrap();
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].snippet, "first answer");
         assert_eq!(hits[2].snippet, "second answer");
 
+        // `before` pages back past the oldest shown.
+        let older = store
+            .read_session(session, None, 3, Some(hits[0].message_id))
+            .unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].snippet, "first ask");
+
         // A query: matches only from this session, in order, full-text.
-        let hits = store.read_session(session, Some("wug"), 10).unwrap();
+        let hits = store.read_session(session, Some("wug"), 10, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("wug"));
 
+        // One message by id, only from its own session.
+        let one = store.session_message(session, hits[0].message_id).unwrap();
+        assert_eq!(one.unwrap().snippet, "second ask mentions the wug");
+        assert!(
+            store
+                .session_message(other, hits[0].message_id)
+                .unwrap()
+                .is_none()
+        );
+
         // An empty record reads as empty, not as an error.
         let empty = store.create_session("empty").unwrap();
-        assert!(store.read_session(empty, None, 10).unwrap().is_empty());
+        assert!(
+            store
+                .read_session(empty, None, 10, None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

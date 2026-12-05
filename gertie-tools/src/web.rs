@@ -625,7 +625,8 @@ impl Tool for ReadSession {
          After a context compaction, the selection in your context is a \
          table of contents, this returns the full text of omitted turns. \
          Without a query you get the most recent messages in order; with \
-         one, full-text matches from this session."
+         one, full-text matches from this session. Long messages and long \
+         reads come back in pages: follow the hint at the end to read on."
             .into()
     }
 
@@ -634,7 +635,10 @@ impl Tool for ReadSession {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "optional full-text filter"},
-                "limit": {"type": "integer", "description": "max messages (default 20, max 100)"}
+                "limit": {"type": "integer", "description": "max messages (default 20, max 100)"},
+                "before": {"type": "integer", "description": "only messages older than this message id"},
+                "message": {"type": "integer", "description": "read this one message id in full, a page at a time"},
+                "offset": {"type": "integer", "description": "with message: the character to start from"}
             }
         })
     }
@@ -651,32 +655,128 @@ impl Tool for ReadSession {
             struct Args {
                 query: Option<String>,
                 limit: Option<usize>,
+                before: Option<u64>,
+                message: Option<u64>,
+                offset: Option<usize>,
             }
             let args: Args = crate::parse(&arguments, "read_session")?;
             let Some(session) = scope.get() else {
                 return Ok("no session is open, nothing to read".into());
             };
+            if let Some(id) = args.message {
+                let hit = store
+                    .session_message(session, gertie_core::MessageId(id))
+                    .map_err(|error| format!("read_session: {error}"))?;
+                let Some(hit) = hit else {
+                    return Ok(format!("no message #{id} in this session"));
+                };
+                return Ok(message_page(&hit, args.offset.unwrap_or(0)));
+            }
             let query = args
                 .query
                 .as_deref()
                 .map(str::trim)
                 .filter(|q| !q.is_empty());
+            let limit = args.limit.unwrap_or(20).clamp(1, 100);
             let hits = store
-                .read_session(session, query, args.limit.unwrap_or(20).clamp(1, 100))
+                .read_session(
+                    session,
+                    query,
+                    limit,
+                    args.before.map(gertie_core::MessageId),
+                )
                 .map_err(|error| format!("read_session: {error}"))?;
             if hits.is_empty() {
                 return Ok("nothing in the session record for that".into());
             }
-            let mut out = String::new();
-            for hit in hits {
-                out.push_str(&format!(
-                    "[{} #{}] {}\n\n",
-                    hit.role, hit.message_id.0, hit.snippet
-                ));
+            if query.is_some() {
+                // Snippets, capped by the store.
+                let mut out = String::new();
+                for hit in hits {
+                    out.push_str(&format!(
+                        "[{} #{}] {}\n\n",
+                        hit.role, hit.message_id.0, hit.snippet
+                    ));
+                }
+                return Ok(out);
             }
-            Ok(out)
+            Ok(recent_page(&hits, limit))
         })
     }
+}
+
+/// The most of one message a read returns at once, in characters
+/// (#152); `message` + `offset` pages through the rest.
+const MESSAGE_PAGE: usize = 4_000;
+
+/// The most one recent-messages read returns, in characters: the
+/// newest messages win, `before` reaches the older ones.
+const READ_BUDGET: usize = 16_000;
+
+/// One page of one message, with the way to the next.
+fn message_page(hit: &gertie_core::HistoryHit, offset: usize) -> String {
+    let total = hit.snippet.chars().count();
+    let page: String = hit
+        .snippet
+        .chars()
+        .skip(offset)
+        .take(MESSAGE_PAGE)
+        .collect();
+    let end = offset + page.chars().count();
+    let mut out = format!(
+        "[{} #{}] characters {}–{} of {}\n{}",
+        hit.role,
+        hit.message_id.0,
+        offset.min(total),
+        end,
+        total,
+        page
+    );
+    if end < total {
+        out.push_str(&format!(
+            "\n\n[more: read_session {{\"message\": {}, \"offset\": {end}}}]",
+            hit.message_id.0
+        ));
+    }
+    out
+}
+
+/// Recent messages, oldest first, each cut to a page and all within
+/// the read budget, newest kept first; ends with how to read further.
+fn recent_page(hits: &[gertie_core::HistoryHit], limit: usize) -> String {
+    let mut shown: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut oldest_shown = None;
+    for hit in hits.iter().rev() {
+        let total = hit.snippet.chars().count();
+        let body = if total > MESSAGE_PAGE {
+            let head: String = hit.snippet.chars().take(MESSAGE_PAGE).collect();
+            format!(
+                "{head}\n[{} more characters: read_session {{\"message\": {}, \"offset\": {MESSAGE_PAGE}}}]",
+                total - MESSAGE_PAGE,
+                hit.message_id.0
+            )
+        } else {
+            hit.snippet.clone()
+        };
+        let entry = format!("[{} #{}] {}\n\n", hit.role, hit.message_id.0, body);
+        let size = entry.chars().count();
+        if !shown.is_empty() && used + size > READ_BUDGET {
+            break;
+        }
+        used += size;
+        shown.push(entry);
+        oldest_shown = Some(hit.message_id.0);
+    }
+    let cut = shown.len() < hits.len() || hits.len() == limit;
+    shown.reverse();
+    let mut out = shown.concat();
+    if cut && let Some(id) = oldest_shown {
+        out.push_str(&format!(
+            "[earlier messages: read_session {{\"before\": {id}}}]"
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -715,6 +815,70 @@ mod tests {
         assert!(out.contains('▶'), "the match is marked: {out}");
         let out = futures_now(tool.run(r#"{"query": "absent-thing"}"#)).unwrap();
         assert!(out.contains("nothing in the session record"), "{out}");
+    }
+
+    /// #152: a long record comes back in bounded pages, and the hints
+    /// lead through all of it.
+    #[test]
+    fn read_session_pages_long_records() {
+        let store =
+            Arc::new(gertie_core::SessionStore::open(std::path::Path::new(":memory:")).unwrap());
+        let scope = gertie_core::SessionScope::new();
+        let tool = ReadSession::new(store.clone(), scope.clone());
+        let session = store.create_session("s").unwrap();
+        scope.set(Some(session));
+        let long = format!("start{}end", "y".repeat(10_000));
+        let big = store
+            .append_message(session, None, gertie_core::Role::Tool, &long)
+            .unwrap();
+        for n in 0..8 {
+            store
+                .append_message(
+                    session,
+                    None,
+                    gertie_core::Role::Assistant,
+                    &format!("reply {n} {}", "z".repeat(3_000)),
+                )
+                .unwrap();
+        }
+
+        // A recent read stays within its budget and points back.
+        let out = futures_now(tool.run("{}")).unwrap();
+        assert!(out.chars().count() <= READ_BUDGET + 200, "{}", out.len());
+        assert!(out.contains("reply 7"), "the newest are kept");
+        assert!(
+            out.contains("[earlier messages: read_session {\"before\": "),
+            "{out}"
+        );
+
+        // The long message reads in pages to its end.
+        let mut offset = 0;
+        let mut text = String::new();
+        loop {
+            let args = serde_json::json!({ "message": big.0, "offset": offset }).to_string();
+            let page = futures_now(tool.run(&args)).unwrap();
+            assert!(page.chars().count() <= MESSAGE_PAGE + 200);
+            let body = page.split_once('\n').unwrap().1;
+            match body.split_once("\n\n[more: ") {
+                Some((chunk, _)) => {
+                    text.push_str(chunk);
+                    offset += chunk.chars().count();
+                }
+                None => {
+                    text.push_str(body);
+                    break;
+                }
+            }
+        }
+        assert_eq!(text, long);
+
+        // Another session's message isn't reachable by id.
+        let other = store.create_session("other").unwrap();
+        let theirs = store
+            .append_message(other, None, gertie_core::Role::User, "private")
+            .unwrap();
+        let out = futures_now(tool.run(&format!(r#"{{"message": {}}}"#, theirs.0))).unwrap();
+        assert!(out.contains("no message"), "{out}");
     }
 
     use gertie_core::testing::block_on as futures_now;
