@@ -250,7 +250,9 @@ directories beyond the optional `gertie.toml`.
 - **Landlock sandbox, opt-in** (`[security] sandbox_bash = true`, default off): bash children
   get read-only system paths, write only the workspace and /tmp. Fail-closed, a kernel that
   can't enforce refuses the spawn rather than downgrading silently. The prompt gate + hard
-  deny list remain the base layer.
+  deny list remain the base layer. `sandbox_network` (2.2.1) closes the network as well, as its own choice so the filesystem sandbox still lets builds fetch: `"tcp"` through Landlock ABI v4, `"all"` through a user and network namespace. A repo overlay may close it, never open it.
+- **Children start without credentials** (2.2.1): bash commands and MCP servers get Gertie's environment less every configured `api_key_env` and anything named like a credential. A denylist, so the working set passes; `[security] keep_env` (user config only) lets a named variable through, and an MCP server's own `env` lands last.
+- **Files that run later always ask** (2.2.1): git internals, `.gertie/`, `AGENTS.md`, `.envrc`, and editor, cargo and hook directories prompt in every mode short of full access, checkpointed or not.
 - **Invisible characters never reach a prompt**: bidi controls, zero-width spacing and
   joiners, and Unicode tag letters are stripped from user text at the system's entrance,
   composer send (queued, steered, and template-expanded text included) and `gertie run`

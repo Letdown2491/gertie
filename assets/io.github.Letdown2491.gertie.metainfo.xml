@@ -25,6 +25,14 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.2.1" date="2026-12-04">
+      <description>
+        <p>A security release. Commands Gertie runs and the MCP servers it starts no longer see your API keys: the keys your config names and anything named like a credential are withheld, and a keep_env setting lets through the ones a command needs.</p>
+        <p>Edits to files that run later, such as git hooks, AGENTS.md, .envrc and editor settings, always ask first, in every mode short of full access.</p>
+        <p>A new sandbox_network setting can close a sandboxed command's network: TCP only, or everything in a network namespace of its own.</p>
+        <p>Past-session searches and session reads return bounded text, so one old tool result can't flood the context. Thanks to mptfire, whose reports and patches these changes grew from.</p>
+      </description>
+    </release>
     <release version="2.2.0" date="2026-12-04">
       <description>
         <p>Faster turns: each endpoint can set how long its model thinks, a rate-limited request waits as the server asks and tries again instead of failing the turn, and a timing log shows where a slow turn's time went.</p>
