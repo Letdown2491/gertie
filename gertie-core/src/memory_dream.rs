@@ -145,7 +145,7 @@ fn all_groups(store: &MemoryStore) -> Vec<Group> {
                     .workspace_root()
                     .and_then(|root| crate::memory::read_cited(&root, path))
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-                files.push(match (recorded_version(store, &cited.hash), now) {
+                files.push(match (store.recorded_version(&cited.hash), now) {
                     // The change itself, not a cut of the whole file: a
                     // cut once let the model read "past the excerpt" as
                     // "removed" and propose a wrong update.
@@ -446,26 +446,6 @@ fn without_taken(mut group: Group, taken: &std::collections::HashSet<String>) ->
     }
     group.entries.retain(|entry| !taken.contains(&entry.id));
     (!compared || group.entries.len() >= 2).then_some(group)
-}
-
-/// A file's text at the hash an entry recorded, when git still has it.
-fn recorded_version(store: &MemoryStore, hash: &str) -> Option<String> {
-    // The hash comes from a memory file, which a cloned repo can ship:
-    // only a hex object id reaches git, never an option.
-    if hash.len() < 4 || hash.len() > 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let root = store.workspace_root()?;
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["cat-file", "-p", hash])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// A unified diff with three lines of context, cut at [`DIFF_CHARS`]

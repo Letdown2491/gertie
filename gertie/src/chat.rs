@@ -3567,6 +3567,22 @@ impl ChatView {
             if let Some(pass) = pass {
                 pass.await;
             }
+            // Evidence flags a change didn't earn settle (#157), off
+            // the UI thread, before a dream would judge them.
+            let settle = this
+                .update(cx, |this, _| {
+                    if this.streaming || this.session_id != Some(session_id) {
+                        return None;
+                    }
+                    this.memory_store.clone()
+                })
+                .ok()
+                .flatten();
+            if let Some(store) = settle {
+                cx.background_executor()
+                    .spawn(async move { store.settle_evidence_if_due() })
+                    .await;
+            }
             // Then, when its cadence is up, a dream (#126), in the same
             // quiet time and dropped by the same new turn.
             let dream = this
