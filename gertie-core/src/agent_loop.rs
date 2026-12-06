@@ -480,7 +480,9 @@ fn memory_use_of(call: &ToolCall) -> Option<crate::RecallSource> {
     let field = |key: &str| args.get(key).and_then(|value| value.as_str()).unwrap_or("");
     match call.name.as_str() {
         "search_memory" => Some(crate::RecallSource::Search),
-        "memory" if field("command") == "view" => Some(crate::RecallSource::Read),
+        // The tool reads an absent command as view, and the view-only
+        // schema (non-Claude endpoints) has no command field at all.
+        "memory" if matches!(field("command"), "" | "view") => Some(crate::RecallSource::Read),
         "read_file" if field("path").contains(".gertie/memory") => Some(crate::RecallSource::Read),
         _ => None,
     }
@@ -2343,6 +2345,12 @@ mod tests {
                         "search_memory",
                         serde_json::json!({"query": "deploy"}),
                     ),
+                    // The view-only memory tool (#156): no command field.
+                    call(
+                        "v1",
+                        "memory",
+                        serde_json::json!({"path": "project/release.md"}),
+                    ),
                     Event::Done,
                 ],
                 vec![Event::Token { delta: "ok".into() }, Event::Done],
@@ -2350,9 +2358,14 @@ mod tests {
         });
         let read = StubTool::new("read_file", false, "fn main() {}");
         let search = StubTool::new("search_memory", false, "[p7] deploys.md: deploy on Fridays");
+        let view = StubTool::new(
+            "memory",
+            false,
+            "- [p9] helpful=0 harmful=0 the release job reruns once",
+        );
         let (mut spec, broker) = turn(
             provider,
-            registry(&[Arc::new(read), Arc::new(search)]),
+            registry(&[Arc::new(read), Arc::new(search), Arc::new(view)]),
             Arc::new(tokio::sync::Mutex::new(Vec::new())),
             "go",
         );
@@ -2378,8 +2391,37 @@ mod tests {
             vec![
                 pair("p1", "recall"),
                 pair("p2", "index"),
-                pair("p7", "search")
+                pair("p7", "search"),
+                pair("p9", "read")
             ]
+        );
+    }
+
+    /// #156: a memory call counts as a read exactly when the tool
+    /// treats it as one: view, or no command at all.
+    #[test]
+    fn a_memory_view_counts_as_a_read_with_or_without_a_command() {
+        let call = |args: serde_json::Value| ToolCall {
+            id: "m".into(),
+            name: "memory".into(),
+            arguments: args.to_string(),
+        };
+        let read = Some(crate::RecallSource::Read);
+        assert_eq!(
+            memory_use_of(&call(serde_json::json!({"path": "project"}))),
+            read
+        );
+        assert_eq!(
+            memory_use_of(&call(
+                serde_json::json!({"command": "view", "path": "project"})
+            )),
+            read
+        );
+        assert_eq!(
+            memory_use_of(&call(
+                serde_json::json!({"command": "create", "path": "project/a.md"})
+            )),
+            None
         );
     }
 
