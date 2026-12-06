@@ -100,9 +100,9 @@ impl EndpointDraft {
     }
 }
 
-/// One MCP server as the editor holds it. `args` and `env` ride
-/// along unedited (the form doesn't model them), so a save rebuilds
-/// the server with them instead of stripping them.
+/// One MCP server as the editor holds it. The form edits every field
+/// (#166): the command line splits into `command` and `args`, the
+/// environment field into `env`.
 #[derive(Clone)]
 struct McpDraft {
     name: String,
@@ -110,6 +110,7 @@ struct McpDraft {
     command: Option<String>,
     args: Vec<String>,
     env: std::collections::BTreeMap<String, String>,
+    timeout_secs: Option<u64>,
 }
 
 impl McpDraft {
@@ -120,7 +121,90 @@ impl McpDraft {
             command: server.command.clone(),
             args: server.args.clone(),
             env: server.env.clone(),
+            timeout_secs: server.timeout_secs,
         }
+    }
+
+    fn to_config(&self) -> McpServerConfig {
+        McpServerConfig {
+            name: self.name.clone(),
+            url: self.url.clone(),
+            command: self.command.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+            timeout_secs: self.timeout_secs,
+        }
+    }
+}
+
+/// The MCP form's command line, split shell-style into the program and
+/// its arguments (#166): `python3 -I "/my path/server.py"` is three
+/// words, so a server started through an interpreter fits the form.
+/// None when blank.
+fn split_command(raw: &str) -> Result<Option<(String, Vec<String>)>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut words = shlex::split(raw).ok_or("the command has an unclosed quote")?;
+    if words.is_empty() {
+        return Ok(None);
+    }
+    let program = words.remove(0);
+    Ok(Some((program, words)))
+}
+
+/// A program and its arguments as one line the form shows, quoted so
+/// [`split_command`] reads it back the same.
+fn join_command(program: &str, args: &[String]) -> String {
+    shlex::try_join(std::iter::once(program).chain(args.iter().map(String::as_str)))
+        .unwrap_or_else(|_| program.to_string())
+}
+
+/// The MCP form's environment: `KEY=value` words, shell-style, so a
+/// value with spaces is quoted (#166).
+fn parse_env(raw: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let words = shlex::split(raw).ok_or("the environment has an unclosed quote")?;
+    let mut env = std::collections::BTreeMap::new();
+    for word in words {
+        let (key, value) = word
+            .split_once('=')
+            .ok_or_else(|| format!("`{word}` isn't KEY=value"))?;
+        let valid = key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!("`{key}` isn't a variable name"));
+        }
+        env.insert(key.to_string(), value.to_string());
+    }
+    Ok(env)
+}
+
+/// The environment as the form shows it, the reverse of [`parse_env`].
+fn join_env(env: &std::collections::BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(key, value)| {
+            let pair = format!("{key}={value}");
+            shlex::try_quote(&pair)
+                .map(|quoted| quoted.into_owned())
+                .unwrap_or(pair)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The MCP form's timeout field: blank is the default, else whole
+/// seconds from 1 to 3600.
+fn parse_timeout(raw: &str) -> Result<Option<u64>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse::<u64>() {
+        Ok(secs) if (1..=3600).contains(&secs) => Ok(Some(secs)),
+        _ => Err("the timeout is whole seconds, 1 to 3600".into()),
     }
 }
 
@@ -176,6 +260,17 @@ struct EndpointForm {
     api_key: Entity<InputState>,
     context_window: Entity<InputState>,
     reasoning_effort: Entity<InputState>,
+}
+
+/// The MCP form's text fields, created when the form opens (#166).
+struct McpForm {
+    /// Index into `mcp_servers`; None = a new server.
+    editing: Option<usize>,
+    name: Entity<InputState>,
+    url: Entity<InputState>,
+    command: Entity<InputState>,
+    env: Entity<InputState>,
+    timeout: Entity<InputState>,
 }
 
 /// The agent form's text fields, created when the form opens.
@@ -239,9 +334,7 @@ pub struct SettingsPanelView {
     max_tool_rounds_input: Option<Entity<InputState>>,
     grace_rounds_input: Option<Entity<InputState>>,
     /// The MCP add form's fields, when open.
-    mcp_name: Option<Entity<InputState>>,
-    mcp_url: Option<Entity<InputState>>,
-    mcp_command: Option<Entity<InputState>>,
+    mcp_form: Option<McpForm>,
     /// Last save result: (message, is_error).
     status: Option<(String, bool)>,
     /// The section the two-pane page shows; the nav on the page's
@@ -339,9 +432,7 @@ impl SettingsPanelView {
             agent_form: None,
             max_tool_rounds_input: None,
             grace_rounds_input: None,
-            mcp_name: None,
-            mcp_url: None,
-            mcp_command: None,
+            mcp_form: None,
             status: None,
             section: SettingsSection::Endpoints,
             discovery: Discovery::Idle,
@@ -439,9 +530,7 @@ impl SettingsPanelView {
         self.reset_pending(config);
         self.form = None;
         self.agent_form = None;
-        self.mcp_name = None;
-        self.mcp_url = None;
-        self.mcp_command = None;
+        self.mcp_form = None;
         cx.notify();
     }
 
@@ -942,6 +1031,111 @@ impl SettingsPanelView {
         self.autosave(cx);
     }
 
+    /// Opens the MCP form for `index` (None = add), pre-filled from the
+    /// draft (#166).
+    fn open_mcp_form(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = index.and_then(|index| self.mcp_servers.get(index)).cloned();
+        let mut field = |value: Option<String>, placeholder: &'static str| {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            if let Some(value) = value
+                && !value.is_empty()
+            {
+                state.update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+            state
+        };
+        let command = draft
+            .as_ref()
+            .and_then(|draft| draft.command.as_ref().map(|c| join_command(c, &draft.args)));
+        self.mcp_form = Some(McpForm {
+            editing: index,
+            name: field(draft.as_ref().map(|d| d.name.clone()), "name"),
+            url: field(
+                draft.as_ref().and_then(|d| d.url.clone()),
+                "url (https://…/mcp)",
+            ),
+            command: field(command, "or command, e.g. python3 -I /path/server.py"),
+            env: field(
+                draft.as_ref().map(|d| join_env(&d.env)),
+                "KEY=value KEY2=\"with spaces\"",
+            ),
+            timeout: field(
+                draft
+                    .as_ref()
+                    .and_then(|d| d.timeout_secs)
+                    .map(|secs| secs.to_string()),
+                "120",
+            ),
+        });
+        cx.notify();
+    }
+
+    /// Reads the MCP form back into the pending list.
+    fn commit_mcp_form(
+        &mut self,
+        _event: &gpui_kit::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &self.mcp_form else { return };
+        let read = |entity: &Entity<InputState>| entity.read(cx).value().trim().to_string();
+        let name = read(&form.name);
+        let url = read(&form.url);
+        let parsed = split_command(&read(&form.command)).and_then(|command| {
+            Ok((
+                command,
+                parse_env(&read(&form.env))?,
+                parse_timeout(&read(&form.timeout))?,
+            ))
+        });
+        let (command, env, timeout_secs) = match parsed {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.status = Some((format!("mcp server: {error}"), true));
+                cx.notify();
+                return;
+            }
+        };
+        if name.is_empty() || (url.is_empty() && command.is_none()) {
+            self.status = Some(("mcp server needs a name and a url or command".into(), true));
+            cx.notify();
+            return;
+        }
+        let (command, args) = match command {
+            Some((program, args)) => (Some(program), args),
+            None => (None, Vec::new()),
+        };
+        let draft = McpDraft {
+            name,
+            url: (!url.is_empty()).then_some(url),
+            command,
+            args,
+            env,
+            timeout_secs,
+        };
+        match form.editing {
+            Some(index) => self.mcp_servers[index] = draft,
+            None => self.mcp_servers.push(draft),
+        }
+        self.mcp_form = None;
+        self.autosave(cx);
+    }
+
+    fn remove_mcp(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.mcp_servers.remove(index);
+        // The form edits by index; keep it pointing at the same draft.
+        if let Some(form) = &mut self.mcp_form
+            && let Some(editing) = form.editing
+        {
+            if editing > index {
+                form.editing = Some(editing - 1);
+            } else if editing == index {
+                self.mcp_form = None;
+            }
+        }
+        self.autosave(cx);
+    }
+
     fn remove_agent(&mut self, index: usize, cx: &mut Context<Self>) {
         self.agents.remove(index);
         // The form edits by index; keep it pointing at the same draft.
@@ -1025,17 +1219,7 @@ impl SettingsPanelView {
             sandbox_bash: self.sandbox,
             memory_enabled: self.memory_enabled,
             memory_dream_days: self.memory_dream_days,
-            mcp_servers: self
-                .mcp_servers
-                .iter()
-                .map(|draft| McpServerConfig {
-                    name: draft.name.clone(),
-                    url: draft.url.clone(),
-                    command: draft.command.clone(),
-                    args: draft.args.clone(),
-                    env: draft.env.clone(),
-                })
-                .collect(),
+            mcp_servers: self.mcp_servers.iter().map(McpDraft::to_config).collect(),
             agents: self.agents.iter().map(|d| d.to_config()).collect(),
             max_tool_rounds: max_parsed.unwrap_or(None),
             grace_rounds: grace_parsed.unwrap_or(None),
@@ -1178,7 +1362,7 @@ fn endpoint_row(
 fn mcp_row(index: usize, draft: &McpDraft, cx: &Context<SettingsPanelView>) -> impl IntoElement {
     let detail = match (&draft.url, &draft.command) {
         (Some(url), _) => url.clone(),
-        (None, Some(command)) => command.clone(),
+        (None, Some(command)) => join_command(command, &draft.args),
         (None, None) => String::new(),
     };
     h_flex()
@@ -1190,7 +1374,10 @@ fn mcp_row(index: usize, draft: &McpDraft, cx: &Context<SettingsPanelView>) -> i
                 .small()
                 .flex_1()
                 .min_w_0()
-                .tooltip(format!("{detail}, restart to apply")),
+                .tooltip(format!("{detail}, click to edit, restart to apply"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_mcp_form(Some(index), window, cx);
+                })),
         )
         .child(
             Button::new(SharedString::from(format!("remove-mcp-{index}")))
@@ -1199,8 +1386,7 @@ fn mcp_row(index: usize, draft: &McpDraft, cx: &Context<SettingsPanelView>) -> i
                 .ghost()
                 .tooltip("Remove")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mcp_servers.remove(index);
-                    this.autosave(cx);
+                    this.remove_mcp(index, cx);
                 })),
         )
 }
@@ -1388,77 +1574,56 @@ impl Render for SettingsPanelView {
                 )
         });
 
-        let mcp_form = self
-            .mcp_name
-            .clone()
-            .zip(self.mcp_url.clone())
-            .zip(self.mcp_command.clone())
-            .map(|((name, url), command)| {
+        let mcp_form = self.mcp_form.as_ref().map(|form| {
+            let labeled = |label: &'static str, field: &Entity<InputState>| {
                 v_flex()
-                    .gap_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .p_2()
-                    .child(Input::new(&name).small().w_full())
-                    .child(Input::new(&url).small().w_full())
-                    .child(Input::new(&command).small().w_full())
+                    .gap_0p5()
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("commit-mcp")
-                                    .label("Add")
-                                    .small()
-                                    .primary()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let value =
-                                            |entity: &Entity<InputState>, cx: &Context<Self>| {
-                                                entity.read(cx).value().trim().to_string()
-                                            };
-                                        let name = value(&name, cx);
-                                        let url = value(&url, cx);
-                                        let command = value(&command, cx);
-                                        if name.is_empty() || (url.is_empty() && command.is_empty())
-                                        {
-                                            this.status = Some((
-                                                "mcp server needs a name and a url or command"
-                                                    .into(),
-                                                true,
-                                            ));
-                                            cx.notify();
-                                            return;
-                                        }
-                                        this.mcp_servers.push(McpDraft {
-                                            name,
-                                            url: (!url.is_empty()).then_some(url),
-                                            command: (!command.is_empty()).then_some(command),
-                                            // A form-added server starts with
-                                            // no args or env; the user wires
-                                            // those in config.toml by hand.
-                                            args: Vec::new(),
-                                            env: Default::default(),
-                                        });
-                                        this.mcp_name = None;
-                                        this.mcp_url = None;
-                                        this.mcp_command = None;
-                                        this.autosave(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("cancel-mcp")
-                                    .label("Cancel")
-                                    .small()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.mcp_name = None;
-                                        this.mcp_url = None;
-                                        this.mcp_command = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground)
+                            .child(label),
                     )
-            });
+                    .child(Input::new(field).small().w_full())
+            };
+            v_flex()
+                .id("mcp-form")
+                .gap_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .p_2()
+                .child(labeled("name", &form.name))
+                .child(labeled("url (Streamable HTTP)", &form.url))
+                .child(labeled("or command and arguments (stdio)", &form.command))
+                .child(labeled("environment (stdio)", &form.env))
+                .child(labeled("timeout per call, seconds", &form.timeout))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("commit-mcp")
+                                .label(if form.editing.is_some() {
+                                    "Save server"
+                                } else {
+                                    "Add"
+                                })
+                                .small()
+                                .primary()
+                                .on_click(cx.listener(Self::commit_mcp_form)),
+                        )
+                        .child(
+                            Button::new("cancel-mcp")
+                                .label("Cancel")
+                                .small()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp_form = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
 
         let agent_form = self.agent_form.as_ref().map(|form| {
             let labeled = |label: &'static str, field: &Entity<InputState>| {
@@ -1915,19 +2080,10 @@ impl Render for SettingsPanelView {
                             .map(|(index, draft)| mcp_row(index, draft, cx).into_any_element()),
                     )
                     .children(mcp_form)
-                    .when(self.mcp_name.is_none(), |col| {
+                    .when(self.mcp_form.is_none(), |col| {
                         col.child(Button::new("add-mcp").label("Add server").small().on_click(
                             cx.listener(|this, _, window, cx| {
-                                this.mcp_name = Some(
-                                    cx.new(|cx| InputState::new(window, cx).placeholder("name")),
-                                );
-                                this.mcp_url = Some(cx.new(|cx| {
-                                    InputState::new(window, cx).placeholder("url (https://…/mcp)")
-                                }));
-                                this.mcp_command = Some(cx.new(|cx| {
-                                    InputState::new(window, cx).placeholder("or command (stdio)")
-                                }));
-                                cx.notify();
+                                this.open_mcp_form(None, window, cx);
                             }),
                         ))
                     })
@@ -2274,4 +2430,55 @@ fn origin_note(origin: crate::config::Origin, cx: &App) -> impl IntoElement {
         .when(origin != crate::config::Origin::Default, |note| {
             note.child(format!("set by your {}", origin.as_str()))
         })
+}
+
+#[cfg(test)]
+mod mcp_form_tests {
+    use super::*;
+
+    /// #166: an interpreter and its script fit the command field, and
+    /// what the form shows reads back the same.
+    #[test]
+    fn the_command_line_splits_shell_style_and_round_trips() {
+        assert_eq!(split_command("  "), Ok(None));
+        assert_eq!(
+            split_command("python3 -I \"/my path/server.py\""),
+            Ok(Some((
+                "python3".to_string(),
+                vec!["-I".to_string(), "/my path/server.py".to_string()]
+            )))
+        );
+        assert!(split_command("python3 \"unclosed").is_err());
+        let args = vec!["-I".to_string(), "/my path/server.py".to_string()];
+        let shown = join_command("python3", &args);
+        assert_eq!(
+            split_command(&shown),
+            Ok(Some(("python3".to_string(), args)))
+        );
+    }
+
+    /// #166: the environment is KEY=value words; a bad name or a word
+    /// without = is refused rather than saved.
+    #[test]
+    fn the_environment_parses_and_round_trips() {
+        let env = parse_env("MICHI_DRIVE_TEXT_ONLY=1 GREETING=\"hello there\"").unwrap();
+        assert_eq!(
+            env.get("MICHI_DRIVE_TEXT_ONLY").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(env.get("GREETING").map(String::as_str), Some("hello there"));
+        assert_eq!(parse_env(&join_env(&env)).unwrap(), env);
+        assert!(parse_env("").unwrap().is_empty());
+        assert!(parse_env("NOVALUE").is_err());
+        assert!(parse_env("1BAD=x").is_err());
+    }
+
+    #[test]
+    fn the_timeout_is_blank_or_seconds_within_an_hour() {
+        assert_eq!(parse_timeout(""), Ok(None));
+        assert_eq!(parse_timeout(" 600 "), Ok(Some(600)));
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("4000").is_err());
+        assert!(parse_timeout("ten").is_err());
+    }
 }

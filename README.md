@@ -63,10 +63,9 @@ fronts, nothing shared over the network.
   an endpoint dies before producing content, the next one takes over invisibly. Each endpoint can set how long its model thinks (`reasoning_effort`), and a rate-limited request waits as the server asks and tries again instead of failing the turn.
 - **Editable settings**: a modal over the window with four sections (chat behavior,
   endpoints, memory, tools & agents); each change saves as you make it, through
-  `toml_edit`, so your config comments and hand-written keys survive (MCP `args` and
-  `env` included). Endpoint changes apply to open chats immediately.
+  `toml_edit`, so your config comments and hand-written keys survive. An MCP server's command line, environment and timeout are all editable there. Endpoint changes apply to open chats immediately.
 - **MCP**: external tools over stdio *or* Streamable HTTP. Server tool descriptions are
-  treated as untrusted input (sanitized, capped); every MCP call prompts.
+  treated as untrusted input (sanitized, capped); every MCP call prompts. Image results reach a model that can read them, and each server can set how long a call may take (`timeout_secs`, 120 by default).
 - **Token ledger**: per-session and all-time token totals, persisted locally. No
   prices-per-model by design; they rot, tokens don't.
 

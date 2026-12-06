@@ -466,6 +466,20 @@ pub struct McpServerConfig {
     /// Extra environment for the server process (stdio only).
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// How long one request may wait for its answer, in seconds (#166).
+    /// Absent means 120; a build or a first container pull needs more.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl McpServerConfig {
+    /// The request timeout: `timeout_secs`, kept between 1 second and
+    /// an hour, else the client's default.
+    pub fn timeout(&self) -> std::time::Duration {
+        self.timeout_secs
+            .map(|secs| std::time::Duration::from_secs(secs.clamp(1, 3600)))
+            .unwrap_or(gertie_tools::mcp::RESPONSE_TIMEOUT)
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -960,6 +974,9 @@ impl ConfigEdits {
                     "args",
                     toml_edit::value(server.args.iter().cloned().collect::<toml_edit::Array>()),
                 );
+            }
+            if let Some(secs) = server.timeout_secs {
+                table.insert("timeout_secs", toml_edit::value(secs as i64));
             }
             if !server.env.is_empty() {
                 let mut env = toml_edit::Table::new();
@@ -2201,6 +2218,7 @@ default_mode = "full_access"
                 command: None,
                 args: vec!["--verbose".into()],
                 env: Default::default(),
+                timeout_secs: Some(600),
             }],
             ..Default::default()
         }
@@ -2216,6 +2234,14 @@ default_mode = "full_access"
             Some("https://mcp.example.com/mcp")
         );
         assert_eq!(config.mcp_servers[0].args, vec!["--verbose"]);
+        // #166: the timeout round-trips, and is kept to an hour.
+        assert_eq!(config.mcp_servers[0].timeout_secs, Some(600));
+        assert_eq!(config.mcp_servers[0].timeout().as_secs(), 600);
+        let mut long = config.mcp_servers[0].clone();
+        long.timeout_secs = Some(90_000);
+        assert_eq!(long.timeout().as_secs(), 3600);
+        long.timeout_secs = None;
+        assert_eq!(long.timeout().as_secs(), 120);
     }
 
     /// An unparseable file must never be clobbered by a save, the
@@ -2403,6 +2429,7 @@ default_mode = "full_access"
                     command: None,
                     args: Vec::new(),
                     env: Default::default(),
+                    timeout_secs: None,
                 },
                 McpServerConfig {
                     name: "fs".into(),
@@ -2414,6 +2441,7 @@ default_mode = "full_access"
                     env: [("FS_ROOT".to_string(), "/srv".to_string())]
                         .into_iter()
                         .collect(),
+                    timeout_secs: None,
                 },
             ],
             ..Default::default()
