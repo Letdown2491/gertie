@@ -368,6 +368,16 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
                 println!("{line}");
             }
         }
+        // Dreaming (#158): when it last ran, when it runs next, and
+        // what it would judge, so "found nothing" can be checked.
+        let days = config.memory_dream_days();
+        println!("{}", dream_line(memory.days_since_dream(), days));
+        if days > 0 {
+            println!(
+                "            {}",
+                gertie_core::memory_dream::Outlook::of(&memory).line()
+            );
+        }
         // Automatic writes (#124): what landed unreviewed, what was
         // undone, and whether the record argues for more.
         let changes = memory.auto_changes(1000).unwrap_or_default();
@@ -471,6 +481,34 @@ fn read_config(path: &Path) -> Result<crate::config::Config, String> {
 /// it as a retirement candidate (#127).
 const RETIREMENT_SESSIONS: usize = 5;
 
+/// The dreaming line (#158): when the project last dreamed and when it
+/// is next due. A dream runs in a chat's quiet time once it is due.
+fn dream_line(days_since: Option<u64>, cadence: u64) -> String {
+    if cadence == 0 {
+        return "dreaming    off ([memory] dream_days = 0)".to_string();
+    }
+    match days_since {
+        None => "dreaming    never in this project; due at the next quiet moment in a chat here"
+            .to_string(),
+        Some(days) if days >= cadence => format!(
+            "dreaming    last {days} day{} ago; due at the next quiet moment in a chat here",
+            if days == 1 { "" } else { "s" }
+        ),
+        Some(days) => {
+            let last = match days {
+                0 => "today".to_string(),
+                1 => "1 day ago".to_string(),
+                days => format!("{days} days ago"),
+            };
+            let next = cadence - days;
+            format!(
+                "dreaming    last {last}; next in {next} day{}",
+                if next == 1 { "" } else { "s" }
+            )
+        }
+    }
+}
+
 /// The memory health summary as doctor prints it (#127).
 fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
     if health.current + health.replaced + health.retired == 0 {
@@ -517,6 +555,25 @@ fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #158: the dreaming line says when it last ran and when it runs.
+    #[test]
+    fn the_dreaming_line_says_when() {
+        assert_eq!(
+            dream_line(None, 0),
+            "dreaming    off ([memory] dream_days = 0)"
+        );
+        assert!(dream_line(None, 7).contains("never in this project"));
+        assert_eq!(
+            dream_line(Some(0), 7),
+            "dreaming    last today; next in 7 days"
+        );
+        assert_eq!(
+            dream_line(Some(6), 7),
+            "dreaming    last 6 days ago; next in 1 day"
+        );
+        assert!(dream_line(Some(9), 7).starts_with("dreaming    last 9 days ago; due"));
+    }
 
     /// #127: the summary says each count once, and skips what's zero.
     #[test]

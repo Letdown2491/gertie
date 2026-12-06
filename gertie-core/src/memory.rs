@@ -1562,6 +1562,16 @@ impl MemoryStore {
             .unwrap_or(true)
     }
 
+    /// Days since this project's last dream (#158), or None when it
+    /// has never dreamed.
+    pub fn days_since_dream(&self) -> Option<u64> {
+        std::fs::metadata(self.dream_stamp())
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .map(|age| age.as_secs() / 86_400)
+    }
+
     /// A dream ran: the cadence restarts from now.
     pub fn stamp_dream(&self) {
         if let Ok(mut dreamed) = DREAMED.lock() {

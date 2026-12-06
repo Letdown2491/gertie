@@ -27,6 +27,9 @@ const DIFF_CHARS: usize = 4000;
 pub const DREAM_BUDGET: usize = 1200;
 /// Sessions an unused entry must have sat through (#127).
 const UNUSED_SESSIONS: usize = 5;
+/// Sessions that must have used a correction before it is rule
+/// material without votes (#158).
+const CONFIRMING_SESSIONS: usize = 2;
 
 /// Why a group was picked; the prompt says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,9 +121,9 @@ fn tier(id: &str) -> char {
     id.chars().next().unwrap_or('p')
 }
 
-/// The candidate step: no model, ordered by what most needs a look,
-/// at most [`MAX_GROUPS`], each group not yet judged in this state.
-pub fn candidates(store: &MemoryStore) -> Vec<Group> {
+/// Every candidate group in the store's current state, judged or not,
+/// before the per-dream cap.
+fn all_groups(store: &MemoryStore) -> Vec<Group> {
     let entries = store.scan();
     let current: Vec<&MemoryEntry> = entries
         .iter()
@@ -229,10 +232,14 @@ pub fn candidates(store: &MemoryStore) -> Vec<Group> {
         }
     }
 
-    // A correction confirmed again and again is a rule.
+    // A correction confirmed again and again is a rule. Confirmed means
+    // voted helpful twice, or used in two sessions (#158): the votes
+    // need a panel nobody opens, the recall log fills itself.
+    let used = store.use_counts().unwrap_or_default();
     for entry in &current {
         if entry.origin() == crate::memory::Origin::Correction
-            && entry.helpful >= 2
+            && (entry.helpful >= 2
+                || used.get(&entry.id).copied().unwrap_or(0) >= CONFIRMING_SESSIONS)
             && !seen.contains(&entry.id)
         {
             seen.insert(entry.id.clone());
@@ -292,11 +299,92 @@ pub fn candidates(store: &MemoryStore) -> Vec<Group> {
         });
     }
 
-    let fresh: Vec<Group> = groups
+    groups
+}
+
+/// The candidate step: no model, ordered by what most needs a look,
+/// at most [`MAX_GROUPS`], each group not yet judged in this state.
+pub fn candidates(store: &MemoryStore) -> Vec<Group> {
+    let fresh: Vec<Group> = all_groups(store)
         .into_iter()
         .filter(|group| matches!(store.extracted(&group.key()), Ok(false)))
         .collect();
     share_slots(fresh)
+}
+
+/// What the next dream would see (#158), for `gertie doctor`: so "the
+/// dream found nothing" is checkable without waiting for the cadence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outlook {
+    /// Groups the next dream would judge, by reason, in slot order.
+    pub judging: Vec<(Reason, usize)>,
+    /// Groups that exist but were judged already in their current state.
+    pub judged: usize,
+    /// Groups past the per-dream cap, left for a later dream.
+    pub waiting: usize,
+}
+
+impl Outlook {
+    pub fn of(store: &MemoryStore) -> Self {
+        let (fresh, judged): (Vec<Group>, Vec<Group>) = all_groups(store)
+            .into_iter()
+            .partition(|group| matches!(store.extracted(&group.key()), Ok(false)));
+        let fresh_count = fresh.len();
+        let slots = share_slots(fresh);
+        let mut judging: Vec<(Reason, usize)> = Vec::new();
+        for group in &slots {
+            match judging
+                .iter_mut()
+                .find(|(reason, _)| *reason == group.reason)
+            {
+                Some((_, count)) => *count += 1,
+                None => judging.push((group.reason, 1)),
+            }
+        }
+        Outlook {
+            judging,
+            judged: judged.len(),
+            // share_slots also drops a group whose entries an earlier
+            // slot took; those wait for a later dream all the same.
+            waiting: fresh_count - slots.len(),
+        }
+    }
+
+    /// One line for the doctor: what the next dream would judge, or
+    /// why it would find nothing.
+    pub fn line(&self) -> String {
+        if self.judging.is_empty() {
+            return if self.judged > 0 {
+                format!(
+                    "nothing new to judge: {} group{} already judged in their current state",
+                    self.judged,
+                    if self.judged == 1 { "" } else { "s" }
+                )
+            } else {
+                "nothing to judge: no entry is flagged, alike another, sharing a file, \
+                 a confirmed correction, or passed over"
+                    .to_string()
+            };
+        }
+        let total: usize = self.judging.iter().map(|(_, count)| count).sum();
+        let parts: Vec<String> = self
+            .judging
+            .iter()
+            .map(|(reason, count)| format!("{count} {}", reason.as_str()))
+            .collect();
+        let mut line = format!(
+            "the next dream judges {total} group{} ({})",
+            if total == 1 { "" } else { "s" },
+            parts.join(", ")
+        );
+        if self.waiting > 0 {
+            line.push_str(&format!(", {} more wait", self.waiting));
+        }
+        if self.judged > 0 {
+            line.push_str(&format!(", {} judged already", self.judged));
+        }
+        line
+    }
 }
 
 /// The dream's slots, taken in turns by kind (flagged first in each
@@ -897,6 +985,62 @@ mod tests {
             store.mark_extracted(&group.key(), None).unwrap();
         }
         assert!(candidates(&store).is_empty());
+    }
+
+    /// #158: a correction used in two sessions is rule material with
+    /// no votes; one session is not enough.
+    #[test]
+    fn a_correction_used_in_two_sessions_is_confirmed_without_votes() {
+        let (_tmp, store) = store(
+            "- [p1] helpful=1 harmful=0 never force-push to main [source: 12, correction; added: 2026-11-01]\n",
+            "",
+        );
+        let confirmed = |store: &MemoryStore| {
+            candidates(store)
+                .iter()
+                .any(|group| group.reason == Reason::Corrections)
+        };
+        assert!(!confirmed(&store), "one helpful vote is not two");
+        store
+            .record_recalls(20, crate::RecallSource::Recall, &["p1".into()])
+            .unwrap();
+        // The index alone is not use.
+        store
+            .record_recalls(21, crate::RecallSource::Index, &["p1".into()])
+            .unwrap();
+        assert!(!confirmed(&store), "one session is not two");
+        store
+            .record_recalls(22, crate::RecallSource::Search, &["p1".into()])
+            .unwrap();
+        assert!(confirmed(&store));
+    }
+
+    /// #158: the doctor's outlook names what the next dream judges, and
+    /// says why when it is nothing.
+    #[test]
+    fn the_outlook_says_what_the_next_dream_judges_or_why_not() {
+        let (_tmp, empty) = store("", "");
+        assert_eq!(Outlook::of(&empty), Outlook::default());
+        assert!(Outlook::of(&empty).line().starts_with("nothing to judge"));
+
+        let (_tmp, store) = store(ALIKE, DECISIONS);
+        let outlook = Outlook::of(&store);
+        assert_eq!(outlook.judged, 0);
+        assert!(
+            outlook
+                .line()
+                .starts_with("the next dream judges 2 groups (1 alike, 1 shared file)"),
+            "{}",
+            outlook.line()
+        );
+        for group in candidates(&store) {
+            store.mark_extracted(&group.key(), None).unwrap();
+        }
+        let line = Outlook::of(&store).line();
+        assert_eq!(
+            line,
+            "nothing new to judge: 2 groups already judged in their current state"
+        );
     }
 
     #[test]
