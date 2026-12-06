@@ -732,6 +732,105 @@ impl MemoryStore {
         Ok(refreshed)
     }
 
+    /// A cited file as it was when an entry recorded it, by the blob
+    /// hash in its evidence marker, from git. None when git doesn't
+    /// have it (the file was never committed in that state).
+    pub fn recorded_version(&self, hash: &str) -> Option<String> {
+        // The hash comes from a memory file, which a cloned repo can ship:
+        // only a hex object id reaches git, never an option.
+        if hash.len() < 4 || hash.len() > 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let root = self.workspace_root()?;
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["cat-file", "-p", hash])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Whether a change to a cited file stayed away from what the entry
+    /// says (#157). The entry's anchors are its words that the recorded
+    /// version of the file uses in only a few lines, its specific
+    /// terms; the change misses the entry when no added or removed line
+    /// mentions one. False whenever that can't be told: the recorded
+    /// version isn't in git, the file is gone, or no anchor exists.
+    pub fn change_misses(&self, entry: &MemoryEntry, path: &str) -> bool {
+        let Some(cited) = entry.evidence.iter().find(|cited| cited.path == path) else {
+            return false;
+        };
+        let Some(root) = self.workspace_root() else {
+            return false;
+        };
+        let Some(before) = self.recorded_version(&cited.hash) else {
+            return false;
+        };
+        let Some(now) = read_cited(&root, path) else {
+            return false;
+        };
+        let now = String::from_utf8_lossy(&now);
+        let anchors = anchor_terms(&entry.text, &before);
+        if anchors.is_empty() {
+            return false;
+        }
+        !similar::TextDiff::from_lines(before.as_str(), now.as_ref())
+            .iter_all_changes()
+            .filter(|change| change.tag() != similar::ChangeTag::Equal)
+            .map(|change| change.value().to_lowercase())
+            .any(|line| anchors.iter().any(|anchor| line.contains(anchor.as_str())))
+    }
+
+    /// Settles evidence flags a change didn't earn (#157): each current
+    /// entry's changed cited files whose change missed it
+    /// ([`Self::change_misses`]) re-record their hash, so the flag is
+    /// left on entries whose subject changed. On an active repo a whole-
+    /// file hash flagged a third of the store within days, and a flag on
+    /// everything is a flag on nothing. Returns the settled entry ids.
+    pub fn settle_evidence(&self) -> Vec<String> {
+        let mut settled = Vec::new();
+        for entry in self.scan() {
+            let changed = self.changed_evidence(&entry);
+            if changed.is_empty() {
+                continue;
+            }
+            let missed: Vec<String> = changed
+                .into_iter()
+                .filter(|path| self.change_misses(&entry, path))
+                .collect();
+            if !missed.is_empty() && !self.reverify_evidence_paths(&entry.id, &missed).is_empty() {
+                settled.push(entry.id.clone());
+            }
+        }
+        if !settled.is_empty() {
+            let _ = self.sync();
+        }
+        settled
+    }
+
+    /// [`Self::settle_evidence`] at most once an hour per project, for
+    /// a chat's quiet time: it runs git once per flagged citation.
+    pub fn settle_evidence_if_due(&self) -> Vec<String> {
+        let key = self.dream_key();
+        {
+            let Ok(mut settled) = SETTLED.lock() else {
+                return Vec::new();
+            };
+            if settled
+                .get(&key)
+                .is_some_and(|at| at.elapsed().as_secs() < 3600)
+            {
+                return Vec::new();
+            }
+            settled.insert(key, std::time::Instant::now());
+        }
+        self.settle_evidence()
+    }
+
     /// Re-verifies only the cited paths the session actually re-read:
     /// the given paths' hashes re-record, the rest of the entry's
     /// evidence keeps its stale flag. The per-path form of
@@ -924,7 +1023,14 @@ impl MemoryStore {
                 }
                 continue;
             }
-            if trimmed.starts_with('#') || before_lines.contains(trimmed) {
+            // A heading stays a heading, bulleted or not (#157): it
+            // is never minted as an entry. "#124 ..." is an issue
+            // reference, not a heading, and becomes one.
+            let bare = trimmed
+                .strip_prefix(['-', '*', '+'])
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            if is_heading(trimmed) || is_heading(bare) || before_lines.contains(trimmed) {
                 slots.push(Slot::Done(line.to_string()));
                 continue;
             }
@@ -1910,8 +2016,12 @@ impl MemoryStore {
                     if !used.contains_key(&entry.id) {
                         health.never_used += 1;
                     }
-                    if !self.changed_evidence(entry).is_empty() {
+                    let changed = self.changed_evidence(entry);
+                    if !changed.is_empty() {
                         health.evidence_changed += 1;
+                        if changed.iter().all(|path| self.change_misses(entry, path)) {
+                            health.evidence_settles += 1;
+                        }
                     }
                     if !entry.recheck.is_empty() {
                         health.recheck += 1;
@@ -2676,7 +2786,7 @@ pub fn lint_tier(root: &Path, tier: Tier, workspace: Option<&Path>) -> Vec<LintF
         for (index, raw) in text.lines().enumerate() {
             let number = index + 1;
             let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() || is_heading(line) {
                 continue;
             }
             let Some(entry) = parse_entry(line, tier, &file) else {
@@ -2708,7 +2818,7 @@ pub fn lint_tier(root: &Path, tier: Tier, workspace: Option<&Path>) -> Vec<LintF
                     ),
                 );
             }
-            if entry.text.starts_with('#') {
+            if is_heading(&entry.text) {
                 finding(
                     number,
                     format!(
@@ -3008,6 +3118,40 @@ fn parse_entry(line: &str, tier: Tier, file: &str) -> Option<MemoryEntry> {
 /// a bare `[evidence: a.rs, b.rs]` (paths without hashes) is accepted,
 /// since the harness hashes anyway. Returns the entry and the cited
 /// paths.
+/// Lines of a file an anchor may appear on: a word used more often is
+/// the file's vocabulary, not the entry's subject.
+const ANCHOR_MAX_LINES: usize = 5;
+
+/// An entry's specific terms in a file (#157): its words of four or
+/// more characters that `file` uses on 1 to [`ANCHOR_MAX_LINES`]
+/// lines, lowercased.
+fn anchor_terms(text: &str, file: &str) -> Vec<String> {
+    let lines: Vec<String> = file.lines().map(str::to_lowercase).collect();
+    let mut anchors: Vec<String> = Vec::new();
+    for word in text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| word.chars().count() >= 4)
+        .map(str::to_lowercase)
+    {
+        if anchors.contains(&word) {
+            continue;
+        }
+        let uses = lines.iter().filter(|line| line.contains(&word)).count();
+        if (1..=ANCHOR_MAX_LINES).contains(&uses) {
+            anchors.push(word);
+        }
+    }
+    anchors
+}
+
+/// A markdown heading: one or more `#` and then a space or nothing.
+/// `#124 the pace guard` is an issue reference, not a heading (#157):
+/// the lint once called eight such entries headings.
+pub(crate) fn is_heading(text: &str) -> bool {
+    let rest = text.trim_start_matches('#');
+    rest.len() < text.len() && (rest.is_empty() || rest.starts_with(' '))
+}
+
 fn loose_entry(line: &str, tier: Tier, file: &str) -> Result<(MemoryEntry, Vec<String>), String> {
     let mut text = line.trim();
     for bullet in ["- ", "* ", "+ "] {
@@ -3214,6 +3358,9 @@ pub struct Health {
     /// Archived, or superseded with no replacement named.
     pub retired: usize,
     pub evidence_changed: usize,
+    /// Of those, the ones whose change missed them on every changed
+    /// file (#157): the next quiet moment settles them.
+    pub evidence_settles: usize,
     pub recheck: usize,
     /// Replaced within a week of being written: a fact that was wrong
     /// or fleeting when it was saved.
@@ -3545,6 +3692,11 @@ where
 static DREAMING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// When each project last settled its evidence flags in this process.
+static SETTLED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// When each project last dreamed in this process.
 static DREAMED: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
@@ -3870,6 +4022,121 @@ mod tests {
         // Deleting a session takes its rows with it.
         sessions.delete_session(two).unwrap();
         assert_eq!(memory.use_counts().unwrap().get("p1"), Some(&1));
+    }
+
+    /// #157: a change to a cited file settles the flag on an entry it
+    /// missed and leaves it on the entry whose subject it changed. No
+    /// recorded version in git, or no specific term, keeps the flag.
+    #[test]
+    fn evidence_settles_only_where_the_change_missed_the_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let before = "pub const POOL_SIZE: usize = 8;\n\
+                      pub const RETRY_BUDGET: u32 = 3;\n\
+                      fn main() {}\n";
+        std::fs::write(tmp.path().join("pool.rs"), before).unwrap();
+        git(&["hash-object", "-w", "pool.rs"]);
+        let hash = blob_hash(before.as_bytes());
+        let (memory, _sessions) = store_holding(
+            &tmp,
+            &format!(
+                "- [p1] helpful=0 harmful=0 POOL_SIZE must stay 8 for the CI runners [evidence: pool.rs@{hash}] [source: added: 2026-11-01]\n\
+                 - [p2] helpful=0 harmful=0 RETRY_BUDGET is 3 so a flaky test fails fast [evidence: pool.rs@{hash}] [source: added: 2026-11-01]\n\
+                 - [p3] helpful=0 harmful=0 keep it simple [evidence: pool.rs@{hash}] [source: added: 2026-11-01]\n"
+            ),
+        );
+        memory.sync().unwrap();
+        std::fs::write(
+            tmp.path().join("pool.rs"),
+            before.replace("RETRY_BUDGET: u32 = 3", "RETRY_BUDGET: u32 = 5"),
+        )
+        .unwrap();
+        let entry = |id: &str| {
+            memory
+                .scan()
+                .into_iter()
+                .find(|entry| entry.id == id)
+                .unwrap()
+        };
+        assert!(memory.change_misses(&entry("p1"), "pool.rs"));
+        assert!(
+            !memory.change_misses(&entry("p2"), "pool.rs"),
+            "its subject changed"
+        );
+        assert!(
+            !memory.change_misses(&entry("p3"), "pool.rs"),
+            "no specific term"
+        );
+        assert_eq!(memory.health().unwrap().evidence_settles, 1);
+
+        assert_eq!(memory.settle_evidence(), vec!["p1".to_string()]);
+        assert!(memory.changed_evidence(&entry("p1")).is_empty());
+        assert_eq!(
+            memory.changed_evidence(&entry("p2")),
+            vec!["pool.rs".to_string()]
+        );
+        assert_eq!(
+            memory.changed_evidence(&entry("p3")),
+            vec!["pool.rs".to_string()]
+        );
+
+        // A recorded version git never saw can't be told apart: it stays.
+        std::fs::write(
+            tmp.path().join("pool.rs"),
+            "pub const POOL_SIZE: usize = 8;\n",
+        )
+        .unwrap();
+        let unseen = entry("p1");
+        std::fs::write(tmp.path().join("pool.rs"), "fn other() {}\n").unwrap();
+        assert!(!memory.change_misses(&unseen, "pool.rs"));
+    }
+
+    /// #157: a heading is `#`s and a space; an issue reference is not.
+    #[test]
+    fn a_heading_needs_a_space_after_its_hashes() {
+        for heading in ["# Decisions", "## Pace", "#", "###"] {
+            assert!(is_heading(heading), "{heading:?}");
+        }
+        for text in [
+            "#124 the pace guard",
+            "#[test] attributes",
+            "plain text",
+            "",
+        ] {
+            assert!(!is_heading(text), "{text:?}");
+        }
+    }
+
+    /// #157: a written heading, bulleted or not, is never minted as an
+    /// entry; a line that opens with an issue reference is.
+    #[test]
+    fn an_edit_keeps_headings_and_mints_issue_references() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, _sessions) = store_holding(&tmp, "");
+        let out = memory
+            .normalize_edit(
+                Tier::Project,
+                "decisions.md",
+                "",
+                "# Decisions\n- ## Pace\n#124 the pace guard doubles the gap\n",
+            )
+            .unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "# Decisions");
+        assert_eq!(lines[1], "- ## Pace");
+        assert!(
+            lines[2].starts_with("- [p") && lines[2].contains("#124 the pace guard"),
+            "{out}"
+        );
     }
 
     /// #127: an unused entry becomes a candidate once enough later
@@ -5079,7 +5346,8 @@ mod tests {
             root.join("clean.md"),
             "# Clean\n\n- [p1] helpful=0 harmful=0 a fact [evidence: real.rs@000000000000] [source: added: 2026-11-01]\n\
              - [p8] helpful=0 harmful=0 the grammar is `- [pN] helpful=N harmful=M text` [source: added: 2026-11-01]\n\
-             - [p2] helpful=0 harmful=0 another [links: builds_on p1] [source: added: 2026-11-01]\n",
+             - [p2] helpful=0 harmful=0 another [links: builds_on p1] [source: added: 2026-11-01]\n\
+             - [p9] helpful=0 harmful=0 #124 the pace guard doubles the gap [source: added: 2026-11-01]\n",
         )
         .unwrap();
         assert!(lint_tier(&root, Tier::Project, Some(tmp.path())).is_empty());

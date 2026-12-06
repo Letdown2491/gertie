@@ -482,7 +482,15 @@ fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
     )];
     let mut flags = Vec::new();
     if health.evidence_changed > 0 {
-        flags.push(format!("{} with changed evidence", health.evidence_changed));
+        flags.push(if health.evidence_settles > 0 {
+            format!(
+                "{} with changed evidence ({} settle at the next quiet moment: the change \
+                 missed what they say)",
+                health.evidence_changed, health.evidence_settles
+            )
+        } else {
+            format!("{} with changed evidence", health.evidence_changed)
+        });
     }
     if health.recheck > 0 {
         flags.push(format!("{} to recheck", health.recheck));
@@ -494,7 +502,10 @@ fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
         "            {} current never used by a session (recall, search or read){}",
         health.never_used,
         if retiring > 0 {
-            format!(", {retiring} of them passed over in {RETIREMENT_SESSIONS}+ sessions")
+            format!(
+                ", {retiring} of them passed over in {RETIREMENT_SESSIONS}+ sessions \
+                 (dreaming reviews them for archiving)"
+            )
         } else {
             String::new()
         }
@@ -527,6 +538,7 @@ mod tests {
             replaced: 6,
             retired: 2,
             evidence_changed: 3,
+            evidence_settles: 0,
             recheck: 0,
             replaced_within_week: 2,
             never_used: 25,
@@ -542,7 +554,7 @@ mod tests {
             vec![
                 "health      40 current, 6 replaced, 2 retired",
                 "            flagged: 3 with changed evidence",
-                "            25 current never used by a session (recall, search or read), 4 of them passed over in 5+ sessions",
+                "            25 current never used by a session (recall, search or read), 4 of them passed over in 5+ sessions (dreaming reviews them for archiving)",
                 "            2 replaced within a week of being written",
                 "            add proposals (extracted): 9 of 12 accepted",
             ]
