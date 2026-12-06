@@ -19,7 +19,7 @@ you open a new chat.
 - A seal marked **applied automatically** for the few changes too safe to ask about: by default, links between memories you already have. **Let it go** undoes them. Set `auto_apply = "adds"` under `[memory]` to also save brand-new facts this way, or `"off"` to review everything.
 - A **seal note** when the work relied on a memory, naming it; when a file it cites has
   changed, the note asks **still true** or **revise**.
-- A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for **keep**. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
+- A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making, or that two sessions have relied on, as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for **keep**. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
 
 That's the whole interaction. Beyond the links on an **applied automatically** seal, nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
 
@@ -74,7 +74,7 @@ A repo can ship its own `.gertie/memory`, so Gertie treats those files as untrus
 
 Every entry the model sees says how it got there, so it can weigh it: `[from: correction]` is your own rule, from a denial where you said why; `[from: verified]` is a check Gertie saw pass; `[from: extracted]` came from an earlier session's proposals; `[from: web, verify]` came from a session that read web content, and the model is told to check it against the code before acting on it. Unmarked entries were saved directly. The memory panel says the same in words.
 
-Proposals have to show their source. Each fact the model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved. It also prints a memory health summary: entries by state, flags waiting for you, how many current entries no session has used yet, and acceptance by kind of proposal. Gertie keeps a log of which entries each session was given, so retiring an entry tells you which earlier sessions used it.
+Proposals have to show their source. Each fact the model proposes must quote a few words from the session that support it, and a proposal whose quote isn't in the session is dropped before you see it (the notice says how many). `gertie doctor` shows how many of each model's recent proposals you approved. It also prints a memory health summary: entries by state, flags waiting for you, how many current entries no session has used yet, and acceptance by kind of proposal. Two more lines say when the project last had its weekly cleanup, when the next is due, and what it would look at, or why it would find nothing. Gertie keeps a log of which entries each session was given, so retiring an entry tells you which earlier sessions used it.
 
 ## Checks that passed
 
@@ -119,9 +119,11 @@ the seal.
 If a file an entry cites has changed since the entry was written, or is gone, the
 entry is marked **evidence changed**: in the memory panel, in the index the model
 sees, and in its search results, where the model is told to re-check before relying
-on it. Nothing else happens on its own. The entry keeps its place and its marks, listed under **Needs a look** in the panel; you
+on it. The entry keeps its place and its marks, listed under **Needs a look** in the panel; you
 decide whether it still holds (mark it still true, edit, or forget it). Put the file back and
 the mark goes away.
+
+A change that clearly missed the entry clears the mark on its own. When an entry names code, in backticks or as an identifier like `POOL_SIZE` or `read_cited`, and none of the changed lines mention it, Gertie records the file's new state in a quiet moment after a turn, so the mark is left on entries whose subject actually moved. An entry written in plain words has nothing to match, so its mark stays until you or the weekly cleanup look at it; keeping it there records the file's new state too. `gertie doctor` says how many marks the next quiet moment will clear.
 
 ## When a memory is corrected
 
