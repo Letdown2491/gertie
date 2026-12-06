@@ -755,10 +755,11 @@ impl MemoryStore {
     }
 
     /// Whether a change to a cited file stayed away from what the entry
-    /// says (#157). The entry's anchors are its words that the recorded
-    /// version of the file uses in only a few lines, its specific
-    /// terms; the change misses the entry when no added or removed line
-    /// mentions one. False whenever that can't be told: the recorded
+    /// says (#157). The entry's anchors are the code it names that the
+    /// recorded version of the file uses on only a few lines
+    /// ([`anchor_terms`]); the change misses the entry when no added or
+    /// removed line mentions one. A prose entry has no anchor and keeps
+    /// its flag: the dream reviews it, and a kept entry re-anchors. False whenever that can't be told: the recorded
     /// version isn't in git, the file is gone, or no anchor exists.
     pub fn change_misses(&self, entry: &MemoryEntry, path: &str) -> bool {
         let Some(cited) = entry.evidence.iter().find(|cited| cited.path == path) else {
@@ -781,8 +782,11 @@ impl MemoryStore {
         !similar::TextDiff::from_lines(before.as_str(), now.as_ref())
             .iter_all_changes()
             .filter(|change| change.tag() != similar::ChangeTag::Equal)
-            .map(|change| change.value().to_lowercase())
-            .any(|line| anchors.iter().any(|anchor| line.contains(anchor.as_str())))
+            .any(|change| {
+                anchors
+                    .iter()
+                    .any(|anchor| change.value().contains(anchor.as_str()))
+            })
     }
 
     /// Settles evidence flags a change didn't earn (#157): each current
@@ -3118,27 +3122,40 @@ fn parse_entry(line: &str, tier: Tier, file: &str) -> Option<MemoryEntry> {
 /// a bare `[evidence: a.rs, b.rs]` (paths without hashes) is accepted,
 /// since the harness hashes anyway. Returns the entry and the cited
 /// paths.
-/// Lines of a file an anchor may appear on: a word used more often is
+/// Lines of a file an anchor may appear on: a term used more often is
 /// the file's vocabulary, not the entry's subject.
 const ANCHOR_MAX_LINES: usize = 5;
 
-/// An entry's specific terms in a file (#157): its words of four or
-/// more characters that `file` uses on 1 to [`ANCHOR_MAX_LINES`]
-/// lines, lowercased.
+/// An entry's specific terms in a file (#157): the code it names, as
+/// backticked spans and identifier-shaped words (`POOL_SIZE`,
+/// `reasoning_content`, `memoryIndex`, `panel2`), that `file` uses on 1
+/// to [`ANCHOR_MAX_LINES`] lines. Plain words don't count: measured on
+/// the gertie tier, "before", "under" and "must" sat on few enough
+/// lines of a source file to pass, and any rewrite touched them.
 fn anchor_terms(text: &str, file: &str) -> Vec<String> {
-    let lines: Vec<String> = file.lines().map(str::to_lowercase).collect();
-    let mut anchors: Vec<String> = Vec::new();
-    for word in text
+    let lines: Vec<&str> = file.lines().collect();
+    let code_like = |word: &str| {
+        let letters = word.chars().any(char::is_alphabetic);
+        word.contains('_')
+            || (letters && word.chars().any(|c| c.is_ascii_digit()))
+            || word
+                .chars()
+                .zip(word.chars().skip(1))
+                .any(|(a, b)| a.is_lowercase() && b.is_uppercase())
+            || (word.chars().count() >= 3 && letters && !word.chars().any(char::is_lowercase))
+    };
+    let backticked = text.split('`').skip(1).step_by(2);
+    let words = text
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|word| word.chars().count() >= 4)
-        .map(str::to_lowercase)
-    {
-        if anchors.contains(&word) {
+        .filter(|word| word.chars().count() >= 3 && code_like(word));
+    let mut anchors: Vec<String> = Vec::new();
+    for term in backticked.chain(words).map(str::trim) {
+        if term.is_empty() || anchors.iter().any(|seen| seen == term) {
             continue;
         }
-        let uses = lines.iter().filter(|line| line.contains(&word)).count();
+        let uses = lines.iter().filter(|line| line.contains(term)).count();
         if (1..=ANCHOR_MAX_LINES).contains(&uses) {
-            anchors.push(word);
+            anchors.push(term.to_string());
         }
     }
     anchors
@@ -4098,6 +4115,22 @@ mod tests {
         let unseen = entry("p1");
         std::fs::write(tmp.path().join("pool.rs"), "fn other() {}\n").unwrap();
         assert!(!memory.change_misses(&unseen, "pool.rs"));
+    }
+
+    /// #157: anchors are the code an entry names, never its plain words.
+    #[test]
+    fn anchors_are_code_the_entry_names() {
+        let file = "const POOL_SIZE: usize = 8;\n// before the build, under load\n\
+                    fn reasoning_content() {}\nlet memoryIndex = panel2;\n";
+        let anchors = anchor_terms(
+            "before a build under load, POOL_SIZE and `reasoning_content` and memoryIndex \
+             and panel2 must hold",
+            file,
+        );
+        assert_eq!(
+            anchors,
+            vec!["reasoning_content", "POOL_SIZE", "memoryIndex", "panel2"]
+        );
     }
 
     /// #157: a heading is `#`s and a space; an issue reference is not.
