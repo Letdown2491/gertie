@@ -25,6 +25,13 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.3.0" date="2026-12-06">
+      <description>
+        <p>Memory that keeps itself honest. Gertie now logs every way a memory reaches the model, including reads through the memory tool, which were missed before. A correction two sessions have relied on is offered as a rule for AGENTS.md without anyone voting.</p>
+        <p>An "evidence changed" mark clears itself when the change to the cited file missed the code the entry names, so the mark is left on entries worth a second look. gertie doctor says when the weekly cleanup runs next and what it will look at.</p>
+        <p>In auto mode, a sandboxed command can no longer change git hooks and config, .envrc, AGENTS.md or the other files that run later: the ones that exist are read-only to it, and anything it creates there is removed. The sandbox_network "all" setting, which failed every command on some kernels, now works.</p>
+      </description>
+    </release>
     <release version="2.2.1" date="2026-12-04">
       <description>
         <p>A security release. Commands Gertie runs and the MCP servers it starts no longer see your API keys: the keys your config names and anything named like a credential are withheld, and a keep_env setting lets through the ones a command needs.</p>

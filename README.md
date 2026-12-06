@@ -148,7 +148,7 @@ version of this whole list.
   file; a literal key is allowed but flagged in the status line. Commands the agent runs and MCP servers start without them: every `api_key_env` and anything named like a key is withheld, unless `[security] keep_env` lets it through.
 - Tool calls: reads auto-approved; `web_fetch` shows a card with its URL before it
   dials; writes and bash prompt with a diff; an edit to a file that runs later (git hooks and config, `AGENTS.md`, `.envrc`, `.gertie/`, `.cargo/`, `.vscode/` and the like) asks in every mode short of full access; bash can be Landlock-sandboxed at the
-  kernel level (opt-in). `screenshot` asks before capturing; the auto mode runs a
+  kernel level (opt-in), and a sandboxed command the auto mode runs unasked can't change those files either. `screenshot` asks before capturing; the auto mode runs a
   capture of a project page or a localhost dev server unasked, never a window, the
   screen, or a remote page.
 - MCP tools are third-party code: descriptions are sanitized untrusted input and every
@@ -158,7 +158,7 @@ version of this whole list.
 
 ## Status
 
-**2.2.0**: faster turns, and memory that looks after itself. Each endpoint can set how long its model thinks, rate limits are waited out instead of failing the turn, and a timing log shows where a slow turn's time went. Memory is suggested between turns, checked against what's already known when it's written, and tidied once a week by the model, with every change but a link waiting for you; `gertie doctor` reports its health. The work side says what each step did in plain words. 2.1.0 brought the work you can follow (each step live, numbered in the chat, one log per session) and nostr through your own signer; 2.0.0 brought the two-panes window. Feature-complete against [DESIGN.md](DESIGN.md), which records every decision and its rationale. New to Gertie? [The tour](docs/TOUR.md) walks the whole surface in ten minutes.
+**2.3.0**: memory that keeps itself honest. Every way a memory reaches the model is now logged, so corrections that sessions keep relying on become rule suggestions without anyone voting, an "evidence changed" mark clears itself when the change missed what the entry says, and `gertie doctor` shows what the weekly cleanup will look at. In auto mode a sandboxed command can no longer plant a git hook or other file that runs later. 2.2.0 brought faster turns and memory that looks after itself; 2.1.0 brought the work you can follow (each step live, numbered in the chat, one log per session) and nostr through your own signer; 2.0.0 brought the two-panes window. Feature-complete against [DESIGN.md](DESIGN.md), which records every decision and its rationale. New to Gertie? [The tour](docs/TOUR.md) walks the whole surface in ten minutes.
 
 ## License
 
