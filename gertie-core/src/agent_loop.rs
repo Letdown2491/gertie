@@ -473,6 +473,20 @@ fn record_use(
     }
 }
 
+/// The call as the tool runs it when no one was asked (#155): its
+/// arguments carry `_unasked`, which the bash tool reads as "guard the
+/// files that run later". The history keeps the model's own call.
+fn unasked_call(call: &ToolCall) -> ToolCall {
+    let mut args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+    if let Some(object) = args.as_object_mut() {
+        object.insert("_unasked".into(), serde_json::Value::Bool(true));
+    }
+    ToolCall {
+        arguments: args.to_string(),
+        ..call.clone()
+    }
+}
+
 /// Whether a call's result lists memory entries the model now has in
 /// front of it (#127): a search, or a read of a memory topic file.
 fn memory_use_of(call: &ToolCall) -> Option<crate::RecallSource> {
@@ -1211,9 +1225,21 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                         };
                                         return;
                                     }
+                                    // A sandboxed command that runs on
+                                    // containment, with no card, may not
+                                    // touch what runs later (#155): the
+                                    // bash tool guards those paths when
+                                    // its call says so. Full access and
+                                    // a human's yes leave it off.
+                                    let unasked = pre_approved
+                                        && sandbox_bash
+                                        && call.name == "bash"
+                                        && permission_mode != PermissionMode::FullAccess;
+                                    let guarded = unasked.then(|| unasked_call(&call));
+                                    let run_call = guarded.as_ref().unwrap_or(&call);
                                     let ran_at = std::time::Instant::now();
                                     let (ran, produced) = tool
-                                        .run_with_images(&call, &worker_progress, turn_token)
+                                        .run_with_images(run_call, &worker_progress, turn_token)
                                         .await;
                                     log_tool(prompt_source, &call.name, ran_at.elapsed());
                                     images = produced;
@@ -4350,6 +4376,92 @@ mod tests {
             &root,
             &root.join(".git/config")
         ));
+    }
+
+    /// A bash stand-in that keeps the arguments it ran with.
+    struct SeenArgs(std::sync::Mutex<Vec<String>>);
+
+    impl Tool for SeenArgs {
+        fn name(&self) -> &'static str {
+            "bash"
+        }
+
+        fn description(&self) -> String {
+            "stub".into()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn mutates(&self) -> bool {
+            true
+        }
+
+        fn run<'a>(
+            &'a self,
+            arguments: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            self.0.lock().unwrap().push(arguments.to_string());
+            Box::pin(async { Ok("ran".to_string()) })
+        }
+    }
+
+    /// #155: only a sandboxed bash call that runs with no card is told
+    /// to guard the files that run later. A human's yes, full access
+    /// and an unsandboxed turn leave it off, and history keeps the
+    /// model's own arguments.
+    #[test]
+    fn only_an_unasked_sandboxed_command_guards_run_later_files() {
+        for (mode, sandboxed, guarded) in [
+            (PermissionMode::Auto, true, true),
+            (PermissionMode::Auto, false, false),
+            (PermissionMode::Supervised, true, false),
+            (PermissionMode::FullAccess, true, false),
+        ] {
+            let provider = Arc::new(ScriptedProvider {
+                seen: std::sync::Mutex::new(Vec::new()),
+                scripts: std::sync::Mutex::new(vec![
+                    vec![
+                        Event::ToolCall {
+                            id: "c1".into(),
+                            name: "bash".into(),
+                            arguments: r#"{"command": "ls"}"#.into(),
+                        },
+                        Event::Done,
+                    ],
+                    vec![Event::Done],
+                ]),
+            });
+            let shell = Arc::new(SeenArgs(std::sync::Mutex::new(Vec::new())));
+            let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let (mut spec, broker) = turn(
+                provider,
+                registry(&[shell.clone() as Arc<dyn Tool>]),
+                history.clone(),
+                "",
+            );
+            spec.permission_mode = mode;
+            spec.sandbox_bash = sandboxed;
+            drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+            let seen = shell.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{mode:?}");
+            assert_eq!(
+                seen[0].contains("\"_unasked\":true"),
+                guarded,
+                "{mode:?} sandboxed={sandboxed}: {}",
+                seen[0]
+            );
+            let kept = crate::testing::block_on(history.lock())
+                .iter()
+                .flat_map(|message| message.tool_calls.clone())
+                .map(|call| call.arguments)
+                .collect::<Vec<_>>();
+            assert!(
+                kept.iter().all(|arguments| !arguments.contains("_unasked")),
+                "{kept:?}"
+            );
+        }
     }
 
     #[test]

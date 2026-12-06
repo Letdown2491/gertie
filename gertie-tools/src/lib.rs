@@ -583,6 +583,23 @@ struct BashArgs {
     /// Seconds; 30 by default. Killed (and reported) when exceeded.
     #[serde(default)]
     timeout: Option<u64>,
+    /// Set by the agent loop, never the schema (#155): the call runs
+    /// with no card, so its sandbox keeps it off the files that run
+    /// later. A model that sends it only makes its own call stricter.
+    #[serde(default, rename = "_unasked")]
+    unasked: bool,
+}
+
+/// The note a guarded command's result carries when it touched a file
+/// that runs later (#155).
+fn run_later_note(undone: &[String]) -> String {
+    format!(
+        "\n\n[undone: this command changed {}, which run{} later outside the sandbox. \
+         A command that runs without asking may not touch these. Make the change with \
+         write_file or edit_file, which ask the user first.]",
+        undone.join(", "),
+        if undone.len() == 1 { "s" } else { "" }
+    )
 }
 
 pub struct Glob {
@@ -1032,86 +1049,111 @@ impl Tool for Bash {
         let arguments = arguments.to_string();
         blocking_cancellable(move |cancelled| {
             let args: BashArgs = parse(&arguments, "bash")?;
-            let timeout = std::time::Duration::from_secs(args.timeout.unwrap_or(30).clamp(1, 300));
-
-            let mut child = {
-                let mut command = std::process::Command::new("sh");
-                command
-                    .arg("-c")
-                    .arg(&args.command)
-                    .current_dir(&root)
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    // Without your keys (#147).
-                    .env_clear()
-                    .envs(child_env());
-                // Its own process group, so a kill reaches what it
-                // starts.
-                std::os::unix::process::CommandExt::process_group(&mut command, 0);
-                if let Some(sandbox) = &sandbox {
-                    sandbox.apply(&mut command)?;
-                }
-                command.spawn().map_err(|error| format!("bash: {error}"))?
-            };
-
-            // Drain both pipes while the command runs: a child that
-            // writes more than the pipe buffer (64 KB) blocks until
-            // someone reads, so reading only after exit deadlocked
-            // every chatty command into a timeout.
-            let stdout = Drain::start(child.stdout.take());
-            let stderr = Drain::start(child.stderr.take());
-            let collect = |stdout: &Drain, stderr: &Drain| {
-                // A backgrounded grandchild can hold a pipe open past
-                // the shell's exit: wait briefly, then take what came.
-                let deadline = std::time::Instant::now() + DRAIN_GRACE;
-                while !(stdout.done() && stderr.done()) && std::time::Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                let mut output = stdout.text();
-                output.push_str(&stderr.text());
-                output
-            };
-            let start = std::time::Instant::now();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let output = collect(&stdout, &stderr);
-                        // Shape once, here: the model-visible string and
-                        // the persisted string are the same string.
-                        let summary = limit(shape::shape(&args.command, output.trim_end()));
-                        if !status.success() {
-                            return Ok(format!("exit {status}:\n{summary}"));
-                        }
-                        return Ok(if summary.is_empty() {
-                            "(no output)".into()
-                        } else {
-                            summary
-                        });
-                    }
-                    Ok(None) if cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
-                        kill_group(&mut child);
-                        return Err("bash: stopped".into());
-                    }
-                    Ok(None) if start.elapsed() < timeout => {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Ok(None) => {
-                        kill_group(&mut child);
-                        let output = collect(&stdout, &stderr);
-                        let partial = limit(output.trim_end().to_string());
-                        return Err(if partial.is_empty() {
-                            format!("bash: timed out after {}s", timeout.as_secs())
-                        } else {
-                            format!(
-                                "bash: timed out after {}s, output so far:\n{partial}",
-                                timeout.as_secs()
-                            )
-                        });
-                    }
-                    Err(error) => return Err(format!("bash: {error}")),
-                }
+            // Unasked and sandboxed: the run-later files are guarded
+            // (#155), bound read-only where the kernel allows and put
+            // back after the run either way.
+            let guard = (args.unasked && sandbox.is_some())
+                .then(|| crate::sandbox::RunLaterGuard::take(&root));
+            let result = run_bash(&root, sandbox.as_deref(), &args, guard.is_some(), cancelled);
+            let undone = guard.map(|guard| guard.restore()).unwrap_or_default();
+            if undone.is_empty() {
+                return result;
+            }
+            let note = run_later_note(&undone);
+            match result {
+                Ok(text) => Ok(text + &note),
+                Err(text) => Err(text + &note),
             }
         })
+    }
+}
+
+/// One bash run: spawn, drain, wait, kill on timeout or stop.
+fn run_bash(
+    root: &Path,
+    sandbox: Option<&crate::sandbox::Sandbox>,
+    args: &BashArgs,
+    guard_run_later: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> ToolResult {
+    let timeout = std::time::Duration::from_secs(args.timeout.unwrap_or(30).clamp(1, 300));
+
+    let mut child = {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(&args.command)
+            .current_dir(root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Without your keys (#147).
+            .env_clear()
+            .envs(child_env());
+        // Its own process group, so a kill reaches what it
+        // starts.
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if let Some(sandbox) = sandbox {
+            sandbox.apply_guarded(&mut command, guard_run_later)?;
+        }
+        command.spawn().map_err(|error| format!("bash: {error}"))?
+    };
+
+    // Drain both pipes while the command runs: a child that
+    // writes more than the pipe buffer (64 KB) blocks until
+    // someone reads, so reading only after exit deadlocked
+    // every chatty command into a timeout.
+    let stdout = Drain::start(child.stdout.take());
+    let stderr = Drain::start(child.stderr.take());
+    let collect = |stdout: &Drain, stderr: &Drain| {
+        // A backgrounded grandchild can hold a pipe open past
+        // the shell's exit: wait briefly, then take what came.
+        let deadline = std::time::Instant::now() + DRAIN_GRACE;
+        while !(stdout.done() && stderr.done()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut output = stdout.text();
+        output.push_str(&stderr.text());
+        output
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let output = collect(&stdout, &stderr);
+                // Shape once, here: the model-visible string and
+                // the persisted string are the same string.
+                let summary = limit(shape::shape(&args.command, output.trim_end()));
+                if !status.success() {
+                    return Ok(format!("exit {status}:\n{summary}"));
+                }
+                return Ok(if summary.is_empty() {
+                    "(no output)".into()
+                } else {
+                    summary
+                });
+            }
+            Ok(None) if cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
+                kill_group(&mut child);
+                return Err("bash: stopped".into());
+            }
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                kill_group(&mut child);
+                let output = collect(&stdout, &stderr);
+                let partial = limit(output.trim_end().to_string());
+                return Err(if partial.is_empty() {
+                    format!("bash: timed out after {}s", timeout.as_secs())
+                } else {
+                    format!(
+                        "bash: timed out after {}s, output so far:\n{partial}",
+                        timeout.as_secs()
+                    )
+                });
+            }
+            Err(error) => return Err(format!("bash: {error}")),
+        }
     }
 }
 
