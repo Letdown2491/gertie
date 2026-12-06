@@ -25,6 +25,13 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.3.1" date="2026-12-06">
+      <description>
+        <p>MCP servers work better. A screenshot or other image an MCP tool returns now reaches a model that can read images, and is named in the result for one that can't, instead of vanishing.</p>
+        <p>Each MCP server can set how long a call may take, so long tools such as builds no longer time out at two minutes.</p>
+        <p>The settings form edits a server's command line, arguments, environment and timeout, and a server can be opened to edit after it's added.</p>
+      </description>
+    </release>
     <release version="2.3.0" date="2026-12-06">
       <description>
         <p>Memory that keeps itself honest. Gertie now logs every way a memory reaches the model, including reads through the memory tool, which were missed before. A correction two sessions have relied on is offered as a rule for AGENTS.md without anyone voting.</p>
