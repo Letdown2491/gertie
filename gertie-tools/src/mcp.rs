@@ -24,12 +24,12 @@
 //!
 //! Boring choices for v1: requests are serialized (one at a time, MCP
 //! allows concurrency, but correctness first), each stdio request waits
-//! at most `RESPONSE_TIMEOUT` on a reader thread (a hung server must
+//! at most its server's timeout on a reader thread (a hung server must
 //! not hang the UI), HTTP requests carry the same timeout, and stdio
 //! stderr is discarded rather than interleaved into model-visible
 //! output.
 
-use crate::{Tool, ToolResult, blocking};
+use crate::{Tool, ToolResult};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::io::{BufReader, Read, Write};
@@ -38,9 +38,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-/// How long a request may sit unanswered before it fails. Generous:
-/// real MCP tools include things like scrapers and compilers.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a request may sit unanswered before it fails, unless the
+/// server's `timeout_secs` says otherwise (#166). Generous: real MCP
+/// tools include things like scrapers and compilers.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Images one tool result may carry to the model (#166).
+const MAX_RESULT_IMAGES: usize = 4;
 
 /// Wire protocol version gertie speaks. Servers negotiate down; the
 /// tools-only subset used here is stable across versions.
@@ -71,6 +75,8 @@ type Waiter = std::sync::mpsc::Sender<Result<Value, String>>;
 
 pub struct McpClient {
     server_name: String,
+    /// How long one request may wait for its answer (#166).
+    timeout: Duration,
     inner: Arc<std::sync::Mutex<Inner>>,
     /// stdio only, the spawned server process, killed on drop. None
     /// for HTTP (nothing to reap; the server outlives the client).
@@ -187,6 +193,7 @@ impl McpClient {
         command: &str,
         args: &[String],
         env: &[(String, String)],
+        timeout: Duration,
     ) -> Result<Self, String> {
         let mut cmd = std::process::Command::new(command);
         cmd.args(args)
@@ -262,6 +269,7 @@ impl McpClient {
 
         let client = Self {
             server_name: server_name.to_string(),
+            timeout,
             inner: Arc::new(std::sync::Mutex::new(Inner {
                 transport: Transport::Stdio { stdin, pending },
                 next_id: 1,
@@ -284,13 +292,14 @@ impl McpClient {
 
     /// Connects to a Streamable HTTP server at `url` (the MCP endpoint,
     /// not the server's root). Same handshake, no child process.
-    pub fn connect_url(server_name: &str, url: &str) -> Result<Self, String> {
+    pub fn connect_url(server_name: &str, url: &str, timeout: Duration) -> Result<Self, String> {
         let client = reqwest::blocking::Client::builder()
-            .timeout(RESPONSE_TIMEOUT)
+            .timeout(timeout)
             .build()
             .map_err(|error| format!("mcp `{server_name}`: {error}"))?;
         let this = Self {
             server_name: server_name.to_string(),
+            timeout,
             inner: Arc::new(std::sync::Mutex::new(Inner {
                 transport: Transport::Http {
                     url: url.trim_end_matches('/').to_string(),
@@ -440,7 +449,7 @@ impl McpClient {
             }
         };
         match sent {
-            Sent::Stdio(answers) => match answers.recv_timeout(RESPONSE_TIMEOUT) {
+            Sent::Stdio(answers) => match answers.recv_timeout(self.timeout) {
                 Ok(result) => result,
                 Err(RecvTimeoutError::Timeout) => {
                     // A late answer finds no one: take the registration
@@ -452,7 +461,7 @@ impl McpClient {
                     Err(format!(
                         "mcp `{}`: no response within {}s",
                         self.server_name,
-                        RESPONSE_TIMEOUT.as_secs()
+                        self.timeout.as_secs()
                     ))
                 }
                 Err(RecvTimeoutError::Disconnected) => Err(format!(
@@ -616,64 +625,150 @@ impl Tool for McpTool {
         &'a self,
         arguments: &'a str,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        let call = self.call(arguments);
+        Box::pin(async move { call.await.0 })
+    }
+
+    /// Image parts reach the model as images (#166); a model without
+    /// vision gets a note in their place from the provider layer.
+    fn run_with_images<'a>(
+        &'a self,
+        call: &'a gertie_core::ToolCall,
+        _progress: &'a gertie_core::WorkerProgress,
+        _turn_token: Option<gertie_core::TurnToken>,
+    ) -> Pin<Box<dyn Future<Output = (ToolResult, Vec<String>)> + Send + 'a>> {
+        self.call(&call.arguments)
+    }
+}
+
+impl McpTool {
+    /// One `tools/call`, its result as model-visible text and images.
+    fn call(
+        &self,
+        arguments: &str,
+    ) -> Pin<Box<dyn Future<Output = (ToolResult, Vec<String>)> + Send + 'static>> {
         let client = self.client.clone();
         let remote_name = self.remote_name.clone();
         let arguments = arguments.to_string();
-        blocking(move || {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
             // Arguments arrive as a JSON string; tools/call wants an
             // object. Unparseable arguments are the model's mistake,
             // reported back, not a panic.
-            let parsed: Value = serde_json::from_str(&arguments)
-                .map_err(|error| format!("bad arguments for {remote_name}: {error}"))?;
+            let parsed: Value = match serde_json::from_str(&arguments) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let _ = sender.send((
+                        Err(format!("bad arguments for {remote_name}: {error}")),
+                        Vec::new(),
+                    ));
+                    return;
+                }
+            };
             let arguments = if parsed.is_object() {
                 parsed
             } else {
                 json!({"value": parsed})
             };
-            // request() is private; go through the same lock-serialized
-            // path by calling it on the client.
-            client
-                .request(
-                    "tools/call",
-                    Some(json!({"name": remote_name, "arguments": arguments})),
-                )
-                .and_then(|result| {
-                    let text = result
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .map(|parts| {
-                            parts
-                                .iter()
-                                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .unwrap_or_default();
-                    let is_error = result
-                        .get("isError")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    // The same ceiling our own tools ride: the
-                    // transcript is the model's context, not the
-                    // server's landfill, and context stuffing (cost,
-                    // dilution, injection volume) is an attack before
-                    // it is a bug. Error text rides it too: it lands
-                    // in the transcript either way.
-                    if is_error {
-                        // A tool-level failure is model-visible, same
-                        // channel as gertie's own tool errors.
-                        Err(if text.is_empty() {
-                            "mcp tool reported an error".to_string()
-                        } else {
-                            crate::limit(text)
-                        })
-                    } else if text.is_empty() {
-                        Ok("(no output)".to_string())
-                    } else {
-                        Ok(crate::limit(text))
-                    }
-                })
+            let answer = match client.request(
+                "tools/call",
+                Some(json!({"name": remote_name, "arguments": arguments})),
+            ) {
+                Ok(result) => tool_result(&result),
+                Err(error) => (Err(error), Vec::new()),
+            };
+            let _ = sender.send(answer);
+        });
+        Box::pin(async move {
+            receiver
+                .await
+                .unwrap_or_else(|_| (Err("mcp tool thread panicked".into()), Vec::new()))
         })
+    }
+}
+
+/// A `tools/call` result as the model gets it (#166): text parts joined,
+/// each image part fitted for the wire and named in the text, and any
+/// other part named rather than dropped, so a result made only of a
+/// screenshot is never an empty string the model retries.
+fn tool_result(result: &Value) -> (ToolResult, Vec<String>) {
+    let parts = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    for part in &parts {
+        let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
+        match kind {
+            "text" => {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    lines.push(text.to_string());
+                }
+            }
+            "image" => {
+                let media_type = part
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .map(|media| gertie_core::sanitize_untrusted(media, 64))
+                    .unwrap_or_else(|| "image".into());
+                if images.len() >= MAX_RESULT_IMAGES {
+                    lines.push(format!(
+                        "[{media_type} omitted: a result carries at most {MAX_RESULT_IMAGES} images]"
+                    ));
+                    continue;
+                }
+                let decoded = part
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "no data".to_string())
+                    .and_then(|data| {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(data.trim())
+                            .map_err(|error| format!("not base64 ({error})"))
+                    })
+                    .and_then(|bytes| crate::images::fit(&bytes));
+                match decoded {
+                    Ok(fitted) => {
+                        lines.push(format!("[image: {}, attached]", fitted.describe()));
+                        images.push(fitted.data_url);
+                    }
+                    Err(error) => lines.push(format!("[{media_type} unreadable: {error}]")),
+                }
+            }
+            other => {
+                let other = gertie_core::sanitize_untrusted(other, 32);
+                lines.push(format!(
+                    "[{other} part omitted: Gertie passes on text and images]"
+                ));
+            }
+        }
+    }
+    let text = lines.join("\n");
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // The same ceiling our own tools ride: the transcript is the
+    // model's context, not the server's landfill, and context stuffing
+    // (cost, dilution, injection volume) is an attack before it is a
+    // bug. Error text rides it too: it lands in the transcript either
+    // way.
+    if is_error {
+        // A tool-level failure is model-visible, same channel as
+        // gertie's own tool errors.
+        let message = if text.is_empty() {
+            "mcp tool reported an error".to_string()
+        } else {
+            crate::limit(text)
+        };
+        (Err(message), Vec::new())
+    } else if text.is_empty() {
+        (Ok("(no output)".to_string()), images)
+    } else {
+        (Ok(crate::limit(text)), images)
     }
 }
 
@@ -700,8 +795,14 @@ mod tests {
 
     fn connect_fake() -> Arc<McpClient> {
         Arc::new(
-            McpClient::connect("fake", "sh", &["-c".into(), FAKE_SERVER.into()], &[])
-                .expect("handshake"),
+            McpClient::connect(
+                "fake",
+                "sh",
+                &["-c".into(), FAKE_SERVER.into()],
+                &[],
+                RESPONSE_TIMEOUT,
+            )
+            .expect("handshake"),
         )
     }
 
@@ -753,8 +854,14 @@ mod tests {
     #[test]
     fn a_server_dumping_100kb_comes_home_capped() {
         let client = Arc::new(
-            McpClient::connect("big", "sh", &["-c".into(), BIG_SERVER.into()], &[])
-                .expect("handshake"),
+            McpClient::connect(
+                "big",
+                "sh",
+                &["-c".into(), BIG_SERVER.into()],
+                &[],
+                RESPONSE_TIMEOUT,
+            )
+            .expect("handshake"),
         );
         let tools = client.list_tools().expect("tools/list");
         assert_eq!(tools.len(), 1);
@@ -768,6 +875,91 @@ mod tests {
     }
 
     use gertie_core::testing::block_on as futures_now;
+
+    /// A small PNG, base64, as an MCP image part carries it.
+    fn png_base64(width: u32, height: u32) -> String {
+        use base64::Engine;
+        let mut png = Vec::new();
+        image::RgbImage::new(width, height)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        base64::engine::general_purpose::STANDARD.encode(png)
+    }
+
+    /// #166: a result made only of a screenshot reaches the model as an
+    /// image with a line naming it, never as an empty string.
+    #[test]
+    fn an_image_part_becomes_an_image_and_a_line() {
+        let result = json!({"content": [
+            {"type": "image", "data": png_base64(8, 6), "mimeType": "image/png"}
+        ]});
+        let (text, images) = tool_result(&result);
+        assert_eq!(text.unwrap(), "[image: 8x6, attached]");
+        assert_eq!(images.len(), 1);
+        assert!(images[0].starts_with("data:image/png;base64,"));
+    }
+
+    /// #166: text keeps its order around images; a broken image, an
+    /// unknown part and images past the cap are named, not dropped.
+    #[test]
+    fn every_part_is_accounted_for() {
+        let image = || json!({"type": "image", "data": png_base64(2, 2), "mimeType": "image/png"});
+        let mut content = vec![
+            json!({"type": "text", "text": "took it"}),
+            image(),
+            json!({"type": "image", "data": "!!", "mimeType": "image/png"}),
+            json!({"type": "audio", "data": "", "mimeType": "audio/wav"}),
+        ];
+        content.extend((0..4).map(|_| image()));
+        let (text, images) = tool_result(&json!({ "content": content }));
+        let text = text.unwrap();
+        assert_eq!(images.len(), MAX_RESULT_IMAGES);
+        assert!(
+            text.starts_with("took it\n[image: 2x2, attached]"),
+            "{text}"
+        );
+        assert!(text.contains("[image/png unreadable: not base64"), "{text}");
+        assert!(text.contains("[audio part omitted"), "{text}");
+        assert!(text.contains("at most 4 images"), "{text}");
+    }
+
+    /// An error result carries its text and no images.
+    #[test]
+    fn an_error_result_stays_an_error() {
+        let result = json!({"isError": true, "content": [
+            {"type": "text", "text": "boom"},
+            {"type": "image", "data": png_base64(2, 2), "mimeType": "image/png"}
+        ]});
+        let (text, images) = tool_result(&result);
+        assert!(text.unwrap_err().starts_with("boom"));
+        assert!(images.is_empty());
+    }
+
+    /// #166: a server's own timeout bounds its requests, so a long tool
+    /// can be given longer and a short one less.
+    #[test]
+    fn a_servers_timeout_bounds_its_calls() {
+        let silent = FAKE_SERVER.replace(
+            r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"echoed: hi"}]}}';;"#,
+            ":;;",
+        );
+        assert_ne!(silent, FAKE_SERVER, "the call answer was removed");
+        let client = Arc::new(
+            McpClient::connect(
+                "slow",
+                "sh",
+                &["-c".into(), silent],
+                &[],
+                Duration::from_secs(1),
+            )
+            .expect("handshake"),
+        );
+        let tools = client.list_tools().expect("tools/list");
+        let started = std::time::Instant::now();
+        let error = futures_now(tools[0].run("{}")).unwrap_err();
+        assert!(error.contains("no response within 1s"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn descriptions_are_sanitized_and_capped() {
@@ -922,7 +1114,9 @@ mod tests {
     #[test]
     fn http_handshake_tools_and_calls_round_trip() {
         let server = FakeHttpServer::start("application/json");
-        let client = Arc::new(McpClient::connect_url("fake", &server.url).expect("handshake"));
+        let client = Arc::new(
+            McpClient::connect_url("fake", &server.url, RESPONSE_TIMEOUT).expect("handshake"),
+        );
         let tools = client.list_tools().expect("tools/list");
 
         assert_eq!(tools.len(), 1);
@@ -949,7 +1143,9 @@ mod tests {
         // echoes the session id, the handshake succeeds only because
         // of the echo.
         let server = FakeHttpServer::start_with("application/json", true);
-        let client = Arc::new(McpClient::connect_url("fake", &server.url).expect("handshake"));
+        let client = Arc::new(
+            McpClient::connect_url("fake", &server.url, RESPONSE_TIMEOUT).expect("handshake"),
+        );
         let tools = client.list_tools().expect("tools/list");
         assert_eq!(tools.len(), 1);
     }
@@ -959,7 +1155,9 @@ mod tests {
         // Some servers answer every POST with text/event-stream; the
         // client unwraps the data: line and carries on.
         let server = FakeHttpServer::start("text/event-stream");
-        let client = Arc::new(McpClient::connect_url("fake", &server.url).expect("handshake"));
+        let client = Arc::new(
+            McpClient::connect_url("fake", &server.url, RESPONSE_TIMEOUT).expect("handshake"),
+        );
         let tools = client.list_tools().expect("tools/list");
         assert_eq!(tools[0].name(), "mcp_fake_echo");
     }

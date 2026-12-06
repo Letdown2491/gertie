@@ -683,6 +683,7 @@ impl Bootstrap {
                     let url = server.url.clone();
                     let command = server.command.clone();
                     let args = server.args.clone();
+                    let timeout = server.timeout();
                     let env: Vec<(String, String)> = server
                         .env
                         .iter()
@@ -697,10 +698,10 @@ impl Bootstrap {
                             // others are given its name here.
                             let connected = match (&url, &command) {
                                 (Some(url), _) => {
-                                    gertie_tools::mcp::McpClient::connect_url(&name, url)
+                                    gertie_tools::mcp::McpClient::connect_url(&name, url, timeout)
                                 }
                                 (None, Some(command)) => gertie_tools::mcp::McpClient::connect(
-                                    &name, command, &args, &env,
+                                    &name, command, &args, &env, timeout,
                                 ),
                                 (None, None) => {
                                     Err(format!("mcp {name}: needs a url or a command"))

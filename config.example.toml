@@ -52,6 +52,7 @@ api_key_env = "MY_API_KEY"
 # name = "filesystem"
 # command = "npx"
 # args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+# timeout_secs = 600   # how long one call may take; 120 by default
 # [mcp_servers.env]
 # NODE_ENV = "production"
 #
