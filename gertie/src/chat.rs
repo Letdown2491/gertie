@@ -2850,6 +2850,22 @@ impl ChatView {
         );
     }
 
+    /// The turn-diff modal's Commit (#redesign frame L): the same
+    /// template the work pane's button uses, dropped into the composer
+    /// ready to send, then the modal closes.
+    fn commit_from_turn_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = self
+            .templates
+            .iter()
+            .find(|template| template.name == "commit")
+        else {
+            return;
+        };
+        let text = template.render("");
+        self.close_turn_diff(cx);
+        self.accept_slash_text(false, text, window, cx);
+    }
+
     /// The turn-diff modal: what this turn changed in the workspace.
     /// The ledger answered at open; the panel only shows.
     fn render_turn_diff(
@@ -2885,6 +2901,30 @@ impl ChatView {
         }
         self.turn_diff_list.reset(rows.len());
         let paint = std::rc::Rc::new(rows);
+        // The header's counts (#redesign frame L): "2 files · +34 −12".
+        let (adds, removes) = panel.files.iter().fold(
+            (0usize, 0usize),
+            |(adds, removes), file| match &file.diff {
+                FileDiff::Text(patch) => (adds + patch.adds, removes + patch.removes),
+                FileDiff::Binary { .. } => (adds, removes),
+            },
+        );
+        let file_word = if panel.files.len() == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        let counts = format!(
+            "{} {file_word} · +{adds} \u{2212}{removes}",
+            panel.files.len()
+        );
+        // The foot's Commit, when the project has the template and the
+        // turn actually wrote something (#redesign frame L).
+        let commit_available = adds + removes > 0
+            && self
+                .templates
+                .iter()
+                .any(|template| template.name == "commit");
         div()
             .absolute()
             .inset_0()
@@ -2924,13 +2964,31 @@ impl ChatView {
                                             .items_center()
                                             .justify_between()
                                             .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .child("Turn changes"),
+                                                h_flex()
+                                                    .gap_3()
+                                                    .items_baseline()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .child("Turn changes"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(
+                                                                cx.theme()
+                                                                    .mono_font_family
+                                                                    .clone(),
+                                                            )
+                                                            .text_size(px(11.5))
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            )
+                                                            .child(counts.clone()),
+                                                    ),
                                             )
                                             .child(
                                                 Button::new("close-turn-diff")
-                                                    .label("close")
+                                                    .label("Close")
                                                     .xsmall()
                                                     .ghost()
                                                     .on_click(cx.listener(
@@ -2981,19 +3039,51 @@ impl ChatView {
                                                             cx.theme().muted_foreground,
                                                         )
                                                         .child(
-                                                            "Git's own churn (pulls, merges) never appears here, the diff is what the tools did.",
+                                                            "Read-only. Commit drops the command into the composer, ready to send.",
                                                         ),
                                                 )
                                                 .child(
-                                                    Button::new("restore-turn")
-                                                        .label("restore turn")
-                                                        .xsmall()
-                                                        .outline()
-                                                        .on_click(cx.listener(
-                                                            |this, _, _, cx| {
-                                                                this.restore_turn(cx)
-                                                            },
-                                                        )),
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .child(
+                                                            Button::new("close-turn-diff-foot")
+                                                                .label("Close")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.close_turn_diff(cx)
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("restore-turn")
+                                                                .label("Restore the turn")
+                                                                .xsmall()
+                                                                .outline()
+                                                                .tooltip("Put every file this turn touched back as it was before the turn")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.restore_turn(cx)
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .when(commit_available, |row| {
+                                                            row.child(
+                                                                Button::new("commit-turn")
+                                                                    .label("Commit")
+                                                                    .xsmall()
+                                                                    .primary()
+                                                                    .tooltip("Put the commit command in the composer, ready to send")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, window, cx| {
+                                                                            this.commit_from_turn_diff(
+                                                                                window, cx,
+                                                                            )
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        }),
                                                 ),
                                         )
                                     }),
