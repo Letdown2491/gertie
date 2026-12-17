@@ -158,7 +158,7 @@ impl ChatView {
                 .child(heading(
                     "Needs a look".into(),
                     needs_look.len(),
-                    pal.vermilion,
+                    pal.wait,
                 ))
                 .children(
                     needs_look
@@ -435,7 +435,7 @@ impl ChatView {
                 .py_2()
                 .rounded(px(10.))
                 .border_1()
-                .border_color(pal.vermilion)
+                .border_color(pal.wait)
                 .font_family(ink::SANS)
                 .text_size(px(12.))
                 .line_height(relative(1.5))
@@ -573,7 +573,7 @@ impl ChatView {
                         .font_family(ink::SANS)
                         .text_size(px(12.))
                         .line_height(relative(1.5))
-                        .text_color(pal.vermilion)
+                        .text_color(pal.wait)
                         .child(drift),
                 )
             })

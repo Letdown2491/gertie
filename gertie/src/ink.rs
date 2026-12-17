@@ -51,14 +51,23 @@ pub struct Palette {
     pub ink_body: Hsla,
     /// Now / needs you: marks, flags, the ensō's head.
     pub vermilion: Hsla,
+    /// Running: the live dot, a running step, the checkpoint "now",
+    /// selected controls, and diff additions. One hue, one meaning.
+    pub live: Hsla,
+    /// Waiting on you: the approval card's edge, an ask's marker,
+    /// room running low, the default endpoint. Amber.
+    pub wait: Hsla,
+    /// Failed, or full access: a failed step, a failed command,
+    /// diff removals, output errors. Red.
+    pub danger: Hsla,
+    /// Passed: a check that held, a tag, output that read clean. Green.
+    pub pass: Hsla,
+    /// At rest: a quiet marker that is neither running nor asking.
+    pub rest: Hsla,
     /// The memory seal's fill.
     pub seal: Hsla,
     /// Text on the seal.
     pub seal_text: Hsla,
-    /// Additions, passes, links on ink.
-    pub added: Hsla,
-    /// Removals.
-    pub removed: Hsla,
     /// Links on paper.
     pub link: Hsla,
     /// The solid control: the send button, the primary choice.
@@ -89,10 +98,13 @@ pub fn night() -> Palette {
         ink_muted: hex(0xA39E92),
         ink_body: hex(0xB9B4A9),
         vermilion: hex(0xE0704F),
+        live: hex(0x5B8DD6),
+        wait: hex(0xE0A03C),
+        danger: hex(0xE5544B),
+        pass: hex(0x57A06A),
+        rest: hex(0x8B8E94),
         seal: hex(0xB5432A),
         seal_text: hex(0xF6EFE4),
-        added: hex(0xA9C4E8),
-        removed: hex(0xE59A86),
         link: hex(0xA9C4E8),
         solid: hex(0xECE7DC),
         solid_text: hex(0x1A1917),
@@ -117,10 +129,13 @@ pub fn day() -> Palette {
         ink_muted: hex(0xA39E92),
         ink_body: hex(0xB9B4A9),
         vermilion: hex(0xB5432A),
+        live: hex(0x2F5FA8),
+        wait: hex(0xA9741A),
+        danger: hex(0xB5432A),
+        pass: hex(0x3F7A50),
+        rest: hex(0x8A857A),
         seal: hex(0xB5432A),
         seal_text: hex(0xF3F0E8),
-        added: hex(0xA9C4E8),
-        removed: hex(0xE59A86),
         link: hex(0x2F4A6B),
         solid: hex(0x1D1C1A),
         solid_text: hex(0xF3F0E8),
@@ -175,13 +190,13 @@ const THEMES: &str = r##"{
         "link": "#A9C4E8",
         "link.hover": "#ECE7DC",
         "link.active": "#ECE7DC",
-        "danger.background": "#E0704F",
+        "danger.background": "#E5544B",
         "danger.foreground": "#1A1917",
-        "warning.background": "#E0704F",
+        "warning.background": "#E0A03C",
         "warning.foreground": "#1A1917",
-        "success.background": "#A9C4E8",
+        "success.background": "#57A06A",
         "success.foreground": "#1A1917",
-        "info.background": "#A9C4E8",
+        "info.background": "#5B8DD6",
         "info.foreground": "#1A1917",
         "list.background": "#23211E",
         "list.hover.background": "#2A2824",
@@ -205,10 +220,10 @@ const THEMES: &str = r##"{
         "title_bar.border": "#2C2A26",
         "tab_bar.background": "#1A1917",
         "overlay": "#0E0D0CB3",
-        "base.blue": "#A9C4E8",
-        "base.green": "#A9C4E8",
-        "base.red": "#E0704F",
-        "base.yellow": "#E0704F"
+        "base.blue": "#5B8DD6",
+        "base.green": "#57A06A",
+        "base.red": "#E5544B",
+        "base.yellow": "#E0A03C"
       }
     },
     {
@@ -245,11 +260,11 @@ const THEMES: &str = r##"{
         "link.active": "#1D1C1A",
         "danger.background": "#B5432A",
         "danger.foreground": "#F3F0E8",
-        "warning.background": "#B5432A",
+        "warning.background": "#A9741A",
         "warning.foreground": "#F3F0E8",
-        "success.background": "#2F4A6B",
+        "success.background": "#3F7A50",
         "success.foreground": "#F3F0E8",
-        "info.background": "#2F4A6B",
+        "info.background": "#2F5FA8",
         "info.foreground": "#F3F0E8",
         "list.background": "#F3F0E8",
         "list.hover.background": "#EAE5DA",
@@ -273,10 +288,10 @@ const THEMES: &str = r##"{
         "title_bar.border": "#E2DDD1",
         "tab_bar.background": "#F3F0E8",
         "overlay": "#1D1C1A66",
-        "base.blue": "#2F4A6B",
-        "base.green": "#2F4A6B",
+        "base.blue": "#2F5FA8",
+        "base.green": "#3F7A50",
         "base.red": "#B5432A",
-        "base.yellow": "#B5432A"
+        "base.yellow": "#A9741A"
       }
     }
   ]

@@ -88,12 +88,12 @@ struct PopRow {
 
 impl ChatView {
     /// The posture, inside the pill on the left: one dot and its word.
-    /// Click opens the mode menu; full access reads in vermilion.
+    /// Click opens the mode menu; full access reads in red.
     pub(super) fn render_pill_posture(&self, cx: &Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
         let full = self.mode == PermissionMode::FullAccess;
         let tip = mode_tooltip(self.mode);
-        let color = if full { pal.vermilion } else { pal.text_muted };
+        let color = if full { pal.danger } else { pal.text_muted };
         h_flex()
             .id("mode-chip")
             .relative()
@@ -119,7 +119,7 @@ impl ChatView {
 
     /// The pill's right side: this chat's memory, then the model with
     /// the room left to think drawn as a ring beside it. Once the room
-    /// runs tight the ring turns vermilion and the words say what is
+    /// runs tight the ring turns amber and the words say what is
     /// left. A click opens the model card.
     pub(super) fn render_pill_trailing(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
@@ -155,7 +155,7 @@ impl ChatView {
         let open = self.model_card;
         let words = self.model_words();
         let color = if tight.is_some() {
-            pal.vermilion
+            pal.wait
         } else if open {
             pal.text
         } else {
@@ -179,7 +179,7 @@ impl ChatView {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_model_card(cx)))
             .children(self.room_used().map(|used| {
                 let ring = if tight.is_some() {
-                    pal.vermilion
+                    pal.wait
                 } else {
                     pal.text
                 };
@@ -290,7 +290,7 @@ impl ChatView {
         let room = self.room_used().map(|used| {
             let left = 100 - (used * 100.).round() as u64;
             let tight = left <= ROOM_TIGHT;
-            let fill = if tight { pal.vermilion } else { pal.text };
+            let fill = if tight { pal.wait } else { pal.text };
             v_flex()
                 .id("model-card-room")
                 .test_support()
@@ -303,7 +303,7 @@ impl ChatView {
                             div()
                                 .font_family(ink::SANS)
                                 .text_size(px(12.))
-                                .text_color(if tight { pal.vermilion } else { pal.text })
+                                .text_color(if tight { pal.wait } else { pal.text })
                                 .child(format!("{left}% left")),
                         )
                         .child(small(format!(" · {} used", human_tokens(self.context_used)))),

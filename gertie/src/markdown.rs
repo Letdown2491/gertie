@@ -945,7 +945,7 @@ fn paragraph_with_footnotes(text: &str, notes: Footnotes, runs: &Runs, cx: &App)
             range.clone(),
             HighlightStyle {
                 color: Some(if marker.live {
-                    pal.vermilion
+                    pal.live
                 } else {
                     pal.text_muted
                 }),

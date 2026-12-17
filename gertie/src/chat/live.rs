@@ -384,7 +384,7 @@ impl ChatView {
             .gap_2()
             .items_center()
             .child(super::panes::pulsing(
-                div().size(px(8.)).rounded_full().bg(pal.vermilion),
+                div().size(px(8.)).rounded_full().bg(pal.live),
                 SharedString::from("work-now-dot"),
                 1400,
             ))
@@ -533,7 +533,7 @@ impl ChatView {
                             .flex_shrink_0()
                             .rounded(px(17.))
                             .border_2()
-                            .border_color(pal.vermilion)
+                            .border_color(pal.live)
                             .child(card)
                             .into_any_element()
                     } else {
@@ -664,10 +664,10 @@ impl ChatView {
             Ending::Writing => ("writing…".to_string(), pal.ink_muted),
             Ending::Next => ("next".to_string(), pal.ink_muted),
             Ending::Running => ("…".to_string(), pal.ink_muted),
-            Ending::Waiting => ("waiting on you".to_string(), pal.vermilion),
+            Ending::Waiting => ("waiting on you".to_string(), pal.wait),
             Ending::Done(summary) if summary.is_empty() => ("✓".to_string(), pal.ink_muted),
             Ending::Done(summary) => (format!("✓ {summary}"), pal.ink_muted),
-            Ending::Failed(summary) => (format!("✗ {summary}"), pal.vermilion),
+            Ending::Failed(summary) => (format!("✗ {summary}"), pal.danger),
         };
         let mut row = h_flex()
             .id(SharedString::from(format!("live-{}", line.key)))

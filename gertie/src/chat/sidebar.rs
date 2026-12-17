@@ -127,7 +127,7 @@ impl ChatView {
                             .border_2()
                             .border_color(pal.rail)
                             .bg(if state == Live::NeedsYou {
-                                pal.vermilion
+                                pal.wait
                             } else {
                                 pal.text_muted
                             }),
@@ -323,7 +323,7 @@ impl ChatView {
                     .rounded_full()
                     .map(|dot| {
                         if needs_you {
-                            dot.bg(pal.vermilion)
+                            dot.bg(pal.wait)
                         } else if running {
                             dot.border_1().border_color(pal.text)
                         } else if unseen {
@@ -499,7 +499,7 @@ impl ChatView {
                 div()
                     .font_family(crate::ink::SANS)
                     .text_size(px(11.))
-                    .text_color(pal.vermilion)
+                    .text_color(pal.wait)
                     .child(if ask.is_question() {
                         who
                     } else {
@@ -572,7 +572,7 @@ impl ChatView {
             .mb_1p5()
             .pl_2p5()
             .border_l_2()
-            .border_color(pal.vermilion)
+            .border_color(pal.wait)
             .child(body)
             .into_any_element()
     }

@@ -134,7 +134,7 @@ impl ChatView {
                 .w_full()
                 .pl_3()
                 .border_l_2()
-                .border_color(pal.vermilion)
+                .border_color(pal.live)
                 .child(inner)
                 .into_any_element()
         } else {

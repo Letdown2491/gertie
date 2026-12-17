@@ -82,7 +82,7 @@ pub struct SeamState {
     pub mood: Mood,
     /// The ring's fill, 0 to 1.
     pub fill: f32,
-    /// The vermilion head on the ring: the turn is live.
+    /// The blue head on the ring: the turn is live.
     pub live: bool,
     pub verb: &'static str,
     pub detail: String,
@@ -114,7 +114,7 @@ pub(crate) struct WorkView {
     pub running: bool,
 }
 
-/// A numbered mark: outlined when done, filled vermilion while live.
+/// A numbered mark: outlined when done, filled blue while live.
 pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div {
     let text = if on_ink { pal.ink_text } else { pal.text };
     let base = div()
@@ -135,14 +135,14 @@ pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div
     }
 }
 
-/// The +/- density bar: blue blocks added, vermilion-light removed.
+/// The +/- density bar: blue blocks added, red blocks removed.
 pub(crate) fn density_bar(adds: usize, removes: usize, pal: Palette) -> Div {
     let (add_blocks, remove_blocks) = shape::density(adds, removes);
     let block = |color: Hsla| div().w(px(4.)).h(px(12.)).bg(color);
     h_flex()
         .gap(px(2.))
-        .children((0..add_blocks).map(move |_| block(pal.added)))
-        .children((0..remove_blocks).map(move |_| block(pal.removed)))
+        .children((0..add_blocks).map(move |_| block(pal.live)))
+        .children((0..remove_blocks).map(move |_| block(pal.danger)))
 }
 
 /// Whether a tool result reads as a failure: the cards' own rule.
@@ -759,7 +759,7 @@ impl ChatView {
         self.shape_of(start, end).number_at(index)
     }
 
-    /// The words side of an approval: one vermilion line pointing at
+    /// The words side of an approval: one amber line pointing at
     /// the card on the work side, where its diff and buttons are.
     pub(crate) fn render_waiting_pointer(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
@@ -778,7 +778,7 @@ impl ChatView {
                 div()
                     .font_family(ink::SERIF)
                     .text_size(px(16.))
-                    .text_color(pal.vermilion)
+                    .text_color(pal.wait)
                     .child(format!("Gertie {what}. Your OK is on the work side.")),
             )
             .into_any_element()
@@ -883,7 +883,7 @@ impl ChatView {
                                             div()
                                                 .font_family(ink::SANS)
                                                 .text_size(px(12.))
-                                                .text_color(pal.vermilion)
+                                                .text_color(pal.wait)
                                                 .child("A file it cites changed. Still true?"),
                                         )
                                         .child(
@@ -974,7 +974,7 @@ impl ChatView {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(if pending { pal.seal } else { pal.text_muted })
-                    .text_color(if pending { pal.vermilion } else { pal.text_muted })
+                    .text_color(if pending { pal.wait } else { pal.text_muted })
                     .font_family(ink::SERIF)
                     .text_size(px(12.))
                     .flex()
@@ -1517,7 +1517,7 @@ impl ChatView {
                             .top(px(y - 5.5))
                             .size(px(11.))
                             .rounded_full()
-                            .bg(pal.vermilion);
+                            .bg(pal.live);
                         // Waiting on you pulses faster: it is asking.
                         let period = if seam.mood == Mood::Concerned {
                             900
@@ -1546,12 +1546,12 @@ impl ChatView {
             .rounded_full()
             .bg(pal.disc)
             .border_1()
-            .border_color(if asking { pal.vermilion } else { pal.line })
+            .border_color(if asking { pal.wait } else { pal.line })
             .child(
                 div()
                     .font_family(ink::SERIF)
                     .text_size(px(13.5))
-                    .text_color(if asking { pal.vermilion } else { pal.text })
+                    .text_color(if asking { pal.wait } else { pal.text })
                     .child(seam.verb),
             )
             .when(!seam.detail.is_empty(), |label| {
@@ -1988,7 +1988,7 @@ impl ChatView {
         };
 
         // Cards waiting on the human (#101): drawn whole, their diff and
-        // buttons edged in vermilion, each in its own line's place.
+        // buttons edged in amber, each in its own line's place.
         // Asks and memory proposals are answered in the words.
         let mut cards: Vec<AnyElement> = Vec::new();
         let mut card_indices: Vec<usize> = Vec::new();
@@ -2016,7 +2016,7 @@ impl ChatView {
                     .p_4()
                     .rounded(px(14.))
                     .border_1()
-                    .border_color(pal.vermilion)
+                    .border_color(pal.wait)
                     .bg(pal.ink_raised)
                     .child(
                         h_flex()
@@ -2027,7 +2027,7 @@ impl ChatView {
                                 div()
                                     .font_family(ink::SANS)
                                     .text_size(px(12.5))
-                                    .text_color(pal.vermilion)
+                                    .text_color(pal.wait)
                                     .child("waiting on you"),
                             ),
                     )
@@ -2214,7 +2214,7 @@ impl ChatView {
                     div()
                         .font_family(ink::SANS)
                         .text_size(px(12.))
-                        .text_color(pal.vermilion)
+                        .text_color(pal.danger)
                         .child("did not apply"),
                 )
             })
@@ -2225,7 +2225,7 @@ impl ChatView {
                         .cursor_pointer()
                         .font_family(ink::SANS)
                         .text_size(px(12.5))
-                        .text_color(pal.added)
+                        .text_color(pal.live)
                         .hover(|style| style.text_color(pal.ink_text))
                         .child(if open { "hide" } else { "see the change" })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2255,7 +2255,7 @@ impl ChatView {
                         .rounded_full()
                         .left(relative(from.clamp(0., 0.99)))
                         .w(relative((to - from).max(0.012)))
-                        .bg(pal.added)
+                        .bg(pal.live)
                 }))
         });
         let diffs = patches;
@@ -2393,7 +2393,7 @@ impl ChatView {
         match status {
             ToolStatus::Pending(_) => Some(
                 base(div())
-                    .text_color(pal.vermilion)
+                    .text_color(pal.wait)
                     .child(word("worth remembering, in the words"))
                     .into_any_element(),
             ),
@@ -2401,7 +2401,7 @@ impl ChatView {
                 base(div())
                     .id("work-learned")
                     .cursor_pointer()
-                    .text_color(pal.added)
+                    .text_color(pal.pass)
                     .hover(|style| style.text_color(pal.ink_text))
                     .child(format!("{} · review", word("learned")))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2460,7 +2460,7 @@ impl ChatView {
             .unwrap_or_default();
         let edge = match (&verdict, running) {
             (_, true) => pal.seal.opacity(0.7),
-            (Some((true, _)), _) => pal.vermilion.opacity(0.6),
+            (Some((true, _)), _) => pal.danger.opacity(0.6),
             _ => pal.ink_line,
         };
         v_flex()
@@ -2511,7 +2511,7 @@ impl ChatView {
                             (_, false, _) => "done".to_string(),
                             (_, true, _) => "failed".to_string(),
                         };
-                        let color = if failed { pal.vermilion } else { pal.added };
+                        let color = if failed { pal.danger } else { pal.pass };
                         row.child(
                             h_flex()
                                 .gap_1p5()
@@ -2627,7 +2627,7 @@ impl ChatView {
             );
         }
         let now = if self.streaming {
-            pal.vermilion
+            pal.live
         } else {
             pal.ink_text
         };
@@ -2742,7 +2742,7 @@ impl ChatView {
                 let points = self.checkpoint_points();
                 let shown = points[points.len().saturating_sub(8)..].to_vec();
                 let now = if self.streaming {
-                    pal.vermilion
+                    pal.live
                 } else {
                     pal.ink_text
                 };
