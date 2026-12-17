@@ -1223,6 +1223,93 @@ impl ChatView {
         (sentence, changed, read)
     }
 
+    /// The work header's two lines (#redesign frames B, K): the counts
+    /// of what the turn did, then the check's verdict with any failed
+    /// command. Falls back to the prose sentence when nothing numbered.
+    fn work_headline(&self, view: &WorkView, pal: Palette) -> (String, Option<AnyElement>) {
+        let (sentence, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
+        let steps = view.shape.work().count();
+        let headline = if steps == 0 && changed == 0 {
+            sentence
+        } else {
+            let step_word = if steps == 1 { "step" } else { "steps" };
+            let file_word = if changed == 1 {
+                "file changed"
+            } else {
+                "files changed"
+            };
+            format!("{steps} {step_word}, {changed} {file_word}")
+        };
+        let mut parts: Vec<AnyElement> = Vec::new();
+        let quiet = |text: String| {
+            div()
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .text_color(pal.ink_muted)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(passed) = self.check_verdict(&view.shape) {
+            let (word, color) = if passed {
+                ("passed", pal.pass)
+            } else {
+                ("failed", pal.danger)
+            };
+            parts.push(
+                h_flex()
+                    .gap_1()
+                    .items_baseline()
+                    .child(quiet("check".into()))
+                    .child(
+                        div()
+                            .font_family(ink::SANS)
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(word),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let failed = self.failed_commands(view.start, view.end);
+        if failed > 0 {
+            let word = if failed == 1 {
+                "1 command failed".to_string()
+            } else {
+                format!("{failed} commands failed")
+            };
+            parts.push(quiet(word));
+        }
+        let status = (!parts.is_empty()).then(|| {
+            let mut row = h_flex().gap_2().items_baseline();
+            for (at, part) in parts.into_iter().enumerate() {
+                if at > 0 {
+                    row = row.child(quiet("·".into()));
+                }
+                row = row.child(part);
+            }
+            row.into_any_element()
+        });
+        (headline, status)
+    }
+
+    /// How many commands in the span finished with a failed result.
+    fn failed_commands(&self, start: usize, end: usize) -> usize {
+        self.turns[start..end]
+            .iter()
+            .filter(|turn| match turn {
+                Turn::Tool {
+                    call,
+                    status: ToolStatus::Done(result),
+                    ..
+                } => {
+                    matches!(self.kind_of_call(call), Kind::Check | Kind::Run)
+                        && result_failed(result)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
     /// The sidebar's width, the rail or the full list.
     fn sidebar_width(&self) -> f32 {
         if self.sidebar_collapsed {
@@ -1888,33 +1975,20 @@ impl ChatView {
         let pal = ink::palette(cx);
         let (sentence, changed, read) = self.turn_summary(view.start, view.end, &view.shape);
         let slim_sentence = sentence.clone();
-        let header_line = if view.running {
-            div()
-                .font_family(ink::SERIF)
-                .text_size(px(16.))
-                .text_color(pal.ink_muted)
-                .child("the work")
-                .into_any_element()
-        } else {
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .font_family(ink::SERIF)
-                        .text_size(px(14.))
-                        .text_color(pal.ink_muted)
-                        .child("what this turn left behind"),
-                )
-                .child(
-                    div()
-                        .font_family(ink::SERIF)
-                        .text_size(px(19.))
-                        .line_height(relative(1.35))
-                        .text_color(pal.ink_text)
-                        .child(sentence),
-                )
-                .into_any_element()
-        };
+        // The header states the work in counts, not prose (#redesign
+        // frame B/K): "4 steps, 2 files changed" over the check line.
+        let (headline, head_status) = self.work_headline(&view, pal);
+        let header_line = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(ink::SERIF)
+                    .text_size(px(15.))
+                    .text_color(pal.ink_text)
+                    .child(headline),
+            )
+            .when_some(head_status, |col, status| col.child(status))
+            .into_any_element();
         let counts = format!("{} changed · {} read", changed, read);
         let learned = self.learned_line(view.start, view.end, pal, cx);
         let header = if self.header_slim {
@@ -2696,6 +2770,15 @@ impl ChatView {
             Turn::Tool { call, .. } => self.kind_of_call(call).numbered(),
             _ => false,
         });
+        // The strip's words (#redesign frame A): "the work", with what
+        // the last turn did under it, not the old "last / work".
+        let strip_meta = self.work_view().map(|view| {
+            let steps = view.shape.work().count();
+            let (_, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
+            let step_word = if steps == 1 { "step" } else { "steps" };
+            let file_word = if changed == 1 { "file" } else { "files" };
+            format!("{steps} {step_word} · {changed} {file_word}")
+        });
         v_flex()
             .id("work-strip")
             .test_support()
@@ -2707,13 +2790,24 @@ impl ChatView {
             .pt(px(self.header_height() - 10.))
             .gap_3()
             .child(
-                div()
+                v_flex()
+                    .items_center()
                     .font_family(ink::SERIF)
                     .text_size(px(12.5))
                     .text_color(pal.ink_muted)
                     .text_center()
-                    .child(if has_work { "last" } else { "no" })
-                    .child(div().child("work")),
+                    .child("the")
+                    .child("work")
+                    .when_some(strip_meta.filter(|_| has_work), |col, meta| {
+                        col.child(
+                            div()
+                                .mt_1()
+                                .font_family(ink::SANS)
+                                .text_size(px(10.))
+                                .text_color(pal.ink_muted.opacity(0.8))
+                                .child(meta),
+                        )
+                    }),
             )
             .when(has_work || self.work_open, |strip| {
                 strip.child(
