@@ -3,6 +3,7 @@
 
 pub mod aux;
 pub mod composer;
+mod first_run;
 pub mod live;
 pub mod memory_panel;
 pub mod panes;
@@ -444,6 +445,11 @@ const MENTION_LISTING_FRESH: std::time::Duration = std::time::Duration::from_sec
 /// A turn's files changed and read, with the span end and finished
 /// call count they were folded at: `((end, done), (changed, read))`.
 type TouchCounts = ((usize, usize), (usize, usize));
+
+/// A run of steps' counts, with the run's end and finished call count
+/// they were taken at.
+type RunCounts = ((usize, usize), live::StepCounts);
+
 pub struct ChatView {
     store: Arc<SessionStore>,
     provider: Option<Arc<AnyProvider>>,
@@ -787,6 +793,8 @@ pub struct ChatView {
     /// The composer has wrapped: the text on its own full-width row,
     /// the controls under it, until the text fits the slim row again.
     composer_stacked: bool,
+    /// The words are too narrow for the slim row, whatever is typed.
+    words_tight: bool,
     /// The text's width in the slim row, the measure for going back.
     composer_inline_width: gpui_kit::Pixels,
     /// A memory being edited in the popover, and its field.
@@ -900,6 +908,9 @@ pub struct ChatView {
     /// span's end and finished calls it was folded at: the fold reads
     /// every result and checks every path on disk, once per change.
     touch_counts: std::cell::RefCell<std::collections::HashMap<usize, TouchCounts>>,
+    /// Each run of steps' counts for the words' line, by its first row,
+    /// with the run's end and finished calls they were taken at.
+    step_counts: std::cell::RefCell<std::collections::HashMap<usize, RunCounts>>,
     /// The rail's open popover: which project (None: Other) and the
     /// height it opened at.
     rail_popover: Option<(Option<i64>, f32)>,
@@ -911,8 +922,26 @@ pub struct ChatView {
     pub(crate) scroll_to_checkpoint: Option<usize>,
     /// What a clicked mark lit, and when.
     flash: Option<(crate::chat::panes::Flash, std::time::Instant)>,
-    /// The folded work side, opened by hand from its strip.
+    /// The setup the empty chat does when no endpoint exists.
+    first_run: first_run::FirstRun,
+    /// Whether the memory panel shows the entries that need nothing:
+    /// `None` until clicked, when they fold behind any that do.
+    memory_show_kept: Option<bool>,
+    /// The work side, opened by hand. Folded is the resting state: the
+    /// words get the room until someone asks for the log.
     work_open: bool,
+    /// Whether the open work side shares the window with the words (the
+    /// last frame's layout), rather than being folded or laid over them.
+    pub(crate) work_split: bool,
+    /// The work side last opened over the words: a new turn folds that,
+    /// and leaves a side-by-side one as the reader set it.
+    work_over_words: bool,
+    /// A card asked for an OK this turn, which opened the work side. It
+    /// stays until the turn ends, so a run of approvals doesn't swing
+    /// the panes open and shut.
+    work_held: bool,
+    /// Whether a card was waiting on the last frame.
+    work_asked: bool,
     /// Where each edit sits in its file, memoized by row (#54).
     change_spans: std::cell::RefCell<std::collections::HashMap<usize, Vec<(f32, f32)>>>,
     /// The work pane's own scroll.
@@ -1319,6 +1348,7 @@ impl ChatView {
             steer_rows: Default::default(),
             model_card_closed: None,
             composer_stacked: false,
+            words_tight: false,
             composer_inline_width: px(0.),
             memory_edit: None,
             settings_panel,
@@ -1364,7 +1394,14 @@ impl ChatView {
             done_summaries: Default::default(),
             step_labels: Default::default(),
             touch_counts: Default::default(),
+            step_counts: Default::default(),
+            first_run: Default::default(),
+            memory_show_kept: None,
             work_open: false,
+            work_split: false,
+            work_over_words: false,
+            work_held: false,
+            work_asked: false,
             scroll_to_call: None,
             scroll_to_checkpoint: None,
             flash: None,
@@ -1713,8 +1750,8 @@ impl ChatView {
 
     /// The empty state's headline, for tests.
     pub fn empty_state_headline_for_test(&self) -> &'static str {
-        if self.endpoint_label.starts_with("no endpoint configured") {
-            "Ready to run, once an endpoint exists."
+        if self.no_endpoint() {
+            first_run::FIRST_RUN_HEADLINE
         } else {
             "Ready."
         }
@@ -2135,6 +2172,7 @@ impl ChatView {
         self.done_summaries.borrow_mut().clear();
         self.step_labels.borrow_mut().clear();
         self.touch_counts.borrow_mut().clear();
+        self.step_counts.borrow_mut().clear();
     }
 
     fn sync_list(&mut self, cx: &mut Context<Self>) {
@@ -2594,7 +2632,7 @@ impl ChatView {
                 .collect();
             let mut hits: Vec<_> = self
                 .store
-                .search(query, 20)
+                .search(query, PALETTE_HITS)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|hit| {
@@ -2902,13 +2940,13 @@ impl ChatView {
         self.turn_diff_list.reset(rows.len());
         let paint = std::rc::Rc::new(rows);
         // The header's counts (#redesign frame L): "2 files · +34 −12".
-        let (adds, removes) = panel.files.iter().fold(
-            (0usize, 0usize),
-            |(adds, removes), file| match &file.diff {
+        let (adds, removes) = panel
+            .files
+            .iter()
+            .fold((0usize, 0usize), |(adds, removes), file| match &file.diff {
                 FileDiff::Text(patch) => (adds + patch.adds, removes + patch.removes),
                 FileDiff::Binary { .. } => (adds, removes),
-            },
-        );
+            });
         let file_word = if panel.files.len() == 1 {
             "file"
         } else {
@@ -3297,6 +3335,10 @@ impl ChatView {
         self.panel = Panel::Memory;
         self.refresh_memory_rows();
         cx.notify();
+    }
+
+    pub fn open_memory_panel_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_memory_panel(cx);
     }
 
     fn toggle_memory(&mut self, cx: &mut Context<Self>) {
@@ -6452,25 +6494,17 @@ impl ChatView {
         }
     }
 
-    /// The empty transcript's center. Three honest variants, quiet
-    /// to loud: a configured endpoint gets the two-line "Ready." state;
-    /// a fresh install (no chats ever, this is the sidebar's test)
-    /// gets the one-minute tour with its two actions; a missing
-    /// endpoint says plainly what's missing and offers the fix. No
-    /// wizard: three lines, two buttons, done.
+    /// The empty transcript's center. A missing endpoint gets the setup
+    /// itself (see `first_run`); otherwise the two-line "Ready." state,
+    /// with one more line for a fresh install (no chats ever).
     fn render_empty_state(&self, cx: &Context<Self>) -> AnyElement {
-        let no_endpoint = self.endpoint_label.starts_with("no endpoint configured");
-        let fresh = self.sessions.is_empty();
-        let headline: &str = if no_endpoint {
-            "Ready to run, once an endpoint exists."
-        } else {
-            "Ready."
-        };
-        let subline: &str = if no_endpoint {
-            "Gertie runs local and API models; add one endpoint and it works."
-        } else {
-            "Ask, paste, or point me at a file."
-        };
+        if self.no_endpoint() {
+            return self.render_first_run(cx);
+        }
+        // A config that does not load has no endpoint either: say that,
+        // with what is wrong, rather than "Ready.".
+        let broken = self.endpoint_label.strip_prefix("config error, ");
+        let fresh = self.sessions.is_empty() && broken.is_none();
         v_flex()
             .items_center()
             .gap_1()
@@ -6478,25 +6512,23 @@ impl ChatView {
                 div()
                     .text_size(px(14.))
                     .text_color(cx.theme().foreground)
-                    .child(headline),
+                    .child(match broken {
+                        Some(_) => "The config file does not load.",
+                        None => "Ready.",
+                    }),
             )
             .child(
                 div()
+                    .max_w(px(540.))
+                    .text_center()
                     .text_size(px(12.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(subline),
+                    .child(match broken {
+                        Some(error) => error.to_string(),
+                        None => "Ask, paste, or point me at a file.".to_string(),
+                    }),
             )
-            .when(no_endpoint, |state| {
-                state.child(
-                    Button::new("empty-state-configure")
-                        .label("Add an endpoint")
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_settings(window, cx)
-                        })),
-                )
-            })
-            .when(fresh && !no_endpoint, |state| {
+            .when(fresh, |state| {
                 state.child(
                     div()
                         .text_size(px(11.5))
@@ -6609,6 +6641,19 @@ impl ChatView {
                                         crate::palette::command_items(&self.palette_commands)
                                     })
                                     .filterable(false)
+                                    .max_h(px(420.))
+                                    .footer({
+                                        let commands = self.palette_query.starts_with('>');
+                                        let count = if commands {
+                                            self.palette_commands.len()
+                                        } else {
+                                            self.palette_projects.len() + self.palette_hits.len()
+                                        };
+                                        let capped = self.palette_hits.len() == PALETTE_HITS;
+                                        move |_, _, cx| {
+                                            crate::palette::footer(commands, count, capped, cx)
+                                        }
+                                    })
                                     .placeholder("Search your history, > for commands…")
                                     .empty(|_, _, cx| {
                                         div()
@@ -6638,6 +6683,9 @@ impl ChatView {
             .into_any_element()
     }
 }
+
+/// How many history hits the palette shows: a page a person can scan.
+const PALETTE_HITS: usize = 20;
 
 /// Which right-column panel is open, if any: settings alone now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7015,12 +7063,13 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_header_slim();
+        self.prepare_first_run(window, cx);
         // Owned copy: the overlay below reads it after the mutable
         // cx borrows begin.
         let theme = cx.theme().clone();
-        // The two panes (#54): the work side shows the running turn,
-        // or the latest turn that did work; a narrow window folds it to
-        // its strip unless opened by hand.
+        // The two panes: the words take the room and the work rests as
+        // a strip, until someone opens it. It shows the running turn,
+        // or the latest turn that did work.
         let work = self.work_view();
         // A card waiting on the human always shows: its diff and its
         // buttons are the decision, a narrow window never hides them.
@@ -7028,11 +7077,24 @@ impl Render for ChatView {
             matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
                 if call.name != "ask_user")
         });
-        let work_shown = work.is_some() && (!self.narrow(window) || self.work_open || pending);
+        let narrow = self.narrow(window);
+        // The memory panel takes the work side's place, unless a card
+        // just asked: the question comes first.
+        let asks = self.streaming && pending;
+        if asks && !self.work_asked && self.panel == Panel::Memory {
+            self.panel = Panel::None;
+        }
+        self.work_asked = asks;
+        self.work_held = self.streaming && (pending || self.work_held);
+        let held = pending || (self.work_held && !narrow);
+        let work_shown = work.is_some() && (self.work_open || held) && self.panel != Panel::Memory;
         // Under the fold width the work side never splits the window:
         // it opens over the words, beside its strip (#54).
-        let overlay = work_shown && self.narrow(window);
+        let overlay = work_shown && narrow;
+        self.work_split = work_shown && !overlay;
+        self.work_over_words = overlay;
         let words_width = self.words_width(window, work_shown && !overlay);
+        self.words_tight = self.words_are_tight(window, words_width);
         let (work_side, work_overlay) = match work.filter(|_| work_shown) {
             Some(view) if overlay => {
                 let width = self.overlay_width(window);
@@ -7047,6 +7109,8 @@ impl Render for ChatView {
                             .right(px(crate::chat::panes::STRIP_WIDTH))
                             .w(px(width))
                             .shadow_lg()
+                            // Clicks stay here, off the words under it.
+                            .occlude()
                             .flex()
                             .child(pane),
                     ),
@@ -7821,10 +7885,12 @@ impl Render for ChatView {
                     .relative()
                     .child(work_side)
                     .children(work_overlay)
-                    .child(seam)
                     .when(self.panel == Panel::Memory, |row| {
                         row.child(self.render_memory_panel(cx))
-                    }),
+                    })
+                    // After the panel: the label can reach past the
+                    // strip, and is never cut by its edge.
+                    .child(seam),
             )
             // The palette floats over everything, last child so it
             // paints on top.
@@ -7888,9 +7954,9 @@ impl Render for ChatView {
     }
 }
 
-const NO_ENDPOINT_NOTICE: &str = "No endpoint configured, none is built in. Add one in the \
-    settings panel (type `/settings` in the composer): any OpenAI-compatible URL, the model id it \
-    serves, and the env var holding your key. `gertie doctor` checks the setup.";
+const NO_ENDPOINT_NOTICE: &str = "Gertie needs a model first. Start a new chat and pick a \
+    provider there, or add any OpenAI-compatible or Anthropic endpoint under Settings, Endpoints \
+    (type `/settings`). `gertie doctor` checks the setup.";
 
 /// A stored row as a transcript turn: tool rows render as finished
 /// cards, everything else as its role's bubble. The one mapping both

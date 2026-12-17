@@ -395,6 +395,18 @@ impl SettingsSection {
             SettingsSection::Nostr => "Nostr",
         }
     }
+
+    /// The line under the name: what the section holds, so the nav
+    /// reads without opening each.
+    fn sub(self) -> Option<&'static str> {
+        match self {
+            SettingsSection::Chat => Some("look, mode, settle, the check"),
+            SettingsSection::Endpoints => Some("models and keys"),
+            SettingsSection::Memory => Some("remember, web search"),
+            SettingsSection::Tools => Some("sandbox, budgets, MCP"),
+            SettingsSection::Nostr => None,
+        }
+    }
 }
 
 impl SettingsPanelView {
@@ -912,6 +924,29 @@ impl SettingsPanelView {
         self.autosave(cx);
     }
 
+    /// Adds an endpoint and makes it the default (the first run's own
+    /// setup), through the same save as the form. An error leaves the
+    /// list as it was.
+    pub fn add_endpoint(
+        &mut self,
+        endpoint: &EndpointConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let before = (self.endpoints.clone(), self.default_endpoint.clone());
+        self.endpoints.retain(|draft| draft.name != endpoint.name);
+        self.endpoints.push(EndpointDraft::from_config(endpoint));
+        self.default_endpoint = Some(endpoint.name.clone());
+        self.status = None;
+        self.autosave(cx);
+        match self.status.take_if(|(_, is_error)| *is_error) {
+            Some((error, _)) => {
+                (self.endpoints, self.default_endpoint) = before;
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
+
     fn remove_endpoint(&mut self, index: usize, cx: &mut Context<Self>) {
         let removed = self.endpoints.remove(index);
         if self.default_endpoint.as_deref() == Some(removed.name.as_str()) {
@@ -1276,19 +1311,38 @@ fn endpoint_row(
         Some(false) => "no key",
         None => "unsaved",
     };
-    let window_note = match gertie_providers::WindowSource::of(&draft.to_config().resolve()) {
-        gertie_providers::WindowSource::Set(window) => format!(" · {} set", grouped(window)),
+    // The row says its state at a glance: a small chip carries the
+    // context window where one is known, and says when it is only the
+    // server's claim, which compaction does not run on.
+    let ctx_note = match gertie_providers::WindowSource::of(&draft.to_config().resolve()) {
+        gertie_providers::WindowSource::Set(window) => Some(format!("ctx {}", grouped(window))),
         gertie_providers::WindowSource::Detected(window) => {
-            format!(" · {} detected", grouped(window))
+            Some(format!("ctx {} detected", grouped(window)))
         }
         gertie_providers::WindowSource::Advertised(window) => {
-            format!(" · max {} (not used)", grouped(window))
+            Some(format!("max {} (not used)", grouped(window)))
         }
-        gertie_providers::WindowSource::Unknown => String::new(),
+        gertie_providers::WindowSource::Unknown => None,
+    };
+    let chip = |text: String, color: gpui_kit::Hsla| {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(4.))
+            .bg(color.opacity(0.12))
+            .text_size(px(10.))
+            .text_color(color)
+            .child(text)
+    };
+    let key_chip_color = match key_resolved {
+        Some(true) => crate::ink::palette(cx).pass,
+        _ => cx.theme().muted_foreground,
     };
     h_flex()
         .w_full()
         .gap_0p5()
+        .items_center()
         .child(
             div()
                 .id(SharedString::from(format!("endpoint-{index}")))
@@ -1309,7 +1363,8 @@ fn endpoint_row(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_form(Some(index), window, cx);
                 }))
-                // Name over model, left-aligned like every other list.
+                // Name over where it points: the address and the model,
+                // so two rows on one host read apart.
                 .child(
                     div()
                         .truncate()
@@ -1322,9 +1377,11 @@ fn endpoint_row(
                         .truncate()
                         .text_size(px(11.))
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} · {key_note}{window_note}", draft.model)),
+                        .child(format!("{} · {}", draft.base_url, draft.model)),
                 ),
         )
+        .child(chip(key_note.to_string(), key_chip_color))
+        .children(ctx_note.map(|note| chip(note, cx.theme().muted_foreground)))
         .child(
             Button::new(SharedString::from(format!("default-{index}")))
                 .icon(if is_default {
@@ -1472,7 +1529,7 @@ impl Render for SettingsPanelView {
         // instead of eight cards in a strip.
         let nav = v_flex()
             .id("settings-nav")
-            .w(px(150.))
+            .w(px(184.))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
@@ -1499,26 +1556,36 @@ impl Render for SettingsPanelView {
                 ]
                 .map(|id| {
                     let active = section == id;
-                    div()
+                    v_flex()
                         .id(SharedString::from(format!("nav-{}", id.name())))
                         .test_support()
                         .px_2()
                         .py_1()
+                        .gap_0p5()
                         .rounded(px(6.))
-                        .text_size(px(12.5))
                         .cursor_pointer()
-                        .text_color(if active {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
                         .when(active, |row| row.bg(theme.foreground.opacity(0.09)))
                         .hover(|row| row.bg(theme.foreground.opacity(0.06)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.section = id;
                             cx.notify();
                         }))
-                        .child(id.label())
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(if active {
+                                    theme.foreground
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(id.label()),
+                        )
+                        .children(id.sub().map(|sub| {
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted_foreground)
+                                .child(sub)
+                        }))
                 }),
             );
 
@@ -1716,12 +1783,17 @@ impl Render for SettingsPanelView {
                     .child(
                         h_flex()
                             .gap_1()
+                            .items_center()
+                            .child(div().flex_1().text_size(px(12.5)).child("Theme"))
                             .children([ThemeMode::Dark, ThemeMode::Light].map(|mode| {
                                 let button = Button::new(SharedString::from(format!(
                                     "theme-{mode}",
                                     mode = mode.name()
                                 )))
-                                .label(mode.name())
+                                .label(match mode {
+                                    ThemeMode::Dark => "Dark",
+                                    ThemeMode::Light => "Light",
+                                })
                                 .small();
                                 let button = if current == mode {
                                     button.primary()
@@ -1734,8 +1806,17 @@ impl Render for SettingsPanelView {
                             })),
                     )
                     .child(
+                        h_flex()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_size(px(12.5)).child("Motion"))
+                                    .child(section_note("Pulses and settling animations")),
+                            )
+                            .child(
                         Switch::new("motion-switch")
-                            .label("Motion")
                             .small()
                             .checked(!cx.reduce_motion())
                             .tooltip("The breathing ring, the blinking running mark, the pulsing ring head. Off keeps them still.")
@@ -1745,41 +1826,91 @@ impl Render for SettingsPanelView {
                                 window.refresh();
                                 cx.refresh_windows();
                             }),
+                            ),
                     )
                     .into_any_element(),
             );
             // New sessions' permission mode: the composer's chip
             // overrides per session; this seeds it.
             let modes = [
-                (gertie_core::PermissionMode::Supervised, "Supervised"),
-                (gertie_core::PermissionMode::AcceptEdits, "Accept edits"),
-                (gertie_core::PermissionMode::Auto, "Auto (sandboxed)"),
-                (gertie_core::PermissionMode::FullAccess, "Full access"),
+                (
+                    gertie_core::PermissionMode::Supervised,
+                    "Supervised",
+                    "Every edit and command asks first.",
+                ),
+                (
+                    gertie_core::PermissionMode::AcceptEdits,
+                    "Accept edits",
+                    "Edits run unasked; commands still ask.",
+                ),
+                (
+                    gertie_core::PermissionMode::Auto,
+                    "Auto (sandboxed)",
+                    "Edits and sandboxed commands run. With the sandbox off, commands ask.",
+                ),
+                (
+                    gertie_core::PermissionMode::FullAccess,
+                    "Full access",
+                    "Nothing asks.",
+                ),
             ];
             content.push(
                 settings_card("New sessions start in", cx)
                     .child(section_note(
-                        "The composer's mode chip overrides per conversation. Auto needs the sandbox on to run bash unasked; with it off, Auto asks like Accept edits.",
+                        "The composer's mode chip overrides per conversation.",
                     ))
-                    .child(
-                        h_flex().gap_1().flex_wrap().children(modes.map(|(mode, label)| {
-                            let button = Button::new(SharedString::from(format!(
+                    .children(modes.map(|(mode, label, meaning)| {
+                        let on = self.default_mode == mode;
+                        let full = mode == gertie_core::PermissionMode::FullAccess;
+                        let pal = crate::ink::palette(cx);
+                        h_flex()
+                            .id(SharedString::from(format!(
                                 "mode-{mode}",
                                 mode = mode.as_str()
                             )))
-                            .label(label)
-                            .small();
-                            let button = if self.default_mode == mode {
-                                button.primary()
-                            } else {
-                                button.ghost()
-                            };
-                            button.on_click(cx.listener(move |this, _, _, cx| {
+                            .test_support()
+                            .w_full()
+                            .px_1()
+                            .py_1()
+                            .gap_3()
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|row| row.bg(theme.foreground.opacity(0.06)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.default_mode = mode;
                                 this.autosave(cx);
                             }))
-                        })),
-                    )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(15.))
+                                    .rounded_full()
+                                    .map(|dot| {
+                                        if on {
+                                            dot.border_4().border_color(if full {
+                                                pal.danger
+                                            } else {
+                                                pal.live
+                                            })
+                                        } else {
+                                            dot.border_1().border_color(pal.control)
+                                        }
+                                    }),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .when(full, |name| name.text_color(pal.danger))
+                                            .child(label),
+                                    )
+                                    .child(section_note(meaning)),
+                            )
+                    }))
                     .into_any_element(),
             );
             // Auto-settle: the idle threshold, off by default.
@@ -1874,12 +2005,27 @@ impl Render for SettingsPanelView {
                     .children(form)
                     .when(self.form.is_none(), |col| {
                         col.child(
-                            Button::new("add-endpoint")
-                                .label("Add endpoint")
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_form(None, window, cx);
-                                })),
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("add-endpoint")
+                                        .label("Add endpoint")
+                                        .small()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_form(None, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("add-local-endpoint")
+                                        .label("Find local models")
+                                        .small()
+                                        .ghost()
+                                        .tooltip("Look for model servers on this computer (127.0.0.1 only, no keys sent)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_form(None, window, cx);
+                                            this.find_local_models(cx);
+                                        })),
+                                ),
                         )
                     })
                     .into_any_element(),
@@ -2186,7 +2332,7 @@ impl Render for SettingsPanelView {
                     .text_color(theme.muted_foreground)
                     .child(match &self.summary.config_path {
                         Some(path) => format!(
-                            "Saved to {} as you make them; its comments and unknown keys are kept.",
+                            "Changes are saved to {} as you make them; its comments and unknown keys are kept.",
                             path.display()
                         ),
                         None => "no config file location".into(),

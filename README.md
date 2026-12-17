@@ -5,7 +5,7 @@ A coding agent for the Linux desktop. You say what you want done; Gertie reads t
 Under the hood: a native, GPU-rendered app, a headless core that is a plain Rust library, sessions in SQLite, zero telemetry and no accounts.
 
 <p align="center">
-  <img src="assets/gertie-chat.png" alt="Gertie: two panes, the conversation on the left and the work it caused on the right, with Gertie's face on the seam between them" width="960">
+  <img src="assets/gertie-chat.png" alt="Gertie: the conversation on the left and the work it caused on the right, with Gertie's face on the seam between them" width="960">
 </p>
 
 ```
@@ -51,7 +51,7 @@ fronts, nothing shared over the network.
   starts a chat in its own `git worktree`, so two agents can edit the
   same repo without colliding. Stop ends a running turn and cancels the model's
   request, so a stopped reply stops costing output tokens.
-- **Two panes, one face**: paper for words, ink for work, each half the window. Gertie's reasoning reads in a serif on the left, numbered where it caused work (click a number to jump to its card, and back); the work it caused sits on the right in plain words ("Read lines 10–40 of chat.rs", "Ran the tests: 112 passed"), with edit cards and their diffs, checks with their counts, and the checkpoints, under a one-sentence summary. Gertie's face sits on the seam and says where the turn
+- **Words first, work on the side**: paper for words, ink for work. Gertie's reasoning reads in a serif, numbered where it caused work (click a number to jump to its card, and back). The work rests folded at the right edge and opens when you ask, or when a step needs your OK. It reads in plain words ("Read lines 10–40 of chat.rs", "Ran the tests: 112 passed"), with edit cards and their diffs, checks with their counts, and the checkpoints, under a one-sentence summary. Gertie's face sits on the seam and says where the turn
   is: reading, working, checking, waiting on you, done, check failed. Memory it relied
   on shows as a seal note, and what it wants to remember is a seal you keep or let go.
   The composer holds the permission level, this chat's memory and the model, with the

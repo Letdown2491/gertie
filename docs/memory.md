@@ -8,9 +8,7 @@ you open a new chat.
 - A **memory** button in the composer, with a count of what this chat used and learned.
   Click it for those entries, each with **keep** (it's still true), **edit** and
   **forget**. **See all** at its foot (or "memory" from the palette) opens everything
-  Gertie remembers here, grouped by topic: each entry says where it came from and what
-  you've marked, and offers **still true**, **wrong**, **edit** and **forget**. Your marks
-  decide what gets kept.
+  Gertie remembers here. It starts with a count and whether anything needs you. Entries that do come first, each with **Revise**, **Keep as is** and **Let it go**; the others stay folded until you open them. Those are grouped by topic, say where they came from and what you've marked, and offer **still true**, **wrong**, **edit** and **forget**. Your marks decide what gets kept.
 - A **seal** in the conversation when you settle a session (✓), listing the facts worth
   keeping from it: **keep** them, **edit** (keeps them and opens the panel to change
   them), or **let it go**. Either way it never asks about that session again. Short

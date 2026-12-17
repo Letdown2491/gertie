@@ -405,15 +405,16 @@ impl Bootstrap {
         let endpoint = config.selected_endpoint();
         let model_label = if let Some(error) = &config_error {
             format!("config error, {error}")
-        } else if let Some(note) = &skeleton_note {
-            note.clone()
         } else {
             endpoint
                 .as_ref()
                 .map(|endpoint| format!("{} · {}", endpoint.name, endpoint.model))
                 .unwrap_or_else(|| "no endpoint configured".to_string())
         };
-        let mut label = model_label.clone();
+        // The starter's note is for the status label alone: as the model's
+        // name it hid that there is no endpoint, and the empty chat said
+        // "Ready." on the one launch where it wasn't.
+        let mut label = skeleton_note.unwrap_or_else(|| model_label.clone());
         for warning in config.key_warnings() {
             label.push_str(&format!(", ⚠ {warning}"));
         }

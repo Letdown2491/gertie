@@ -35,8 +35,10 @@ impl ChatView {
         // The words pane holds words (#54): a call's work lives on the
         // work side, numbered; here a consulted memory becomes a seal
         // note, an approval a pointer to its card, and an ask stays a
-        // card (it is a question in the conversation). Everything else
-        // renders nothing, the list's index space is the turns'.
+        // card (it is a question in the conversation). While the work is
+        // folded, a run of steps leaves one quiet line of counts where
+        // it happened. Everything else renders nothing, the list's
+        // index space is the turns'.
         if let Turn::Tool { call, status, .. } = &self.turns[index] {
             match self.kind_of_call(call) {
                 super::shape::Kind::Ask => {}
@@ -52,7 +54,12 @@ impl ChatView {
                 _ if matches!(status, ToolStatus::Pending(_)) => {
                     return words_row(self.render_waiting_pointer(index, cx));
                 }
-                _ => return div().w_full().into_any_element(),
+                _ => {
+                    return match self.render_work_line(index, cx) {
+                        Some(line) => words_row(line),
+                        None => div().w_full().into_any_element(),
+                    };
+                }
             }
         }
         // The reply input for a pending permission card must exist
@@ -277,7 +284,13 @@ impl ChatView {
                 .relative()
                 .flex()
                 .flex_col()
-                .items_start()
+                .map(|row| {
+                    if user_turn {
+                        row.items_end()
+                    } else {
+                        row.items_start()
+                    }
+                })
                 .child(inner)
                 .child(
                     // Assistant rows: the reply that ends a turn keeps
@@ -351,28 +364,29 @@ impl ChatView {
         cx: &App,
     ) -> AnyElement {
         match role {
-            // The human's words, quiet: the question is context for
-            // what follows, the reply is what the eye should land on.
+            // The human's words, in a bubble at the right: who is
+            // speaking reads from the shape, with no label to parse.
             Role::User => {
                 let pal = crate::ink::palette(cx);
-                div()
+                h_flex()
                     .w_full()
+                    .pt_1()
                     .pb_1()
-                    .font_family(crate::ink::SANS)
-                    .text_size(px(14.5))
-                    .line_height(gpui_kit::relative(1.6))
-                    .text_color(pal.text_past)
+                    .justify_end()
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap_x_1()
-                            .child(
-                                div()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(pal.text_muted)
-                                    .child("you ·"),
-                            )
+                        div()
+                            .min_w_0()
+                            .max_w(px(BUBBLE_WIDTH))
+                            .px(px(14.))
+                            .py(px(9.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(pal.line)
+                            .bg(pal.paper_raised)
+                            .font_family(crate::ink::SANS)
+                            .text_size(px(14.))
+                            .line_height(gpui_kit::relative(1.55))
+                            .text_color(pal.text)
                             // What the row shows (cleaned of invisible
                             // tricks) is what a selection copies.
                             .child(crate::selectable::text(
@@ -462,7 +476,12 @@ impl ChatView {
         // Label and diff data parse once per card (see ToolFace); the
         // elements rebuild per frame from the memoized data.
         let (label_running, label_done, diff) = self.tool_face_for(index, call);
-        let label = if running { label_running } else { label_done };
+        // A call waiting for its OK has not run: "Running", never "Ran".
+        let label = if matches!(status, ToolStatus::Done(_)) {
+            label_done
+        } else {
+            label_running
+        };
 
         let mut inner = v_flex().gap_2().child(
             h_flex()
@@ -471,7 +490,7 @@ impl ChatView {
                 .child(
                     div()
                         .text_size(px(13.))
-                        .text_color(cx.theme().accent)
+                        .text_color(cx.theme().foreground)
                         // Labels carry `code` spans (paths, commands),
                         // through the inline renderer they become chips
                         // instead of literal backticks.
@@ -633,6 +652,14 @@ impl ChatView {
                              closed. Check the change still makes sense.",
                         )
                 });
+                // The exact thing to run, in mono, before the buttons:
+                // a command whole, however many lines it has (what is
+                // approved is what is shown), or the path a change
+                // names. A call with neither shows no block.
+                let exact = super::shape::command_of(&call.arguments)
+                    .map(|command| (true, command))
+                    .or_else(|| super::shape::path_of(&call.arguments).map(|path| (false, path)))
+                    .map(|(command, text)| (command, gertie_core::strip_invisible(&text)));
                 inner = inner
                     .children(stale)
                     .child(
@@ -647,8 +674,46 @@ impl ChatView {
                                 "This changes files in the workspace, your OK first."
                             }),
                     )
+                    .children(exact.map(|(command, exact)| {
+                        h_flex()
+                            .id(SharedString::from(format!("exact-{index}")))
+                            .test_support()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(cx.theme().foreground.opacity(0.05))
+                            .font_family(crate::ink::MONO)
+                            .text_size(px(12.))
+                            .when(command, |block| {
+                                block.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("$"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(cx.theme().foreground)
+                                    .child(exact),
+                            )
+                    }))
                     .children(nostr_preview(index, call, cx))
-                    .children(diff.as_ref().map(|diff| diff_element(diff, cx)))
+                    .children(diff.as_ref().map(|diff| {
+                        diff_element(
+                            diff,
+                            cx.theme().muted_foreground,
+                            crate::ink::palette(cx),
+                            cx,
+                        )
+                    }))
                     .child(
                         h_flex()
                             .gap_2()
@@ -697,19 +762,35 @@ impl ChatView {
                     // AND goes back to the model, "no, use the other
                     // file" becomes a correction, not a dead end.
                     .children(reply.map(|reply| {
-                        h_flex()
+                        v_flex()
                             .w_full()
-                            .gap_2()
-                            .child(Input::new(reply).small().flex_1())
+                            .gap_1()
                             .child(
-                                Button::new(SharedString::from(format!("reply-{index}")))
-                                    .label("Reply")
-                                    .small()
-                                    .outline()
-                                    .tooltip("Deny the call and send your text to the model")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.reply_tool(index, cx)
-                                    })),
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(Input::new(reply).small().flex_1())
+                                    .child(
+                                        Button::new(SharedString::from(format!("reply-{index}")))
+                                            .label("Reply")
+                                            .small()
+                                            .outline()
+                                            .tooltip(
+                                                "Deny the call and send your text to the model",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.reply_tool(index, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Reply denies this call and sends your words back, so a \
+                                         no becomes a correction.",
+                                    ),
                             )
                     }));
                 ask_group(inner, cx)
@@ -729,7 +810,12 @@ impl ChatView {
                 // The diff tells the story for file changes, but never
                 // for a call that didn't happen (denied or failed).
                 if !failed && let Some(diff) = &diff {
-                    inner = inner.child(diff_element(diff, cx));
+                    inner = inner.child(diff_element(
+                        diff,
+                        cx.theme().muted_foreground,
+                        crate::ink::palette(cx),
+                        cx,
+                    ));
                 }
                 let summary = crate::tools_ui::result_summary(&call.name, result);
                 let line_count = result.lines().count();
@@ -819,6 +905,9 @@ impl ChatView {
             .into_any_element()
     }
 }
+
+/// The widest a person's message runs before it wraps.
+const BUBBLE_WIDTH: f32 = 520.;
 
 /// A row of the words pane: its margins (#54), the reading width.
 pub(crate) fn words_row(inner: AnyElement) -> AnyElement {
@@ -1040,7 +1129,13 @@ pub(crate) fn diff_data(call: &ToolCall, before: Option<&str>) -> Option<crate::
 /// names what the display cap dropped. No box: the diff hangs under
 /// its row, indented, the way a diff belongs to the line that
 /// caused it.
-pub(crate) fn diff_element(patch: &crate::diff::Patch, cx: &App) -> AnyElement {
+/// `quiet` is the text color for unchanged lines on this ground.
+pub(crate) fn diff_element(
+    patch: &crate::diff::Patch,
+    quiet: gpui_kit::Hsla,
+    pal: crate::ink::Palette,
+    cx: &App,
+) -> AnyElement {
     let mut container = v_flex().pl_3().py_1().overflow_hidden();
 
     // The counts lead: what changed, before any line of it.
@@ -1048,14 +1143,10 @@ pub(crate) fn diff_element(patch: &crate::diff::Patch, cx: &App) -> AnyElement {
         h_flex()
             .gap_2()
             .text_size(px(11.))
+            .child(div().text_color(pal.live).child(format!("+{}", patch.adds)))
             .child(
                 div()
-                    .text_color(cx.theme().success)
-                    .child(format!("+{}", patch.adds)),
-            )
-            .child(
-                div()
-                    .text_color(cx.theme().danger)
+                    .text_color(pal.danger)
                     .child(format!("\u{2212}{}", patch.removes)),
             ),
     );
@@ -1065,7 +1156,7 @@ pub(crate) fn diff_element(patch: &crate::diff::Patch, cx: &App) -> AnyElement {
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(cx.theme().muted_foreground)
+                    .text_color(quiet)
                     .child("unchanged"),
             )
             .into_any_element();
@@ -1076,18 +1167,14 @@ pub(crate) fn diff_element(patch: &crate::diff::Patch, cx: &App) -> AnyElement {
             DiffRow::Elided => div()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
+                .text_color(quiet)
                 .child("\u{22ef}")
                 .into_any_element(),
             DiffRow::Line(line) => {
                 let (text, color) = match line {
-                    crate::diff::Line::Same(text) => {
-                        (format!("  {text}"), cx.theme().muted_foreground)
-                    }
-                    crate::diff::Line::Add(text) => (format!("+ {text}"), cx.theme().success),
-                    crate::diff::Line::Remove(text) => {
-                        (format!("\u{2212} {text}"), cx.theme().danger)
-                    }
+                    crate::diff::Line::Same(text) => (format!("  {text}"), quiet),
+                    crate::diff::Line::Add(text) => (format!("+ {text}"), pal.live),
+                    crate::diff::Line::Remove(text) => (format!("\u{2212} {text}"), pal.danger),
                 };
                 div()
                     .font_family(cx.theme().mono_font_family.clone())
@@ -1104,7 +1191,7 @@ pub(crate) fn diff_element(patch: &crate::diff::Patch, cx: &App) -> AnyElement {
         container = container.child(
             div()
                 .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
+                .text_color(quiet)
                 .child(format!("\u{2026} {} more lines", patch.omitted)),
         );
     }

@@ -86,9 +86,12 @@ impl ChatView {
         self.surface_stale_proposals(cx);
         self.last_event_at = Instant::now();
         self.streaming_assistant = None;
-        // A new turn: no verdict yet, and the work side follows it.
+        // A new turn: no verdict yet. A work side laid over the words
+        // folds so the reply can be read; one beside them stays as set.
         self.turn_checked = None;
-        self.work_open = false;
+        if self.work_over_words {
+            self.work_open = false;
+        }
         // Turn start: fresh narration is not yet available (the model
         // has not spoken this round), so the plain label until its
         // first words stream or a tool runs.

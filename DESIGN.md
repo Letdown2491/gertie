@@ -929,17 +929,14 @@ promises its content.
 
 ### The two-panes window (#54)
 
-The window is paper for words and ink for work, split in half at the seam: the rail (or
-the full sidebar) and the words take the left half, the work the right, so opening the
-sidebar narrows the words, never the work. When half the window would leave the words
-under a readable width (420 px), the work opens over the words instead, beside a strip.
-A turn that only talked folds the work to that strip; a card waiting on the human always
-shows, first.
+The window is paper for words and ink for work, and the work is never an equal half. At rest it is folded to a strip and the words have the window. Open, it takes 38% of the window, between 420 and 620 px, and the words keep the rest. When that would leave the words under a readable width (420 px), the work opens over the words instead, beside its strip. It opens when you ask for it (the strip's arrow, a step's number, a work line) and stays as you set it. A card waiting on the human opens it by itself, and it stays open until that turn ends. The memory panel takes the work's place while it shows, and a new card takes it back.
+
+**One hue, one meaning.** Blue is running, amber is waiting on you, red is failed or full access, green is passed, gray is at rest. The colours live in `ink.rs`, each with a day and a night value. The work side stays ink in both modes, so it uses the night values (`Palette::on_ink`), and a test holds every hue to a 3:1 contrast on its ground. Vermilion has one job left: the matched word in a search result.
 
 **The rail** is the default edge (the full sidebar is one click, and the choice is
 kept): the logo, a circle per project (click for its chats: title, state, age, the
 newest twelve, the rest through Ctrl+K), New chat, New worktree chat, search, settings.
-A project's circle breathes while one of its chats runs; a vermilion dot means one waits
+A project's circle breathes while one of its chats runs; an amber dot means one waits
 on you. In the popover, a chat waiting on a question shows it under its row with the
 answers as buttons (#33, once the status column's WAITING ON YOU): the click goes to the
 window, which applies it on the owning chat's own card, so the record is the one a click
@@ -950,7 +947,7 @@ what they want; they are given in their own chat.
 which is the workspace switch), the title (click to rename), and two lines, Now and Then
 (the model's `status` goal and next step, else what the turn is doing; "Done." or
 "Done, but the check failed." once it ends). Under it the conversation: user messages
-quiet, Gertie's prose in a serif, asks and permission questions inline. Each step's
+in a bubble on the right, Gertie's prose in a serif, asks inline, and one amber line for a step that needs an OK. While the work is folded, each run of steps leaves one line of counts ("Read 4 files · ran 2 commands · 1 failed"), and a click opens the log there. Each step's
 number hangs in the left margin beside the paragraph that announced it, and links both
 ways: click it in the words and the work opens on its card, which lights for a moment;
 click it on a card and the words scroll back to its paragraph. Memory appears as seals:
@@ -971,7 +968,7 @@ output counts failures failed whatever its exit code said.
 **The seam** carries Gertie's face from the app icon, inside a ring that fills by stage,
 and a label under it, sized to its words. The states: ready (empty chat), thinking,
 answering (writing, no tools), reading (looking), working (editing, running), checking
-(verifying), waiting on you (vermilion, the ring's head pulsing fast), done, check failed
+(verifying), waiting on you (amber, the ring's head pulsing fast), done, check failed
 and stopped (an error). The label adds the clock while a turn runs and the step count
 once it ends.
 
@@ -980,11 +977,11 @@ level (a dot and its word, the mode menu on click) on the left; the memory butto
 count of what this chat used and learned) and the model on the right. It is one slim
 row while the text fits; once the text wraps (or holds a newline) the text takes a
 full-width row and the controls drop under it, returning to the slim row only when the
-text would fit there again, so it never flickers at the edge. The text grows to eight
+text would fit there again, so it never flickers at the edge. Where the words are narrow (under 580 px) it keeps the two rows. The text grows to eight
 rows, then scrolls. The model reads by name alone (the provider is in its card), with
 the room to think as a small ring beside it: the share of the context used, drawn from
 the top. Once a quarter or less is left, where compaction begins, the ring turns
-vermilion and the name gives way to "N% left". A click opens the model card: the model,
+amber and "N% left" joins the name. A click opens the model card: the model,
 its provider and window; the room as a bar with a mark where compaction starts; and
 what this chat has read from cache, read fresh and written, as one split bar with its
 figures. Nothing sits under the pill. Its idle text is "Talk it through. / for
@@ -994,10 +991,9 @@ commands, @ for files".
 
 ## Onboarding
 
-First run with the default path writes a starter `config.toml` of comments and pointers,
-no endpoint is built in, so none is invented for the user, and says so in the status
-line; the settings panel (`/settings`) owns endpoints and keys, and an explicit
-`--config` override never gets one written. `gertie doctor` prints the
+With no endpoint, the empty chat does the setup instead of describing it. Pick OpenRouter, ppq.ai, Groq or Local, paste a key (or use the one already in the environment), and the chat is ready. Gertie asks the provider which models it serves, only after the click, and keeps no model names of its own: names go stale. OpenRouter's own automatic model is used when its list has it, a single model is taken as is, and anything else is a short list to pick from. "Something else" opens Settings, Endpoints, which owns endpoints and keys from then on.
+
+First run with the default path also writes a starter `config.toml` of comments and pointers. No endpoint is built in, and an explicit `--config` override never gets a starter. A config file that does not load says so in the empty chat, with the reason. `gertie doctor` prints the
 setup as gertie sees it: config parse state, endpoint + wire, the API key's resolution
 source (or the exact `export` to run), MCP servers by transport, the project overlay's
 state and the origin tier of what it resolves, sandbox, the default

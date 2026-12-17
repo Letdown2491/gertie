@@ -117,6 +117,48 @@ impl Looking {
     }
 }
 
+/// What a run of steps between two paragraphs did, in counts: the line
+/// the words carry while the work side is folded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepCounts {
+    pub read: usize,
+    pub searched: usize,
+    pub changed: usize,
+    /// Edits that did not land: they changed nothing, but were tried.
+    pub missed: usize,
+    pub commands: usize,
+    pub agents: usize,
+    pub failed: usize,
+}
+
+impl StepCounts {
+    /// The parts in order, the failures last and marked as such.
+    pub fn parts(&self) -> Vec<(String, bool)> {
+        let count = |count: usize, verb: &str, one: &str, many: &str| {
+            (count > 0).then(|| {
+                let noun = if count == 1 { one } else { many };
+                (format!("{verb} {count} {noun}"), false)
+            })
+        };
+        let mut parts: Vec<(String, bool)> = [
+            count(self.read, "read", "file", "files"),
+            count(self.searched, "looked", "time", "times"),
+            count(self.changed, "changed", "file", "files"),
+            count(self.missed, "tried", "edit", "edits"),
+            count(self.commands, "ran", "command", "commands"),
+            count(self.agents, "sent", "agent", "agents"),
+            (self.failed > 0).then(|| (format!("{} failed", self.failed), true)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some((first, _)) = parts.first_mut() {
+            *first = format!("{}{}", first[..1].to_uppercase(), &first[1..]);
+        }
+        parts
+    }
+}
+
 /// The first few, then how many more.
 fn shortened(items: &[String]) -> String {
     const SHOWN: usize = 3;
@@ -384,7 +426,14 @@ impl ChatView {
             .gap_2()
             .items_center()
             .child(super::panes::pulsing(
-                div().size(px(8.)).rounded_full().bg(pal.live),
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(if self.waiting_on_human() {
+                        pal.wait
+                    } else {
+                        pal.live
+                    }),
                 SharedString::from("work-now-dot"),
                 1400,
             ))
@@ -460,7 +509,7 @@ impl ChatView {
     /// its separator. Returning is the separator's own button.
     pub fn find_checkpoint(&mut self, question: usize, cx: &mut Context<Self>) {
         self.scroll_to_checkpoint = Some(question);
-        self.work_open = true;
+        self.open_work();
         cx.notify();
     }
 
@@ -549,6 +598,173 @@ impl ChatView {
         elements
     }
 
+    /// The run of steps that starts at `index`: its rows up to the next
+    /// words. `None` when the row is not the first of one. Bookkeeping
+    /// calls and empty replies neither start nor end a run.
+    fn step_run(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        // Some(true): a step. Some(false): the run ends. None: neither.
+        let step = |turn: &Turn| match turn {
+            Turn::Tool { call, .. } => match self.kind_of_call(call) {
+                Kind::Quiet => None,
+                kind => Some(!matches!(kind, Kind::Ask | Kind::Memory)),
+            },
+            Turn::Message {
+                role: Role::Assistant,
+                text,
+                ..
+            } if text.trim().is_empty() => None,
+            _ => Some(false),
+        };
+        if step(self.turns.get(index)?) != Some(true)
+            || self.turns[..index].iter().rev().find_map(step) == Some(true)
+        {
+            return None;
+        }
+        let end = self.turns[index..]
+            .iter()
+            .position(|turn| step(turn) == Some(false))
+            .map_or(self.turns.len(), |length| index + length);
+        Some(index..end)
+    }
+
+    /// What the finished steps of a run did. Memoized until another one
+    /// finishes: a long run's arguments are not parsed on every frame.
+    fn step_counts(&self, run: std::ops::Range<usize>) -> StepCounts {
+        let finished = self.turns[run.clone()]
+            .iter()
+            .filter(|turn| {
+                matches!(
+                    turn,
+                    Turn::Tool {
+                        status: ToolStatus::Done(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        let key = (run.end, finished);
+        if let Some((at, counts)) = self.step_counts.borrow().get(&run.start)
+            && *at == key
+        {
+            return counts.clone();
+        }
+        let mut counts = StepCounts::default();
+        let mut read = std::collections::HashSet::new();
+        let mut changed = std::collections::HashSet::new();
+        for turn in &self.turns[run.clone()] {
+            let Turn::Tool {
+                call,
+                status: ToolStatus::Done(result),
+                ..
+            } = turn
+            else {
+                continue;
+            };
+            let kind = self.kind_of_call(call);
+            let failed = super::panes::result_failed(result);
+            if failed && kind != Kind::Quiet {
+                counts.failed += 1;
+            }
+            let path = super::shape::path_of(&call.arguments);
+            match kind {
+                Kind::Explore if call.name == "read_file" => {
+                    read.extend(path);
+                }
+                Kind::Explore => counts.searched += 1,
+                // A change that failed changed nothing.
+                Kind::Edit if !failed => {
+                    changed.extend(path);
+                }
+                Kind::Edit => counts.missed += 1,
+                Kind::Check | Kind::Run => counts.commands += 1,
+                Kind::Worker => counts.agents += 1,
+                _ => {}
+            }
+        }
+        counts.read = read.len();
+        counts.changed = changed.len();
+        self.step_counts
+            .borrow_mut()
+            .insert(run.start, (key, counts.clone()));
+        counts
+    }
+
+    /// The words' own trace of the work while its side is folded: "Read
+    /// 4 files · ran 2 commands · 1 failed". A click opens the log
+    /// there. Beside an open work side it would only repeat it.
+    pub(crate) fn render_work_line(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.work_split {
+            return None;
+        }
+        let run = self.step_run(index)?;
+        let mut parts = self.step_counts(run.clone()).parts();
+        if parts.is_empty() {
+            parts.push(("Working…".to_string(), false));
+        }
+        let pal = ink::palette(cx);
+        let numbered = self.turns[run.clone()]
+            .iter()
+            .position(|turn| {
+                matches!(turn, Turn::Tool { call, .. } if self.kind_of_call(call).numbered())
+            })
+            .map(|at| run.start + at);
+        let mut line = h_flex()
+            .id(SharedString::from(format!("work-line-{index}")))
+            .test_support()
+            .flex_wrap()
+            .gap_2()
+            .py_1()
+            .items_center()
+            .cursor_pointer()
+            .font_family(ink::SANS)
+            .text_size(px(12.5))
+            .text_color(pal.text_muted)
+            .hover(|line| line.text_color(pal.text))
+            .tooltip(|window, cx| Tooltip::new("Open the work here").build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match numbered {
+                    Some(call) => this.scroll_to_call = Some(call),
+                    None => {
+                        let (start, _) = this.span_around(index);
+                        this.scroll_to_checkpoint = start.checked_sub(1);
+                    }
+                }
+                this.open_work();
+                cx.notify();
+            }))
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(px(12.))
+                    .text_color(pal.text_past),
+            );
+        for (at, (text, failed)) in parts.into_iter().enumerate() {
+            if at > 0 {
+                line = line.child(div().text_color(pal.text_past).child("·"));
+            }
+            line = line.child(
+                div()
+                    .when(failed, |part| part.text_color(pal.danger))
+                    .child(text),
+            );
+        }
+        Some(line.into_any_element())
+    }
+
+    /// The words' work lines as text, for tests.
+    pub fn step_lines_for_test(&self) -> Vec<String> {
+        (0..self.turns.len())
+            .filter_map(|index| self.step_run(index))
+            .map(|run| {
+                self.step_counts(run)
+                    .parts()
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .collect()
+    }
+
     /// A question's separator: its first line, the turn in a sentence,
     /// and for an earlier turn its diff and what was sent; "Return to
     /// here" on any saved question, through the rewind's confirm.
@@ -605,7 +821,7 @@ impl ChatView {
                             Button::new(SharedString::from(format!("return-{question}")))
                                 .label("Return to here")
                                 .xsmall()
-                                .ghost()
+                                .custom(pal.ink_button(false, cx))
                                 .tooltip("Put the workspace back to before this message")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.begin_rewind(question, cx)
@@ -631,7 +847,7 @@ impl ChatView {
                                 Button::new(SharedString::from(format!("sent-{question}")))
                                     .label("What Gertie sent")
                                     .xsmall()
-                                    .ghost()
+                                    .custom(pal.ink_button(false, cx))
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| {
                                             this.open_sent(start, cx)
@@ -644,7 +860,7 @@ impl ChatView {
                                 Button::new(SharedString::from(format!("review-{question}")))
                                     .label("Review the diff")
                                     .xsmall()
-                                    .ghost()
+                                    .custom(pal.ink_button(false, cx))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_turn_diff(index, window, cx)
                                     })),
@@ -656,10 +872,13 @@ impl ChatView {
     }
 
     fn render_live_line(&self, line: &LiveLine, pal: Palette, cx: &Context<Self>) -> AnyElement {
-        let live = matches!(
-            line.ending,
-            Ending::Writing | Ending::Running | Ending::Waiting
-        );
+        use super::panes::MarkState;
+        let state = match &line.ending {
+            Ending::Writing | Ending::Running => MarkState::Running,
+            Ending::Waiting => MarkState::Waiting,
+            Ending::Failed(_) => MarkState::Failed,
+            Ending::Next | Ending::Done(_) => MarkState::Rest,
+        };
         let (ending, color) = match &line.ending {
             Ending::Writing => ("writing…".to_string(), pal.ink_muted),
             Ending::Next => ("next".to_string(), pal.ink_muted),
@@ -679,12 +898,12 @@ impl ChatView {
             .items_center()
             .py(px(3.))
             .child(match line.number {
-                Some(number) if live => super::panes::pulsing(
-                    super::panes::mark(number, true, true, pal),
+                Some(number) if state.pulses() => super::panes::pulsing(
+                    super::panes::mark(number, state, true, pal),
                     SharedString::from(format!("live-blink-{}", line.key)),
                     1100,
                 ),
-                Some(number) => super::panes::mark(number, false, true, pal).into_any_element(),
+                Some(number) => super::panes::mark(number, state, true, pal).into_any_element(),
                 // Looking has no number: a small dot keeps the column.
                 None => div()
                     .w(px(20.))

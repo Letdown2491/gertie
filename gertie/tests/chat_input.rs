@@ -425,7 +425,7 @@ fn the_empty_state_says_ready_and_first_run_gets_the_tour() {
             .empty_state_headline_for_test()
     });
     assert_eq!(
-        line, "Ready to run, once an endpoint exists.",
+        line, "Gertie needs a model to start.",
         "the missing endpoint leads the state"
     );
     default_fixture.act(|window, _| {
@@ -479,7 +479,7 @@ fn the_empty_state_says_ready_and_first_run_gets_the_tour() {
             .empty_state_headline_for_test()
     });
     assert_eq!(
-        line, "Ready to run, once an endpoint exists.",
+        line, "Gertie needs a model to start.",
         "the missing endpoint leads the state"
     );
 }
@@ -1694,7 +1694,7 @@ fn the_panel_flags_an_entry_whose_evidence_changed() {
     let mut shown = (false, false, false);
     fixture.act(|window, _| {
         shown = (
-            window.try_find("memory-vote-up-p1").is_some(),
+            window.try_find("memory-revise-p1").is_some(),
             window.try_find("memory-drift-p1").is_some(),
             window.try_find("memory-drift-p2").is_some(),
         );
@@ -3248,8 +3248,15 @@ fn the_work_log_keeps_its_bottom_in_view() {
     update(&mut fixture, |chat| {
         chat.scroll_transcript_to_top_for_test()
     });
-    fixture.act(|window, cx| window.click("back-to-now", cx));
-    pump(&mut fixture, 5);
+    fixture.act(|window, _| {
+        assert!(
+            window.try_find("back-to-now").is_none(),
+            "the log covers the way back, so it is not offered"
+        );
+    });
+    update(&mut fixture, |chat| {
+        chat.scroll_transcript_to_end_for_test()
+    });
     assert!(
         at_bottom(work(&mut fixture)),
         "still at its latest: {:?}",
@@ -5318,7 +5325,7 @@ fn the_guard_refuses_a_file_restore_while_another_tab_streams() {
     let card_up = std::cell::Cell::new(false);
     pump_until(
         &mut fixture,
-        40,
+        PATIENCE,
         |fixture| {
             fixture.act(|window, _| {
                 card_up.set((0..8).any(|i| {
@@ -5334,7 +5341,7 @@ fn the_guard_refuses_a_file_restore_while_another_tab_streams() {
     fixture.act(|window, cx| window.click("approve-1", cx));
     pump_until(
         &mut fixture,
-        60,
+        PATIENCE,
         |fixture| {
             !fixture.cx.update(|cx| {
                 fixture
@@ -5771,6 +5778,10 @@ fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
         assert!(
             window.try_find("approve-2").is_some(),
             "its buttons are there"
+        );
+        assert!(
+            window.try_find("reply-2").is_some(),
+            "and the field that turns a no into a correction"
         );
     });
 
@@ -8474,4 +8485,180 @@ fn ctrl_c_copies_the_selected_transcript_text() {
         clipboard(&mut fixture),
         "The **parser** moved.\n\n- one\n- two"
     );
+}
+
+/// The person's panel opens on what needs them: the rest folds to one
+/// line, and a click brings it back.
+#[test]
+fn the_memory_panel_folds_what_needs_nothing() {
+    let (mut fixture, dir) = fixture_with_memory();
+    std::fs::create_dir_all(dir.path().join("project")).expect("tier root");
+    std::fs::write(
+        dir.path().join("project").join("decisions.md"),
+        "- [p1] helpful=0 harmful=0 flagged belief [recheck: p9]\n\
+         - [p2] helpful=0 harmful=0 quiet belief\n",
+    )
+    .expect("topic file");
+    fixture.act(|window, cx| window.click("memory-chip", cx));
+    fixture.act(|window, cx| window.click("memory-all", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("memory-row-p1").is_some(), "needs a look");
+        assert!(window.try_find("memory-row-p2").is_none(), "folded");
+    });
+    fixture.act(|window, cx| window.click("memory-kept-toggle", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("memory-row-p2").is_some(), "unfolded");
+    });
+}
+
+/// A long entry's edit lands whole, and answers the flag that asked
+/// for it: `apply` skips an over-budget op without an error, which lost
+/// every edit past some sixty characters.
+#[test]
+fn revising_a_long_memory_saves_it_and_clears_its_flag() {
+    let (mut fixture, dir) = fixture_with_memory();
+    std::fs::create_dir_all(dir.path().join("project")).expect("tier root");
+    let file = dir.path().join("project").join("decisions.md");
+    let long = "the host has no linker, so every build and every test goes through the container \
+                script and nothing else";
+    std::fs::write(
+        &file,
+        format!("- [p1] helpful=0 harmful=0 {long} [recheck: p9]\n"),
+    )
+    .expect("topic file");
+    fixture.act(|window, cx| window.click("memory-chip", cx));
+    fixture.act(|window, cx| window.click("memory-all", cx));
+    fixture.act(|window, cx| window.click("memory-revise-p1", cx));
+    fixture.act(|window, cx| window.input(" today", cx));
+    fixture.act(|window, cx| window.click("memory-panel-save-p1", cx));
+    let text = std::fs::read_to_string(&file).expect("topic file");
+    assert!(text.contains("today"), "the edit landed: {text}");
+    assert!(text.contains("container"), "the rest is kept: {text}");
+    assert!(!text.contains("recheck"), "the flag is answered: {text}");
+}
+
+/// Words first: a turn that worked leaves the work side folded, with
+/// one line of counts where it happened. A click opens the log there
+/// and the next turn leaves it as the reader set it.
+#[test]
+fn the_work_rests_folded_behind_a_line_of_counts() {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("did some work").expect("session");
+    let mut parent = Some(
+        store
+            .append_message(session, None, gertie_core::Role::User, "look")
+            .expect("row"),
+    );
+    for (id, tool, arguments, result) in [
+        ("c1", "read_file", r#"{"path": "a.rs"}"#, "fn a() {}"),
+        ("c2", "read_file", r#"{"path": "b.rs"}"#, "fn b() {}"),
+        ("c3", "bash", r#"{"command": "make"}"#, "exit 2\nno rule"),
+    ] {
+        parent = Some(
+            store
+                .append_tool_result(session, parent, id, tool, arguments, result)
+                .expect("tool row"),
+        );
+    }
+    store
+        .append_message(session, parent, gertie_core::Role::Assistant, "Done.")
+        .expect("row");
+    store.create_session("another").expect("session");
+    let mut fixture = fixture_with_store(store);
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 5);
+    let lines = fixture.cx.update(|cx| {
+        let view = fixture.view.upgrade().expect("view alive");
+        view.read(cx).step_lines_for_test()
+    });
+    assert_eq!(lines, vec!["Read 2 files · ran 1 command · 1 failed"]);
+    fixture.act(|window, _| {
+        assert!(window.try_find("work-pane").is_none(), "folded at rest");
+        assert!(window.try_find("work-line-1").is_some(), "its line shows");
+    });
+    fixture.act(|window, cx| window.click("work-line-1", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("work-pane").is_some(), "the line opens it");
+        assert!(
+            window.try_find("run-card-3").is_some(),
+            "on the step it counted"
+        );
+    });
+    fixture.act(|window, cx| window.click("work-fold", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("work-pane").is_none(), "and folds again");
+    });
+}
+
+/// The memory panel has the work side's place: opening one folds the
+/// other away, rather than crushing it to a column of letters.
+#[test]
+fn the_memory_panel_and_the_work_trade_places() {
+    let store = Arc::new(memory_store());
+    let session = store.create_session("did some work").expect("session");
+    let question = store
+        .append_message(session, None, gertie_core::Role::User, "look")
+        .expect("row");
+    let run = store
+        .append_tool_result(
+            session,
+            Some(question),
+            "c1",
+            "bash",
+            r#"{"command": "make"}"#,
+            "built",
+        )
+        .expect("tool row");
+    store
+        .append_message(session, Some(run), gertie_core::Role::Assistant, "Done.")
+        .expect("row");
+    store.create_session("another").expect("session");
+    let mut fixture = fixture_with_store(store);
+    fixture.act(|window, cx| window.click("session-1", cx));
+    pump(&mut fixture, 5);
+    fixture.act(|window, cx| window.click("work-open", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("work-pane").is_some(), "the work is open");
+    });
+    let view = fixture.view.clone();
+    fixture.cx.update(|cx| {
+        let view = view.upgrade().expect("view alive");
+        view.update(cx, |chat, cx| chat.open_memory_panel_for_test(cx));
+    });
+    fixture.act(|window, _| {
+        assert!(window.try_find("memory-panel").is_some(), "memory shows");
+        assert!(window.try_find("work-pane").is_none(), "in its place");
+    });
+    fixture.act(|window, cx| window.click("work-open", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("work-pane").is_some(), "and back again");
+        assert!(window.try_find("memory-panel").is_none());
+    });
+}
+
+/// First run: a provider is a click, a missing key is said in place and
+/// nothing is asked of anyone, and a local model needs no key.
+#[test]
+fn first_run_asks_for_a_key_only_where_one_is_needed() {
+    let mut fixture = fixture();
+    // Groq: its key is the least likely to be in a test environment.
+    fixture.act(|window, cx| window.click("first-run-provider-2", cx));
+    if std::env::var_os("GROQ_API_KEY").is_none() {
+        fixture.act(|window, _| {
+            assert!(window.try_find("first-run-key").is_some(), "a key field");
+        });
+        fixture.act(|window, cx| window.click("first-run-go", cx));
+        fixture.act(|window, _| {
+            assert!(
+                window.try_find("first-run-error").is_some(),
+                "what is missing is said here"
+            );
+        });
+    }
+    fixture.act(|window, cx| window.click("first-run-provider-3", cx));
+    fixture.act(|window, _| {
+        assert!(window.try_find("first-run-local").is_some());
+        assert!(window.try_find("first-run-key").is_none(), "no key to give");
+        assert!(window.try_find("first-run-error").is_none(), "a new start");
+    });
 }

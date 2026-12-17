@@ -178,11 +178,7 @@ impl ChatView {
             .hover(|style| style.bg(pal.paper))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_model_card(cx)))
             .children(self.room_used().map(|used| {
-                let ring = if tight.is_some() {
-                    pal.wait
-                } else {
-                    pal.text
-                };
+                let ring = if tight.is_some() { pal.wait } else { pal.text };
                 room_ring(14., used, ring, pal.line).into_any_element()
             }))
             .child(
@@ -193,6 +189,19 @@ impl ChatView {
                     .whitespace_nowrap()
                     .child(words),
             )
+            // Tight, the words are the room left: the name stays beside
+            // them, quiet.
+            .when(tight.is_some(), |chip| {
+                chip.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(140.))
+                        .truncate()
+                        .whitespace_nowrap()
+                        .text_color(pal.text_muted)
+                        .child(model_name(&self.endpoint_label).to_string()),
+                )
+            })
             .test_support();
         h_flex()
             .flex_shrink_0()
@@ -500,14 +509,32 @@ impl ChatView {
             cx.notify();
             return;
         }
+        // The person's own words are never over budget: `apply` skips an
+        // op that is, without an error, and the edit would be lost.
+        let budget = text.len() / 4 + 1;
+        let looked_at = self
+            .memory_rows
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| !entry.recheck.is_empty());
         match store.apply(
             &[gertie_core::Op::Update {
                 id: id.clone(),
                 text,
             }],
-            16,
+            budget,
         ) {
+            Ok(report) if !report.skipped.is_empty() => {
+                self.push_notice(format!("memory: {id} could not be edited"), cx)
+            }
             Ok(_) => {
+                // Rewritten by hand is checked by hand: the flags that
+                // asked for a look are answered.
+                if looked_at == Some(true) {
+                    let _ = store.clear_recheck(&id);
+                }
+                let _ = store.reverify_evidence(&id);
+                self.invalidate_grounding();
                 self.refresh_memory_rows();
                 self.refresh_memory_index(cx);
             }

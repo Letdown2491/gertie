@@ -1,9 +1,11 @@
-//! The look (issue #54): paper for words, ink for work, vermilion for
-//! "now" and "needs you". One module owns the palette, the two kit
-//! themes built from it (Night, the default, and Day), and the embedded
-//! fonts, so every kit widget and every gertie surface paints from the
-//! same values.
+//! The look: paper for words, ink for work, and one hue per meaning.
+//! Blue is running, amber is waiting on you, red is failed or full
+//! access, green is passed, gray is at rest. One module owns the
+//! palette, the two kit themes built from it (Night, the default, and
+//! Day), and the embedded fonts, so every kit widget and every gertie
+//! surface paints from the same values.
 
+use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Hsla, SharedString, rgb};
 use std::rc::Rc;
@@ -49,7 +51,7 @@ pub struct Palette {
     pub ink_muted: Hsla,
     /// Diff text and output on ink.
     pub ink_body: Hsla,
-    /// Now / needs you: marks, flags, the ensō's head.
+    /// The found word in a search, and nothing that has a state.
     pub vermilion: Hsla,
     /// Running: the live dot, a running step, the checkpoint "now",
     /// selected controls, and diff additions. One hue, one meaning.
@@ -74,6 +76,41 @@ pub struct Palette {
     pub solid: Hsla,
     /// Text on the solid control.
     pub solid_text: Hsla,
+}
+
+impl Palette {
+    /// The palette for what is drawn on the work side. That stays ink in
+    /// both modes, so its hues are Night's: Day's are mixed for paper
+    /// and sink into the dark.
+    pub fn on_ink(self) -> Self {
+        let night = night();
+        Self {
+            live: night.live,
+            wait: night.wait,
+            danger: night.danger,
+            pass: night.pass,
+            rest: night.rest,
+            ..self
+        }
+    }
+
+    /// A button on ink. The kit's own variants follow the mode, and in
+    /// Day they are dark on dark there.
+    pub fn ink_button(&self, solid: bool, cx: &App) -> ButtonCustomVariant {
+        let variant = ButtonCustomVariant::new(cx);
+        if solid {
+            variant
+                .color(self.ink_text)
+                .foreground(self.ink)
+                .hover(self.ink_text.opacity(0.9))
+                .active(self.ink_text.opacity(0.8))
+        } else {
+            variant
+                .foreground(self.ink_text)
+                .hover(self.ink_text.opacity(0.1))
+                .active(self.ink_text.opacity(0.16))
+        }
+    }
 }
 
 fn hex(value: u32) -> Hsla {
@@ -399,6 +436,43 @@ mod tests {
             }
         }
     }
+    /// Every hue reads on the ground it is drawn on, in both modes: the
+    /// work side is ink even in Day.
+    #[test]
+    fn every_meaning_reads_on_its_ground() {
+        let luminance = |color: gpui_kit::Hsla| {
+            let color = color.to_rgb();
+            let channel = |value: f32| {
+                if value <= 0.03928 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+        };
+        let contrast = |a, b| {
+            let (a, b): (f32, f32) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for (mode, pal) in [("night", super::night()), ("day", super::day())] {
+            let ink = pal.on_ink();
+            for (ground, name, color) in [
+                (pal.paper, "live", pal.live),
+                (pal.paper, "wait", pal.wait),
+                (pal.paper, "danger", pal.danger),
+                (pal.paper, "pass", pal.pass),
+                (pal.ink, "live on ink", ink.live),
+                (pal.ink, "wait on ink", ink.wait),
+                (pal.ink, "danger on ink", ink.danger),
+                (pal.ink, "pass on ink", ink.pass),
+            ] {
+                let ratio = contrast(color, ground);
+                assert!(ratio >= 3., "{mode}: {name} reads at {ratio:.2}");
+            }
+        }
+    }
+
     #[test]
     fn the_theme_file_parses() {
         let value: serde_json::Value = serde_json::from_str(super::THEMES).unwrap();

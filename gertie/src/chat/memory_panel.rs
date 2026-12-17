@@ -7,7 +7,7 @@ use super::*;
 use crate::ink;
 
 /// The panel's width beside the work side.
-const PANEL_WIDTH: f32 = 440.;
+pub(super) const PANEL_WIDTH: f32 = 440.;
 
 /// A topic file's name as a heading: `build-and-test.md` reads
 /// "Build and test".
@@ -155,25 +155,55 @@ impl ChatView {
         }
         if !needs_look.is_empty() {
             body = body
-                .child(heading(
-                    "Needs a look".into(),
-                    needs_look.len(),
-                    pal.wait,
-                ))
+                .child(heading("Needs a look".into(), needs_look.len(), pal.wait))
                 .children(
                     needs_look
                         .iter()
                         .map(|entry| self.render_memory_entry(entry, cx)),
                 );
         }
-        for (title, entries) in topics {
-            body = body
-                .child(heading(title, entries.len(), pal.text))
-                .children(
-                    entries
-                        .iter()
-                        .map(|entry| self.render_memory_entry(entry, cx)),
-                );
+        // What needs nothing folds to one line under what does; with
+        // nothing to look at, the entries are the panel. "Nothing
+        // flagged" is all the store knows: it keeps no record of when
+        // an entry was last checked, so the line claims no more.
+        let quiet = current.len() - needs_look.len();
+        let show_kept = self.memory_show_kept.unwrap_or(needs_look.is_empty());
+        if quiet > 0 && !needs_look.is_empty() {
+            let words = if quiet == 1 {
+                "1 entry needs nothing from you".to_string()
+            } else {
+                format!("{quiet} entries need nothing from you")
+            };
+            body = body.child(
+                h_flex()
+                    .id("memory-kept-toggle")
+                    .test_support()
+                    .px_5()
+                    .pt_5()
+                    .pb_1()
+                    .gap_2()
+                    .cursor_pointer()
+                    .font_family(ink::SERIF)
+                    .text_size(px(14.))
+                    .text_color(pal.text_muted)
+                    .hover(|style| style.text_color(pal.text))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.memory_show_kept = Some(!show_kept);
+                        cx.notify();
+                    }))
+                    .child(format!("{} {words}", if show_kept { "▾" } else { "▸" })),
+            );
+        }
+        if show_kept {
+            for (title, entries) in topics {
+                body = body
+                    .child(heading(title, entries.len(), pal.text))
+                    .children(
+                        entries
+                            .iter()
+                            .map(|entry| self.render_memory_entry(entry, cx)),
+                    );
+            }
         }
         if !retired.is_empty() {
             let open = self.memory_show_retired;
@@ -209,12 +239,37 @@ impl ChatView {
             }
         }
 
+        // The digest: what is kept, by whom it is about, then whether
+        // any of it needs a person.
+        let entries = |count: usize| {
+            if count == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{count} entries")
+            }
+        };
         let summary = match (about_project, about_you) {
             (0, 0) => String::new(),
-            (project, 0) => format!("{project} about this project"),
-            (0, you) => format!("{you} about you"),
-            (project, you) => format!("{project} about this project, {you} about you"),
+            (project, 0) => format!("{} about this project.", entries(project)),
+            (0, you) => format!("{} about you.", entries(you)),
+            (project, you) => {
+                format!("{} about this project, {you} about you.", entries(project))
+            }
         };
+        let settled = (!current.is_empty()).then(|| {
+            let (words, color) = match needs_look.len() {
+                0 => ("Nothing needs you.".to_string(), pal.pass),
+                1 => ("1 needs a look.".to_string(), pal.wait),
+                count => (format!("{count} need a look."), pal.wait),
+            };
+            div()
+                .id("memory-digest")
+                .test_support()
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .text_color(color)
+                .child(words)
+        });
         let header = v_flex()
             .flex_shrink_0()
             .px_5()
@@ -254,8 +309,8 @@ impl ChatView {
                     .text_color(pal.text_muted)
                     .child(
                         "Gertie reads these before it works here, and recalls the ones that \
-                         fit as it goes. Mark what's still true, fix what's wrong, forget \
-                         what's stale.",
+                         fit as it goes. Most of the time nothing needs you; when something \
+                         does, it is at the top.",
                     ),
             )
             .when(!summary.is_empty(), |header| {
@@ -266,7 +321,8 @@ impl ChatView {
                         .text_color(pal.text_past)
                         .child(summary),
                 )
-            });
+            })
+            .when_some(settled, |header, settled| header.child(settled));
         let folder = self
             .memory_store
             .as_ref()
@@ -281,7 +337,9 @@ impl ChatView {
                 .font_family(ink::SANS)
                 .text_size(px(11.5))
                 .text_color(pal.text_past)
-                .child(format!("Kept as plain files in {folder}"))
+                .child(format!(
+                    "Kept as plain files in {folder}, to read and edit by hand."
+                ))
         });
         v_flex()
             .id("memory-panel")
@@ -305,6 +363,43 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Opens an entry's words for editing, in its place.
+    fn edit_memory(
+        &mut self,
+        id: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.memory_edit = Some((id, input));
+        cx.notify();
+    }
+
+    /// "Keep as is" on an entry whose cited files changed: it holds as
+    /// written, so its evidence is recorded again from the files now.
+    fn confirm_memory(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(store) = self.memory_store.clone() else {
+            return;
+        };
+        if let Err(error) = store.reverify_evidence(id) {
+            self.push_notice(format!("memory: {id} not updated ({error})"), cx);
+        }
+        self.refresh_memory_rows();
+        self.invalidate_grounding();
+        if let Some(gone) = self.memory_drift.get(id) {
+            self.push_notice(
+                format!(
+                    "memory: {id} still needs a look, {} is gone. Revise it or let it go.",
+                    gone.join(", ")
+                ),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     /// One memory: its words, where it came from, what's going on with
     /// it, and what you can do.
     fn render_memory_entry(
@@ -316,6 +411,7 @@ impl ChatView {
         let id = entry.id.clone();
         let retired = entry.valid_until.is_some();
         let flagged = !entry.recheck.is_empty() && !retired;
+        let drifted = !flagged && !retired && self.memory_drift.contains_key(&entry.id);
         let text_of = |other: &str| {
             self.memory_rows
                 .iter()
@@ -444,36 +540,65 @@ impl ChatView {
                         .text_color(pal.text)
                         .child(format!("Something it rests on was corrected. {walk}")),
                 )
+        });
+        // An entry that needs a look asks one question with three
+        // answers, the same three whatever flagged it.
+        let answers = ((flagged || drifted) && self.memory_edit.is_none()).then(|| {
+            h_flex()
+                .gap_2()
+                .pt_1()
                 .child(
-                    h_flex()
-                        .gap_3()
-                        .child(
-                            action(
-                                format!("memory-keep-{id}"),
-                                "still holds",
-                                "It's still true after the correction: clear the flag",
-                            )
-                            .text_color(pal.text)
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, _, cx| this.settle_recheck(id.clone(), true, cx)
-                            })),
-                        )
-                        .child(
-                            action(
-                                format!("memory-archive-{id}"),
-                                "forget it",
-                                "It no longer holds: stop recalling it (the line stays in the file's history)",
-                            )
-                            .on_click(cx.listener({
-                                let id = id.clone();
-                                move |this, _, _, cx| this.settle_recheck(id.clone(), false, cx)
-                            })),
-                        ),
+                    Button::new(SharedString::from(format!("memory-revise-{id}")))
+                        .label("Revise")
+                        .small()
+                        .primary()
+                        .tooltip("Change its words to what is true now")
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            let text = entry.text.clone();
+                            move |this, _, window, cx| {
+                                this.edit_memory(id.clone(), text.clone(), window, cx)
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("memory-keep-{id}")))
+                        .label("Keep as is")
+                        .small()
+                        .outline()
+                        .tooltip("It's still true: clear the flag")
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, _, cx| {
+                                if flagged {
+                                    this.settle_recheck(id.clone(), true, cx)
+                                } else {
+                                    this.confirm_memory(&id, cx)
+                                }
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("memory-archive-{id}")))
+                        .label("Let it go")
+                        .small()
+                        .ghost()
+                        .tooltip("Stop recalling it (the line stays in the file's history)")
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, _, cx| {
+                                if flagged {
+                                    this.settle_recheck(id.clone(), false, cx)
+                                } else {
+                                    this.forget_memory(id.clone(), cx)
+                                }
+                            }
+                        })),
                 )
         });
 
-        let actions = (!retired && !flagged && self.memory_edit.is_none()).then(|| {
+        let plain = !retired && !flagged && !drifted;
+        let actions = (plain && self.memory_edit.is_none()).then(|| {
             h_flex()
                 .gap_4()
                 .font_family(ink::SANS)
@@ -512,12 +637,7 @@ impl ChatView {
                             let id = id.clone();
                             let text = entry.text.clone();
                             move |this, _, window, cx| {
-                                let text = text.clone();
-                                let input = cx
-                                    .new(|cx| InputState::new(window, cx).default_value(text));
-                                input.update(cx, |state, cx| state.focus(window, cx));
-                                this.memory_edit = Some((id.clone(), input));
-                                cx.notify();
+                                this.edit_memory(id.clone(), text.clone(), window, cx)
                             }
                         })),
                 )
@@ -578,6 +698,7 @@ impl ChatView {
                 )
             })
             .children(flag)
+            .children(answers)
             .children(actions)
             .into_any_element()
     }

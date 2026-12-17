@@ -89,7 +89,7 @@ impl ChatView {
     /// row again.
     pub(super) fn render_composer_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pal = crate::ink::palette(cx);
-        let stacked = self.composer_stacked(cx);
+        let stacked = self.composer_stacked(cx) || self.words_tight;
         let attach = Button::new("attach-file")
             .icon(IconName::Paperclip)
             .small()
@@ -166,6 +166,7 @@ impl ChatView {
                         .id("composer-controls")
                         .test_support()
                         .w_full()
+                        .flex_wrap()
                         .items_center()
                         .gap_1()
                         .child(attach)

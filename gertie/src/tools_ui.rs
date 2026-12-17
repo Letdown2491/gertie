@@ -60,7 +60,11 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                 tense(format!("Editing `{path}`"), format!("Edited `{path}`"))
             }
             "bash" => {
-                let command = short(&field("command"), 96);
+                let mut command = short(&field("command"), 96);
+                // The first line of a longer command, without its slash.
+                if let Some(line) = command.strip_suffix('\\') {
+                    command = line.trim_end().to_string();
+                }
                 tense(format!("Running `{command}`"), format!("Ran `{command}`"))
             }
             "glob" => {
@@ -269,6 +273,13 @@ pub fn result_summary(name: &str, result: &str) -> String {
 
     if failed {
         let first = result.lines().next().unwrap_or("");
+        // The tool's own words run "exit exit status: 2:".
+        if let Some(code) = first
+            .strip_prefix("exit exit status: ")
+            .or_else(|| first.strip_prefix("exit exit code: "))
+        {
+            return format!("exit {}", code.trim_end_matches(':'));
+        }
         let mut summary: String = first.chars().take(120).collect();
         if first.chars().count() > 120 {
             summary.push('…');
@@ -487,7 +498,11 @@ mod tests {
     #[test]
     fn failures_surface_the_reason() {
         let summary = result_summary("bash", "exit exit code: 3:\nboom");
-        assert!(summary.starts_with("exit"));
+        assert_eq!(summary, "exit 3");
+        assert_eq!(
+            result_summary("bash", "exit exit status: 2:\nno rule"),
+            "exit 2"
+        );
         assert_eq!(
             result_summary("edit_file", "error: denied by user"),
             "error: denied by user"

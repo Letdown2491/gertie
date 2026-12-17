@@ -45,12 +45,25 @@ const OVERLAY_MAX: f32 = 620.;
 /// side opens over the words instead.
 const WORDS_MIN: f32 = 420.;
 
-/// The split: the window halves at the seam, the sidebar and the
-/// words on the left, the work on the right. The words' width, or
+/// The open work side's share of the window, and its bounds: a side
+/// panel, never an equal half.
+const WORK_SHARE: f32 = 0.38;
+const WORK_MIN: f32 = 420.;
+const WORK_MAX: f32 = 620.;
+/// The work side's margins below its header, where the face no longer
+/// needs the room.
+const WORK_PAD: f32 = 28.;
+
+/// The words' width under which the composer keeps its two rows.
+const COMPOSER_SLIM_MIN: f32 = 580.;
+
+/// The split while the work side is open: it takes its share and the
+/// sidebar its own, the words keep the rest. The words' width, or
 /// `None` when that would leave them under a readable width (the work
 /// side then opens over the words).
 pub(crate) fn words_share(viewport: f32, sidebar: f32) -> Option<f32> {
-    let words = viewport / 2. - sidebar;
+    let work = (viewport * WORK_SHARE).clamp(WORK_MIN, WORK_MAX);
+    let words = viewport - sidebar - work;
     (words >= WORDS_MIN).then_some(words)
 }
 
@@ -115,8 +128,14 @@ pub(crate) struct WorkView {
 }
 
 /// A numbered mark: outlined when done, filled blue while live.
-pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div {
-    let text = if on_ink { pal.ink_text } else { pal.text };
+pub(crate) fn mark(number: usize, state: MarkState, on_ink: bool, pal: Palette) -> Div {
+    let color = match state {
+        MarkState::Rest if on_ink => pal.ink_muted,
+        MarkState::Rest => pal.text_muted,
+        MarkState::Running => pal.live,
+        MarkState::Waiting => pal.wait,
+        MarkState::Failed => pal.danger,
+    };
     let base = div()
         .flex_shrink_0()
         .size(px(20.))
@@ -128,11 +147,39 @@ pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div
         .text_size(px(11.))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .child(number.to_string());
-    if live {
-        base.bg(pal.seal).text_color(pal.seal_text)
-    } else {
-        base.border_1().border_color(text).text_color(text)
+    base.border_1().border_color(color).text_color(color)
+}
+
+/// What a step's number says about it, in the palette's one meaning
+/// per hue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkState {
+    Rest,
+    Running,
+    Waiting,
+    Failed,
+}
+
+impl MarkState {
+    /// Whether the number pulses: something is happening, or asked.
+    pub fn pulses(self) -> bool {
+        matches!(self, MarkState::Running | MarkState::Waiting)
     }
+}
+
+/// "4 steps", "2 files": what a turn did, the parts that are zero left
+/// out.
+fn step_words(steps: usize, changed: usize) -> Vec<String> {
+    let count = |count: usize, one: &str, many: &str| {
+        (count > 0).then(|| format!("{count} {}", if count == 1 { one } else { many }))
+    };
+    [
+        count(steps, "step", "steps"),
+        count(changed, "file", "files"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The +/- density bar: blue blocks added, red blocks removed.
@@ -643,19 +690,22 @@ impl ChatView {
     pub(crate) fn mark_link(
         &self,
         number: usize,
-        live: bool,
+        state: MarkState,
         on_ink: bool,
         call: usize,
         scope: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let pal = ink::palette(cx);
+        let pal = match ink::palette(cx) {
+            pal if on_ink => pal.on_ink(),
+            pal => pal,
+        };
         let target = if on_ink {
             "Show the words that led here"
         } else {
             "Show this step's work"
         };
-        let base = mark(number, live, on_ink, pal)
+        let base = mark(number, state, on_ink, pal)
             .id(SharedString::from(format!("mark-{scope}-{call}-{number}")))
             .test_support()
             .cursor_pointer()
@@ -669,7 +719,7 @@ impl ChatView {
                     this.reveal_card(call, number, cx);
                 }
             }));
-        if live {
+        if state.pulses() {
             pulsing(
                 base,
                 SharedString::from(format!("blink-{scope}-{call}-{number}")),
@@ -680,12 +730,21 @@ impl ChatView {
         }
     }
 
+    /// Opens the work side. The memory panel has its place while it
+    /// shows, so it gives it back.
+    pub(crate) fn open_work(&mut self) {
+        self.work_open = true;
+        if self.panel == Panel::Memory {
+            self.panel = Panel::None;
+        }
+    }
+
     /// A words mark was clicked: the work side shows that turn, opens if
     /// it was folded, scrolls to the card and lights it briefly.
     pub fn reveal_card(&mut self, call: usize, number: usize, cx: &mut Context<Self>) {
         let (start, _) = self.span_around(call);
         self.scroll_to_call = Some(call);
-        self.work_open = true;
+        self.open_work();
         self.flash = Some((Flash::Card { start, number }, std::time::Instant::now()));
         self.schedule_flash_end(cx);
         cx.notify();
@@ -770,12 +829,13 @@ impl ChatView {
         h_flex()
             .gap_2()
             .items_center()
-            .children(
-                self.mark_of(index)
-                    .map(|number| self.mark_link(number, true, false, index, "pointer", cx)),
-            )
+            .children(self.mark_of(index).map(|number| {
+                self.mark_link(number, MarkState::Waiting, false, index, "pointer", cx)
+            }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .font_family(ink::SERIF)
                     .text_size(px(16.))
                     .text_color(pal.wait)
@@ -973,7 +1033,7 @@ impl ChatView {
                     .px_1()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(if pending { pal.seal } else { pal.text_muted })
+                    .border_color(if pending { pal.wait } else { pal.text_muted })
                     .text_color(if pending { pal.wait } else { pal.text_muted })
                     .font_family(ink::SERIF)
                     .text_size(px(12.))
@@ -1229,16 +1289,31 @@ impl ChatView {
     fn work_headline(&self, view: &WorkView, pal: Palette) -> (String, Option<AnyElement>) {
         let (sentence, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
         let steps = view.shape.work().count();
-        let headline = if steps == 0 && changed == 0 {
-            sentence
-        } else {
-            let step_word = if steps == 1 { "step" } else { "steps" };
-            let file_word = if changed == 1 {
-                "file changed"
+        // A card that needs an answer is the headline while it waits.
+        let waiting = self.turns[view.start..view.end]
+            .iter()
+            .filter(|turn| {
+                matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
+                    if !matches!(self.kind_of_call(call), Kind::Ask | Kind::Memory))
+            })
+            .count();
+        if waiting > 0 {
+            let words = if waiting == 1 {
+                "1 step needs an answer before the turn continues".to_string()
             } else {
-                "files changed"
+                format!("{waiting} steps need an answer before the turn continues")
             };
-            format!("{steps} {step_word}, {changed} {file_word}")
+            let status = div()
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .text_color(pal.wait)
+                .child(words)
+                .into_any_element();
+            return ("Waiting on you".into(), Some(status));
+        }
+        let headline = match (steps, changed) {
+            (0, 0) => sentence,
+            _ => step_words(steps, changed).join(", ") + if changed > 0 { " changed" } else { "" },
         };
         let mut parts: Vec<AnyElement> = Vec::new();
         let quiet = |text: String| {
@@ -1319,17 +1394,30 @@ impl ChatView {
         }
     }
 
-    /// How wide the words pane is: the window splits in half at the
-    /// seam, the sidebar and the words on the left, the work on the
-    /// right, so the words yield what the sidebar takes. `None` when
-    /// the work side is folded (or over the words) and the words take
-    /// the room.
+    /// How wide the words pane is beside the open work side. `None`
+    /// when the work side is folded (or over the words) and the words
+    /// take the room.
     pub(crate) fn words_width(&self, window: &Window, work_shown: bool) -> Option<f32> {
         if !work_shown {
             return None;
         }
         let viewport: f32 = window.viewport_size().width.into();
         Some(words_share(viewport, self.sidebar_width()).unwrap_or(WORDS_MIN))
+    }
+
+    /// Whether the words are too narrow for the composer's slim row:
+    /// its controls alone would fill it.
+    pub(crate) fn words_are_tight(&self, window: &Window, words: Option<f32>) -> bool {
+        let words = words.unwrap_or_else(|| {
+            let viewport: f32 = window.viewport_size().width.into();
+            let memory = if self.panel == Panel::Memory {
+                super::memory_panel::PANEL_WIDTH
+            } else {
+                0.
+            };
+            viewport - self.sidebar_width() - STRIP_WIDTH - memory
+        });
+        words < COMPOSER_SLIM_MIN
     }
 
     /// The work overlay's width in a narrow window: most of the room
@@ -1339,8 +1427,8 @@ impl ChatView {
         (viewport - self.sidebar_width() - STRIP_WIDTH - 24.).clamp(320., OVERLAY_MAX)
     }
 
-    /// Whether the window is too narrow for both panes: half of it,
-    /// less the sidebar, would leave the words under a readable width.
+    /// Whether the window is too narrow for both panes: the work side's
+    /// share would leave the words under a readable width.
     pub(crate) fn narrow(&self, window: &Window) -> bool {
         let viewport: f32 = window.viewport_size().width.into();
         words_share(viewport, self.sidebar_width()).is_none()
@@ -1350,11 +1438,8 @@ impl ChatView {
     pub(crate) fn seam_state(&self) -> SeamState {
         let (start, end) = self.latest_span();
         let shape = self.shape_of(start, end);
-        let steps = shape
-            .items
-            .iter()
-            .filter(|item| item.kind != Kind::Quiet)
-            .count();
+        // The same steps the work side numbers, so the two agree.
+        let steps = shape.work().count();
         let clock_words = {
             let elapsed = self.run_elapsed_total();
             let clock = clock(elapsed);
@@ -1604,7 +1689,11 @@ impl ChatView {
                             .top(px(y - 5.5))
                             .size(px(11.))
                             .rounded_full()
-                            .bg(pal.live);
+                            .bg(if seam.mood == Mood::Concerned {
+                                pal.wait
+                            } else {
+                                pal.live
+                            });
                         // Waiting on you pulses faster: it is asking.
                         let period = if seam.mood == Mood::Concerned {
                             900
@@ -1689,7 +1778,16 @@ impl ChatView {
             });
         let column = match at_left {
             Some(left) => column.left(px(left - COLUMN / 2.)),
-            None => column.right(px(STRIP_WIDTH - COLUMN / 2.)),
+            // Folded, the seam is the strip's edge, and the strip sits
+            // beside the memory panel while that shows.
+            None => {
+                let beside = if self.panel == Panel::Memory {
+                    super::memory_panel::PANEL_WIDTH
+                } else {
+                    0.
+                };
+                column.right(px(beside + STRIP_WIDTH - COLUMN / 2.))
+            }
         };
         div().absolute().inset_0().child(column).into_any_element()
     }
@@ -1729,6 +1827,11 @@ impl ChatView {
         });
     }
 
+    /// Scrolls the conversation back to its latest row.
+    pub fn scroll_transcript_to_end_for_test(&mut self) {
+        self.list_state.scroll_to_end();
+    }
+
     /// The work log's scroll: how far down, and how far it could go.
     pub fn work_scroll_for_test(&self) -> (f32, f32) {
         (
@@ -1752,7 +1855,8 @@ impl ChatView {
     /// "Back to now": scrolled up with the slim header, a way down to
     /// the latest, where the full header returns (#105).
     pub(crate) fn render_back_to_now(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.header_slim {
+        // Under the work side, laid over the words, it can't be reached.
+        if !self.header_slim || self.work_over_words {
             return None;
         }
         let pal = ink::palette(cx);
@@ -1898,10 +2002,23 @@ impl ChatView {
         let sentence = v_flex()
             .w_full()
             .min_w_0()
-            .children(
-                now.filter(|now| !now.is_empty())
-                    .map(|now| line(now, pal.text)),
-            )
+            .children(now.filter(|now| !now.is_empty()).map(|now| {
+                let waiting = self.streaming && self.waiting_on_human();
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .when(self.streaming, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if waiting { pal.wait } else { pal.live }),
+                        )
+                    })
+                    .child(line(now, pal.text))
+            }))
             .children(then.map(|then| line(then, pal.text_muted)));
         v_flex()
             .w_full()
@@ -1939,11 +2056,12 @@ impl ChatView {
             .map(|next| format!("Then: {}", clip(next)));
         if self.streaming {
             let now = if self.waiting_on_human() {
-                "Now: waiting on you.".to_string()
+                "Waiting on you".to_string()
             } else if let Some(goal) = self.status_facts.goal.as_deref() {
-                format!("Now: {}", clip(goal))
+                clip(goal)
             } else {
-                format!("Now: {}.", self.seam_state().verb)
+                let verb = self.seam_state().verb;
+                format!("{}{}", verb[..1].to_uppercase(), &verb[1..])
             };
             (Some(now), then)
         } else {
@@ -1972,7 +2090,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pal = ink::palette(cx);
+        let pal = ink::palette(cx).on_ink();
         let (sentence, changed, read) = self.turn_summary(view.start, view.end, &view.shape);
         let slim_sentence = sentence.clone();
         // The header states the work in counts, not prose (#redesign
@@ -2043,20 +2161,23 @@ impl ChatView {
                         .items_end()
                         .gap_3()
                         .child(div().flex_1().min_w_0().child(header_line))
-                        .when(view.running, |row| {
-                            row.child(
-                                div()
-                                    .font_family(ink::SANS)
-                                    .text_size(px(12.))
-                                    .text_color(pal.ink_muted)
-                                    .child(counts.clone()),
-                            )
-                        })
-                        .children(learned),
+                        .children(learned)
+                        .child(
+                            Button::new("work-fold")
+                                .icon(IconName::ChevronRight)
+                                .small()
+                                .custom(pal.ink_button(false, cx))
+                                .tooltip("Fold the work side")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.work_open = false;
+                                    this.work_held = false;
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 // The list names every file, so the header carries no chips
                 // (#101): the now line while running, nothing more when done.
-                .when(view.running, |header| {
+                .when(view.running && !self.waiting_on_human(), |header| {
                     header.child(self.render_now_line(&view, pal))
                 })
         };
@@ -2068,6 +2189,17 @@ impl ChatView {
         let mut card_indices: Vec<usize> = Vec::new();
         for item in &view.shape.items {
             let Some(number) = item.number else { continue };
+            // The reply field needs the window to exist, so it is made
+            // here rather than in the card's own render.
+            if matches!(
+                self.turns.get(item.index),
+                Some(Turn::Tool {
+                    status: ToolStatus::Pending(_),
+                    ..
+                })
+            ) {
+                self.approval_reply_for(item.index, window, cx);
+            }
             let Some(Turn::Tool {
                 call,
                 status: status @ ToolStatus::Pending(_),
@@ -2091,17 +2223,27 @@ impl ChatView {
                     .rounded(px(14.))
                     .border_1()
                     .border_color(pal.wait)
-                    .bg(pal.ink_raised)
+                    // A sheet of paper on the ink: it is a question, and
+                    // its text, diff and buttons are the theme's own,
+                    // which read on paper in both modes.
+                    .bg(pal.paper_raised)
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(self.mark_link(number, true, true, item.index, "pending", cx))
+                            .child(self.mark_link(
+                                number,
+                                MarkState::Waiting,
+                                false,
+                                item.index,
+                                "pending",
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .font_family(ink::SANS)
                                     .text_size(px(12.5))
-                                    .text_color(pal.wait)
+                                    .text_color(ink::palette(cx).wait)
                                     .child("waiting on you"),
                             ),
                     )
@@ -2131,7 +2273,9 @@ impl ChatView {
                         Button::new("work-commit")
                             .label("Commit these changes")
                             .small()
-                            .primary()
+                            .custom(pal.ink_button(true, cx))
+                            // The kit paints a custom color at a fifth.
+                            .bg(pal.ink_text)
                             .tooltip("Put the commit command in the composer, ready to send")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(template) = this
@@ -2151,7 +2295,7 @@ impl ChatView {
                         Button::new("work-sent")
                             .label("What Gertie sent")
                             .small()
-                            .ghost()
+                            .custom(pal.ink_button(false, cx))
                             .tooltip("The exact request, section by section, with its tokens")
                             .on_click(cx.listener(move |this, _, _, cx| this.open_sent(start, cx))),
                     )
@@ -2163,7 +2307,9 @@ impl ChatView {
                             Button::new("work-review")
                                 .label("Review the whole diff")
                                 .small()
-                                .outline()
+                                .custom(pal.ink_button(false, cx))
+                                .border_1()
+                                .border_color(pal.control)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_turn_diff(index, window, cx)
                                 })),
@@ -2179,8 +2325,8 @@ impl ChatView {
             .track_scroll(&self.work_scroll)
             .pt_5()
             .pb_4()
-            .pl(px(FACE_DISC / 2. + 28.))
-            .pr(px(36.))
+            .pl(px(WORK_PAD))
+            .pr(px(WORK_PAD))
             .gap_4()
             .children(cards)
             .children(actions);
@@ -2255,7 +2401,18 @@ impl ChatView {
         let head = h_flex()
             .gap_3()
             .items_center()
-            .child(self.mark_link(number, live, true, first, "edit", cx))
+            .child(self.mark_link(
+                number,
+                if live {
+                    MarkState::Running
+                } else {
+                    MarkState::Rest
+                },
+                true,
+                first,
+                "edit",
+                cx,
+            ))
             .child(
                 div()
                     .min_w_0()
@@ -2340,7 +2497,7 @@ impl ChatView {
             .rounded(px(14.))
             .border_1()
             .border_color(if live {
-                pal.seal.opacity(0.7)
+                pal.live.opacity(0.7)
             } else {
                 pal.ink_line
             })
@@ -2369,7 +2526,7 @@ impl ChatView {
                         .border_color(pal.ink_line)
                         .px_3()
                         .py_2()
-                        .child(diff_element(patch, cx))
+                        .child(diff_element(patch, pal.ink_muted, pal, cx))
                 }))
             })
             .into_any_element()
@@ -2532,10 +2689,10 @@ impl ChatView {
             .filter(|_| running)
             .map(|started| clock(started.elapsed()))
             .unwrap_or_default();
-        let edge = match (&verdict, running) {
-            (_, true) => pal.seal.opacity(0.7),
-            (Some((true, _)), _) => pal.danger.opacity(0.6),
-            _ => pal.ink_line,
+        let (edge, state) = match (&verdict, running) {
+            (_, true) => (pal.live.opacity(0.7), MarkState::Running),
+            (Some((true, _)), _) => (pal.danger.opacity(0.6), MarkState::Failed),
+            _ => (pal.ink_line, MarkState::Rest),
         };
         v_flex()
             .id(SharedString::from(format!("run-card-{index}")))
@@ -2552,7 +2709,7 @@ impl ChatView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(self.mark_link(number, running, true, index, "run", cx))
+                    .child(self.mark_link(number, state, true, index, "run", cx))
                     .child(
                         div()
                             .flex_1()
@@ -2653,7 +2810,18 @@ impl ChatView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(self.mark_link(number, running, true, index, "step", cx))
+                    .child(self.mark_link(
+                        number,
+                        if running {
+                            MarkState::Running
+                        } else {
+                            MarkState::Rest
+                        },
+                        true,
+                        index,
+                        "step",
+                        cx,
+                    ))
                     .child(div().font_family(ink::SANS).text_size(px(13.)).child(label)),
             )
             .children(outcome.map(|outcome| {
@@ -2700,11 +2868,7 @@ impl ChatView {
                     ),
             );
         }
-        let now = if self.streaming {
-            pal.live
-        } else {
-            pal.ink_text
-        };
+        let now = self.now_color(pal);
         if !shown.is_empty() {
             row = row.child(div().flex_1().h(px(2.)).bg(pal.ink_line));
         }
@@ -2721,8 +2885,8 @@ impl ChatView {
             .gap_1()
             .pt_2()
             .pb_4()
-            .pl(px(FACE_DISC / 2. + 28.))
-            .pr(px(36.))
+            .pl(px(WORK_PAD))
+            .pr(px(WORK_PAD))
             .child(
                 h_flex()
                     .gap_3()
@@ -2746,6 +2910,15 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// The present's dot: running, waiting on the human, or at rest.
+    fn now_color(&self, pal: Palette) -> Hsla {
+        match (self.streaming, self.waiting_on_human()) {
+            (true, true) => pal.wait,
+            (true, false) => pal.live,
+            _ => pal.ink_text,
+        }
+    }
+
     /// The places the workspace can return to: each persisted question,
     /// with its first line for the tooltip.
     fn checkpoint_points(&self) -> Vec<(usize, String)> {
@@ -2765,7 +2938,7 @@ impl ChatView {
 
     /// The folded work side: a strip of ink with the way back open.
     pub(crate) fn render_work_strip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pal = ink::palette(cx);
+        let pal = ink::palette(cx).on_ink();
         let has_work = self.turns.iter().any(|turn| match turn {
             Turn::Tool { call, .. } => self.kind_of_call(call).numbered(),
             _ => false,
@@ -2775,9 +2948,7 @@ impl ChatView {
         let strip_meta = self.work_view().map(|view| {
             let steps = view.shape.work().count();
             let (_, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
-            let step_word = if steps == 1 { "step" } else { "steps" };
-            let file_word = if changed == 1 { "file" } else { "files" };
-            format!("{steps} {step_word} · {changed} {file_word}")
+            step_words(steps, changed)
         });
         v_flex()
             .id("work-strip")
@@ -2787,7 +2958,8 @@ impl ChatView {
             .h_full()
             .bg(pal.ink)
             .items_center()
-            .pt(px(self.header_height() - 10.))
+            // Clear of the face's label, which hangs half over the line.
+            .pt(px(self.header_height() + LABEL / 2. + 10.))
             .gap_3()
             .child(
                 v_flex()
@@ -2805,7 +2977,7 @@ impl ChatView {
                                 .font_family(ink::SANS)
                                 .text_size(px(10.))
                                 .text_color(pal.ink_muted.opacity(0.8))
-                                .child(meta),
+                                .children(meta.into_iter().map(|line| div().child(line))),
                         )
                     }),
             )
@@ -2818,14 +2990,18 @@ impl ChatView {
                             IconName::ChevronLeft
                         })
                         .small()
-                        .ghost()
+                        .custom(pal.ink_button(false, cx))
                         .tooltip(if self.work_open {
                             "Fold the work side"
                         } else {
                             "Open the work side on the last turn that did work"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.work_open = !this.work_open;
+                            if this.work_open && this.panel != Panel::Memory {
+                                this.work_open = false;
+                            } else {
+                                this.open_work();
+                            }
                             cx.notify();
                         })),
                 )
@@ -2835,11 +3011,7 @@ impl ChatView {
             .child({
                 let points = self.checkpoint_points();
                 let shown = points[points.len().saturating_sub(8)..].to_vec();
-                let now = if self.streaming {
-                    pal.live
-                } else {
-                    pal.ink_text
-                };
+                let now = self.now_color(pal);
                 v_flex()
                     .mt_4()
                     .items_center()
@@ -2945,13 +3117,22 @@ mod tests {
     }
 
     #[test]
-    fn the_window_halves_at_the_seam_whatever_the_sidebar() {
-        // 1920 wide: the seam at 960 with the rail or the full list.
-        assert_eq!(words_share(1920., 72.), Some(888.));
-        assert_eq!(words_share(1920., 240.), Some(720.));
+    fn the_work_is_a_side_panel_never_an_equal_half() {
+        // Wide: the work stops growing and the words take the rest.
+        assert_eq!(words_share(1920., 72.), Some(1228.));
+        assert_eq!(words_share(1920., 240.), Some(1060.));
+        // The mockup's window: 420 of work beside the rest.
+        assert_eq!(words_share(1100., 72.), Some(608.));
+        assert_eq!(words_share(1100., 240.), Some(440.));
         // Too little left for the words: the work opens over them.
-        assert_eq!(words_share(1100., 240.), None);
-        assert_eq!(words_share(1100., 72.), Some(478.));
+        assert_eq!(words_share(900., 240.), None);
+    }
+
+    #[test]
+    fn the_counts_leave_out_what_did_not_happen() {
+        assert_eq!(step_words(4, 2), vec!["4 steps", "2 files"]);
+        assert_eq!(step_words(1, 0), vec!["1 step"]);
+        assert!(step_words(0, 0).is_empty());
     }
 
     #[test]
