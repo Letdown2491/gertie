@@ -86,11 +86,12 @@ reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features 
 toml_edit = "0.25"
 # `gertie eval`: one throwaway fixture repo per scenario.
 tempfile = "3"
+# Draws the folded work side's words from the embedded fonts' outlines
+# (the toolkit does not turn text); already in the tree through the text
+# stack.
+ttf-parser = "0.25"
 
 [dev-dependencies]
 # The headless UI harness: window.input()/press() to drive the real
 # widget tree without a display.
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
-# Reads the embedded fonts' character maps: the circled numbers must
-# come from one face (already in the tree through the text stack).
-ttf-parser = "0.25"

@@ -835,6 +835,18 @@ impl SessionStore {
         rows.collect()
     }
 
+    /// How many messages `search` would find without its limit.
+    pub fn search_total(&self, query: &str) -> Result<usize, rusqlite::Error> {
+        let quoted = format!("\"{}\"", query.replace('"', "\"\""));
+        self.connection.lock().unwrap().query_row(
+            "SELECT count(*) FROM messages_fts
+             JOIN messages ON messages.rowid = messages_fts.rowid
+             WHERE messages_fts MATCH ?1",
+            [quoted],
+            |row| row.get::<_, i64>(0).map(|count| count as usize),
+        )
+    }
+
     /// Remembers a palette confirm: this query led to this session.
     /// The MRU table behind the palette's ranking: the thread you
     /// last picked for a query ranks higher when you type that query
@@ -2208,6 +2220,12 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_title, "compaction debugging");
         assert!(hits[0].snippet.contains("safe_tail"));
+        // The total counts past the limit.
+        store
+            .append_message(session, None, Role::User, "safe_tail again")
+            .unwrap();
+        assert_eq!(store.search("safe_tail", 1).unwrap().len(), 1);
+        assert_eq!(store.search_total("safe_tail").unwrap(), 2);
         // Quoting means punctuation can't inject FTS syntax.
         let hits = store.search("\"weird; AND OR (query)", 10).unwrap();
         assert!(hits.is_empty());

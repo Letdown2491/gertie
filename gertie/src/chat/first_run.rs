@@ -295,39 +295,46 @@ impl ChatView {
         let asking = matches!(run.step, Step::Asking);
         let environment = provider.and_then(key_in_environment);
 
-        let chips = h_flex().flex_wrap().gap_2().children(
-            PROVIDERS
-                .iter()
-                .map(|provider| provider.label)
-                .chain(["Local"])
-                .enumerate()
-                .map(|(at, label)| {
-                    let on = at == run.provider;
-                    h_flex()
-                        .id(SharedString::from(format!("first-run-provider-{at}")))
-                        .test_support()
-                        .gap_2()
-                        .items_center()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(if on { pal.live } else { pal.line })
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(if on { pal.text } else { pal.text_muted })
-                        .hover(|chip| chip.text_color(pal.text))
-                        .child(div().size(px(7.)).rounded_full().bg(if on {
-                            pal.live
-                        } else {
-                            pal.control
-                        }))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.first_run_provider(at, window, cx)
-                        }))
-                }),
-        );
+        let chips = h_flex()
+            .flex_wrap()
+            .gap(px(9.))
+            .pt(px(20.))
+            .pb(px(18.))
+            .children(
+                PROVIDERS
+                    .iter()
+                    .map(|provider| provider.label)
+                    .chain(["Local"])
+                    .enumerate()
+                    .map(|(at, label)| {
+                        let on = at == run.provider;
+                        h_flex()
+                            .id(SharedString::from(format!("first-run-provider-{at}")))
+                            .test_support()
+                            .gap(px(7.))
+                            .items_center()
+                            .px(px(14.))
+                            .py(px(5.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if on { pal.live } else { pal.line })
+                            .bg(if on { pal.picked } else { pal.square_on })
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .line_height(relative(1.3))
+                            .text_color(if on { pal.picked_text } else { pal.text })
+                            .hover(|chip| chip.border_color(pal.live))
+                            .child(div().size(px(7.)).rounded_full().bg(if on {
+                                pal.live
+                            } else {
+                                pal.faint
+                            }))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.first_run_provider(at, window, cx)
+                            }))
+                    }),
+            );
 
         let go = Button::new("first-run-go")
             .label(match (asking, provider.is_some()) {
@@ -337,17 +344,23 @@ impl ChatView {
             })
             .primary()
             .disabled(asking)
+            .xsmall()
+            .h(px(37.))
+            .px(px(20.))
+            .rounded(px(10.))
+            .text_size(px(13.))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| this.first_run_ask(cx)));
         let words = |text: String| {
             div()
-                .text_size(px(12.))
-                .line_height(relative(1.55))
+                .text_size(px(12.5))
+                .line_height(relative(1.6))
                 .text_color(pal.text_muted)
                 .child(text)
         };
         let field = h_flex()
             .w_full()
-            .gap_2()
+            .gap(px(9.))
             .items_center()
             .child(match (provider, environment) {
                 (Some(_), None) => div()
@@ -355,7 +368,26 @@ impl ChatView {
                     .test_support()
                     .flex_1()
                     .min_w_0()
-                    .children(run.key.as_ref().map(|key| Input::new(key).w_full()))
+                    .children(run.key.as_ref().map(|key| {
+                        h_flex()
+                            .w_full()
+                            .h(px(37.))
+                            .px(px(4.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(pal.line)
+                            .bg(pal.well)
+                            .font_family(ink::MONO)
+                            .text_size(px(12.5))
+                            .child(
+                                Input::new(key)
+                                    .small()
+                                    .appearance(false)
+                                    .w_full()
+                                    .font_family(ink::MONO)
+                                    .text_size(px(12.5)),
+                            )
+                    }))
                     .into_any_element(),
                 (Some(_), Some(name)) => div()
                     .id("first-run-key-found")
@@ -390,6 +422,7 @@ impl ChatView {
                         .id("first-run-models")
                         .test_support()
                         .w_full()
+                        .pt(px(14.))
                         .gap_2()
                         .child(words("Which model? Click one to start.".into()))
                         .children(
@@ -404,7 +437,8 @@ impl ChatView {
                                     let choice = choice.clone();
                                     Button::new(SharedString::from(format!("first-run-model-{at}")))
                                         .label(choice.model.clone())
-                                        .small()
+                                        .xsmall()
+                                        .h(px(26.))
                                         .outline()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.first_run_save(choice.clone(), cx)
@@ -420,87 +454,160 @@ impl ChatView {
             _ => None,
         };
 
-        v_flex()
-            .id("first-run")
-            .test_support()
-            .w_full()
-            .max_w(px(540.))
-            .mx_8()
-            .p_6()
-            .gap_4()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(pal.line)
-            .bg(pal.paper_raised)
-            .font_family(ink::SANS)
+        // What happens to the key, with the file it lands in.
+        let config = crate::config::Config::path()
+            .map(|path| tildify(&path))
+            .unwrap_or_else(|| "~/.config/gertie/config.toml".into());
+        let code = |text: String, at: std::ops::Range<usize>| {
+            gpui_kit::StyledText::new(text)
+                .with_highlights([(
+                    at.clone(),
+                    gpui_kit::HighlightStyle {
+                        color: Some(pal.text_muted),
+                        ..Default::default()
+                    },
+                )])
+                .with_font_family_overrides([(at, ink::MONO.into())])
+        };
+        let stored = "Stored in ";
+        let note = match (provider, environment) {
+            (Some(_), None) => code(
+                format!(
+                    "{stored}{config}. Nothing leaves this machine until you ask for something."
+                ),
+                stored.len()..stored.len() + config.len(),
+            ),
+            _ => code(
+                "Nothing leaves this machine until you ask for something.".into(),
+                0..0,
+            ),
+        };
+        let have = "Already have a key?";
+        let read = format!("{have} It is read from ");
+        let hint = provider.filter(|_| environment.is_none()).map(|provider| {
+            let text = format!("{read}{}.", provider.key_env);
+            let key = read.len()..read.len() + provider.key_env.len();
+            gpui_kit::StyledText::new(text)
+                .with_highlights([
+                    (
+                        0..have.len(),
+                        gpui_kit::HighlightStyle {
+                            color: Some(pal.text),
+                            font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ),
+                    // Its own run, or the face below doesn't reach it.
+                    (key.clone(), pal.text_muted.into()),
+                ])
+                .with_font_family_overrides([(key, ink::MONO.into())])
+        });
+
+        // The setup has the words side to itself: there is no chat to
+        // name, and nothing to type to yet.
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(pal.paper)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(20.))
             .child(
                 v_flex()
-                    .gap_1p5()
+                    .id("first-run")
+                    .test_support()
+                    .w_full()
+                    .max_w(px(520.))
+                    .px(px(30.))
+                    .pt(px(30.))
+                    .pb(px(26.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(pal.line)
+                    .bg(pal.card)
+                    .font_family(ink::SANS)
                     .child(
                         div()
                             .font_family(ink::SERIF)
-                            .text_size(px(21.))
+                            .text_size(px(23.))
+                            .line_height(relative(1.25))
                             .text_color(pal.text)
                             .child(FIRST_RUN_HEADLINE),
                     )
-                    .child(words(
-                        "Pick a provider and paste a key. That is the whole setup. You can \
-                         change any of it later in settings."
-                            .into(),
-                    )),
-            )
-            .child(chips)
-            .child(field)
-            .children(picker)
-            .when_some(
-                match &run.step {
-                    Step::Failed(error) => Some(error.clone()),
-                    _ => None,
-                },
-                |card, error| {
-                    card.child(
-                        div()
-                            .id("first-run-error")
-                            .test_support()
-                            .text_size(px(12.))
-                            .line_height(relative(1.5))
-                            .text_color(pal.danger)
-                            .child(error),
-                    )
-                },
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
                     .child(
-                        words(match provider {
-                            Some(provider) if environment.is_none() => format!(
-                                "Kept in Gertie's own config file, readable only by you. A key \
-                                 in {} works too.",
-                                provider.key_env
-                            ),
-                            _ => "Nothing leaves this machine until you ask for something.".into(),
-                        })
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.)),
-                    )
-                    .child(
-                        Button::new("empty-state-configure")
-                            .label("Something else")
-                            .xsmall()
-                            .ghost()
-                            .tooltip(
-                                "Any other OpenAI-compatible or Anthropic address, in settings",
+                        div().pt(px(9.)).max_w(px(380.)).child(
+                            words(
+                                "Pick a provider and paste a key. That is the whole setup. You \
+                                 can change any of it later in settings."
+                                    .into(),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(window, cx);
-                                this.settings_panel.update(cx, |panel, cx| {
-                                    panel.show_section(SettingsSection::Endpoints, cx)
-                                });
-                            })),
+                            .text_size(px(13.)),
+                        ),
+                    )
+                    .child(chips)
+                    .child(field)
+                    .children(picker)
+                    .when_some(
+                        match &run.step {
+                            Step::Failed(error) => Some(error.clone()),
+                            _ => None,
+                        },
+                        |card, error| {
+                            card.child(
+                                div()
+                                    .id("first-run-error")
+                                    .test_support()
+                                    .pt(px(14.))
+                                    .text_size(px(12.))
+                                    .line_height(relative(1.5))
+                                    .text_color(pal.danger)
+                                    .child(error),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .pt(px(14.))
+                            .text_size(px(11.5))
+                            .line_height(relative(1.6))
+                            .text_color(pal.faint)
+                            .child(note),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt(px(18.))
+                            .gap_3()
+                            .items_center()
+                            .text_size(px(12.))
+                            .text_color(pal.text_muted)
+                            .child(div().flex_1().min_w_0().children(hint))
+                            .child(
+                                div()
+                                    .id("empty-state-configure")
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.faint)
+                                    .hover(|link| link.text_color(pal.text))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(
+                                            "Any other OpenAI-compatible or Anthropic address, \
+                                             in settings",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .child("Something else")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx);
+                                        this.settings_panel.update(cx, |panel, cx| {
+                                            panel.show_section(SettingsSection::Endpoints, cx)
+                                        });
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()

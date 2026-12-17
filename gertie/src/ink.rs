@@ -5,8 +5,10 @@
 //! Day), and the embedded fonts, so every kit widget and every gertie
 //! surface paints from the same values.
 
-use gpui_kit::component::button::ButtonCustomVariant;
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::prelude::*;
 use gpui_kit::{App, Hsla, SharedString, rgb};
 use std::rc::Rc;
 
@@ -76,6 +78,57 @@ pub struct Palette {
     pub solid: Hsla,
     /// Text on the solid control.
     pub solid_text: Hsla,
+    /// The quietest words: paths, hints, clocks.
+    pub faint: Hsla,
+    /// The same on ink.
+    pub ink_faint: Hsla,
+    /// The prose itself, a shade under the interface's own text.
+    pub prose: Hsla,
+    /// What you said: its bubble, the bubble's edge, its words.
+    pub bubble: Hsla,
+    pub bubble_line: Hsla,
+    pub bubble_text: Hsla,
+    /// A chat's or project's square on the rail, at rest and chosen.
+    pub square: Hsla,
+    pub square_on: Hsla,
+    pub square_line: Hsla,
+    /// An outlined button's ground.
+    pub button: Hsla,
+    /// What is typed or run: fields, and the command in its box.
+    pub well: Hsla,
+    /// A dialog's ground, and the list of sections beside it.
+    pub sheet: Hsla,
+    pub sheet_nav: Hsla,
+    /// A card in the words that asks something.
+    pub card: Hsla,
+    /// A card on ink, and one folded to a line.
+    pub ink_card: Hsla,
+    pub ink_fold: Hsla,
+    /// A step's number at rest, on ink.
+    pub ink_ring: Hsla,
+    /// The folded work side.
+    pub strip: Hsla,
+    /// A switch that is on.
+    pub switch_on: Hsla,
+    /// A step's sentence on ink, and the file it names.
+    pub ink_label: Hsla,
+    pub ink_em: Hsla,
+    /// A count in a quiet line.
+    pub count: Hsla,
+    /// "the work", down the strip.
+    pub upright: Hsla,
+    /// The edge of a button on ink.
+    pub edge: Hsla,
+    /// The mode chip in the composer.
+    pub chip: Hsla,
+    /// A cited file's name on a memory that needs a look.
+    pub cite: Hsla,
+    /// A picked choice: its ground and its words.
+    pub picked: Hsla,
+    pub picked_text: Hsla,
+    /// The words of an added and a removed line of a diff.
+    pub added: Hsla,
+    pub removed: Hsla,
 }
 
 impl Palette {
@@ -90,7 +143,34 @@ impl Palette {
             danger: night.danger,
             pass: night.pass,
             rest: night.rest,
+            // The face sits on the ink itself, with a pale ring.
+            disc: self.ink,
+            text: self.ink_text,
+            text_muted: self.ink_muted,
+            text_past: self.ink_faint,
+            faint: self.ink_faint,
+            line: self.ink_line,
+            button: self.ink_card,
+            well: self.ink_raised,
+            control: self.edge,
+            solid: night.solid,
+            solid_text: night.solid_text,
+            square_on: self.ink_raised,
+            vermilion: night.vermilion,
+            added: night.added,
+            removed: night.removed,
+            count: night.count,
             ..self
+        }
+    }
+
+    /// The hairline beside the rail: ink's own in Night, where the rail
+    /// is darker than the words.
+    pub fn rail_line(&self) -> Hsla {
+        if self.rail == self.paper {
+            self.line
+        } else {
+            self.ink_line
         }
     }
 
@@ -113,27 +193,113 @@ impl Palette {
     }
 }
 
+/// The outlined button of the dialogs and cards: quiet words on its own
+/// ground. `solid` is the one choice the card leads with.
+pub fn quiet_button(button: Button, solid: bool, cx: &App) -> Button {
+    quiet_button_in(palette(cx), button, solid, cx)
+}
+
+/// The same on the work side.
+pub fn ink_quiet_button(button: Button, solid: bool, cx: &App) -> Button {
+    quiet_button_in(palette(cx).on_ink(), button, solid, cx)
+}
+
+fn quiet_button_in(pal: Palette, button: Button, solid: bool, cx: &App) -> Button {
+    let variant = ButtonCustomVariant::new(cx);
+    let (variant, ground, edge) = if solid {
+        (
+            variant
+                .color(pal.solid)
+                .foreground(pal.solid_text)
+                .hover(pal.solid.opacity(0.9))
+                .active(pal.solid.opacity(0.8)),
+            pal.solid,
+            pal.solid,
+        )
+    } else {
+        (
+            variant
+                .foreground(pal.text_muted)
+                .hover(pal.square_on)
+                .active(pal.square_on),
+            pal.button,
+            pal.line,
+        )
+    };
+    button
+        .custom(variant)
+        // Its label takes the size's own text, 12px here.
+        .xsmall()
+        .h(gpui_kit::px(28.))
+        .px(gpui_kit::px(12.))
+        .text_size(gpui_kit::px(11.5))
+        .rounded(gpui_kit::px(8.))
+        .border_1()
+        .border_color(edge)
+        // The kit paints a custom color at a fifth.
+        .bg(ground)
+}
+
+/// A choice between a few words, joined into one control: the chosen
+/// one is filled. Each segment is `(id, word, chosen)`.
+pub fn segments<V: 'static>(
+    choices: impl IntoIterator<Item = (SharedString, &'static str, bool)>,
+    on_pick: impl Fn(&mut V, usize, &mut gpui_kit::Context<V>) + Clone + 'static,
+    cx: &gpui_kit::Context<V>,
+) -> gpui_kit::Div {
+    let pal = palette(cx);
+    let mut row = gpui_kit::div()
+        .flex()
+        .flex_shrink_0()
+        .rounded(gpui_kit::px(8.))
+        .border_1()
+        .border_color(pal.line)
+        .overflow_hidden();
+    for (at, (id, word, chosen)) in choices.into_iter().enumerate() {
+        let pick = on_pick.clone();
+        row = row.child(
+            gpui_kit::div()
+                .id(id)
+                .test_support()
+                .px(gpui_kit::px(11.))
+                .py(gpui_kit::px(5.))
+                .text_size(gpui_kit::px(11.5))
+                .line_height(gpui_kit::relative(1.25))
+                .cursor_pointer()
+                .when(at > 0, |segment| {
+                    segment.border_l_1().border_color(pal.line)
+                })
+                .text_color(if chosen { pal.text } else { pal.text_muted })
+                .when(chosen, |segment| segment.bg(pal.square_on))
+                .hover(|segment| segment.text_color(pal.text))
+                .on_click(cx.listener(move |view, _, _, cx| pick(view, at, cx)))
+                .child(word),
+        );
+    }
+    row
+}
+
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
 
 pub fn night() -> Palette {
     Palette {
-        rail: hex(0x1A1917),
-        paper: hex(0x23211E),
-        paper_raised: hex(0x2A2824),
-        ink: hex(0x161513),
-        ink_raised: hex(0x1E1D1A),
-        disc: hex(0x2C2A26),
-        line: hex(0x34312C),
-        ink_line: hex(0x2E2C28),
-        control: hex(0x4A463F),
-        text: hex(0xECE7DC),
-        text_muted: hex(0xA8A296),
-        text_past: hex(0x8E887C),
-        ink_text: hex(0xEDE9DF),
-        ink_muted: hex(0xA39E92),
-        ink_body: hex(0xB9B4A9),
+        rail: hex(0x0E0F11),
+        paper: hex(0x1A1B1E),
+        paper_raised: hex(0x202226),
+        ink: hex(0x131417),
+        ink_raised: hex(0x0F1012),
+        disc: hex(0x141519),
+        line: hex(0x26282D),
+        ink_line: hex(0x1F2125),
+        control: hex(0x2C2F35),
+        text: hex(0xE7E5E0),
+        text_muted: hex(0x8B8E94),
+        text_past: hex(0x8B8E94),
+        ink_text: hex(0xE7E5E0),
+        ink_muted: hex(0x8B8E94),
+        ink_body: hex(0xC9CCD1),
         vermilion: hex(0xE0704F),
         live: hex(0x5B8DD6),
         wait: hex(0xE0A03C),
@@ -143,8 +309,38 @@ pub fn night() -> Palette {
         seal: hex(0xB5432A),
         seal_text: hex(0xF6EFE4),
         link: hex(0xA9C4E8),
-        solid: hex(0xECE7DC),
-        solid_text: hex(0x1A1917),
+        solid: hex(0xE7E5E0),
+        solid_text: hex(0x14151A),
+        faint: hex(0x5F6268),
+        ink_faint: hex(0x5F6268),
+        prose: hex(0xDEDBD4),
+        bubble: hex(0x22242A),
+        bubble_line: hex(0x2B2E35),
+        bubble_text: hex(0xC9CCD1),
+        square: hex(0x141519),
+        square_on: hex(0x20222A),
+        square_line: hex(0x33363F),
+        button: hex(0x17181B),
+        well: hex(0x0F1012),
+        sheet: hex(0x16171A),
+        sheet_nav: hex(0x131417),
+        card: hex(0x1C1E22),
+        ink_card: hex(0x17181C),
+        ink_fold: hex(0x15161A),
+        ink_ring: hex(0x33363D),
+        strip: hex(0x101113),
+        switch_on: hex(0x2F5FA8),
+        ink_label: hex(0xD3D1CB),
+        ink_em: hex(0xDFE7F4),
+        count: hex(0xB7B9BE),
+        upright: hex(0xC4C2BB),
+        edge: hex(0x26282D),
+        chip: gpui_kit::transparent_black(),
+        cite: hex(0xB9A06A),
+        picked: hex(0x1E2836),
+        picked_text: hex(0xCFE0F7),
+        added: hex(0xBCD2EF),
+        removed: hex(0xEFC3C0),
     }
 }
 
@@ -176,6 +372,36 @@ pub fn day() -> Palette {
         link: hex(0x2F4A6B),
         solid: hex(0x1D1C1A),
         solid_text: hex(0xF3F0E8),
+        faint: hex(0x8A857A),
+        ink_faint: hex(0x8E887C),
+        prose: hex(0x2B2925),
+        bubble: hex(0xE8E3D6),
+        bubble_line: hex(0xDDD6C6),
+        bubble_text: hex(0x4A463F),
+        square: hex(0xEAE6DB),
+        square_on: hex(0xE2DDCF),
+        square_line: hex(0xCFC8B8),
+        button: hex(0xFBFAF6),
+        well: hex(0xEFEADE),
+        sheet: hex(0xFBFAF6),
+        sheet_nav: hex(0xF3F0E8),
+        card: hex(0xFBFAF6),
+        ink_card: hex(0x242320),
+        ink_fold: hex(0x201F1D),
+        ink_ring: hex(0x3A3833),
+        strip: hex(0x1C1B19),
+        switch_on: hex(0x2F5FA8),
+        ink_label: hex(0xD3D1CB),
+        ink_em: hex(0xDFE7F4),
+        count: hex(0x3F3C35),
+        upright: hex(0xCFCBC1),
+        edge: hex(0x3A3833),
+        chip: hex(0xEFEADE),
+        cite: hex(0xB9A06A),
+        picked: hex(0xDFE8F5),
+        picked_text: hex(0x1F4378),
+        added: hex(0x1F4378),
+        removed: hex(0x7E2A1B),
     }
 }
 
@@ -203,60 +429,61 @@ const THEMES: &str = r##"{
       "radius": 8,
       "radius.lg": 14,
       "colors": {
-        "background": "#23211E",
-        "foreground": "#ECE7DC",
-        "border": "#34312C",
-        "accent.background": "#312E2A",
-        "accent.foreground": "#ECE7DC",
-        "muted.background": "#2A2824",
-        "muted.foreground": "#A8A296",
-        "secondary.background": "#2A2824",
-        "secondary.hover.background": "#312E2A",
-        "secondary.active.background": "#383530",
-        "secondary.foreground": "#ECE7DC",
-        "primary.background": "#ECE7DC",
-        "primary.hover.background": "#F6F2EA",
-        "primary.active.background": "#D9D3C7",
-        "primary.foreground": "#1A1917",
-        "popover.background": "#2A2824",
-        "popover.foreground": "#ECE7DC",
-        "input.border": "#4A463F",
-        "ring": "#A8A296",
-        "caret": "#ECE7DC",
-        "selection.background": "#A9C4E844",
+        "background": "#1A1B1E",
+        "foreground": "#E7E5E0",
+        "border": "#26282D",
+        "accent.background": "#20222A",
+        "accent.foreground": "#E7E5E0",
+        "muted.background": "#202226",
+        "muted.foreground": "#8B8E94",
+        "secondary.background": "#17181B",
+        "secondary.hover.background": "#20222A",
+        "secondary.active.background": "#2B2E35",
+        "secondary.foreground": "#E7E5E0",
+        "primary.background": "#E7E5E0",
+        "primary.hover.background": "#F3F1EC",
+        "primary.active.background": "#CFCDC8",
+        "primary.foreground": "#14151A",
+        "popover.background": "#16171A",
+        "popover.foreground": "#E7E5E0",
+        "input.border": "#2C2F35",
+        "ring": "#5B8DD6",
+        "caret": "#E7E5E0",
+        "selection.background": "#5B8DD644",
         "link": "#A9C4E8",
-        "link.hover": "#ECE7DC",
-        "link.active": "#ECE7DC",
+        "link.hover": "#E7E5E0",
+        "link.active": "#E7E5E0",
         "danger.background": "#E5544B",
-        "danger.foreground": "#1A1917",
+        "danger.foreground": "#14151A",
         "warning.background": "#E0A03C",
-        "warning.foreground": "#1A1917",
+        "warning.foreground": "#14151A",
         "success.background": "#57A06A",
-        "success.foreground": "#1A1917",
+        "success.foreground": "#14151A",
         "info.background": "#5B8DD6",
-        "info.foreground": "#1A1917",
-        "list.background": "#23211E",
-        "list.hover.background": "#2A2824",
-        "list.active.background": "#ECE7DC14",
-        "list.active.border": "#A8A296",
-        "list.even.background": "#26241F",
-        "list.head.background": "#2A2824",
+        "info.foreground": "#14151A",
+        "list.background": "#1A1B1E",
+        "list.hover.background": "#20222A",
+        "list.active.background": "#E7E5E017",
+        "list.active.border": "#33363F",
+        "list.even.background": "#1C1D21",
+        "list.head.background": "#202226",
         "list.highlight.foreground": "#A9C4E8",
-        "sidebar.background": "#1A1917",
-        "sidebar.foreground": "#ECE7DC",
-        "sidebar.border": "#2C2A26",
-        "sidebar.accent.background": "#2A2824",
-        "sidebar.accent.foreground": "#ECE7DC",
-        "sidebar.primary.background": "#ECE7DC",
-        "sidebar.primary.foreground": "#1A1917",
-        "switch.background": "#A9C4E8",
+        "sidebar.background": "#0E0F11",
+        "sidebar.foreground": "#E7E5E0",
+        "sidebar.border": "#1F2125",
+        "sidebar.accent.background": "#20222A",
+        "sidebar.accent.foreground": "#E7E5E0",
+        "sidebar.primary.background": "#E7E5E0",
+        "sidebar.primary.foreground": "#14151A",
+        "switch.background": "#2B2E35",
+        "switch.thumb.background": "#DFE7F4",
         "scrollbar.background": "#00000000",
-        "scrollbar.thumb.background": "#5E5A5299",
-        "scrollbar.thumb.hover.background": "#8E887C",
-        "title_bar.background": "#1A1917",
-        "title_bar.border": "#2C2A26",
-        "tab_bar.background": "#1A1917",
-        "overlay": "#0E0D0CB3",
+        "scrollbar.thumb.background": "#33363D99",
+        "scrollbar.thumb.hover.background": "#5F6268",
+        "title_bar.background": "#0E0F11",
+        "title_bar.border": "#1F2125",
+        "tab_bar.background": "#0E0F11",
+        "overlay": "#0607098C",
         "base.blue": "#5B8DD6",
         "base.green": "#57A06A",
         "base.red": "#E5544B",
@@ -317,7 +544,8 @@ const THEMES: &str = r##"{
         "sidebar.accent.foreground": "#1D1C1A",
         "sidebar.primary.background": "#1D1C1A",
         "sidebar.primary.foreground": "#F3F0E8",
-        "switch.background": "#2F4A6B",
+        "switch.background": "#CFC8B8",
+        "switch.thumb.background": "#FBFAF6",
         "scrollbar.background": "#00000000",
         "scrollbar.thumb.background": "#A8A09299",
         "scrollbar.thumb.hover.background": "#6B675E",
@@ -359,20 +587,19 @@ fn fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
         include_bytes!("../../assets/fonts/IBMPlexMono-Medium.ttf")
             .as_slice()
             .into(),
-        include_bytes!("../../assets/fonts/GertieMarks-Regular.otf")
+        include_bytes!("../../assets/fonts/GertieMarks-Regular.ttf")
             .as_slice()
             .into(),
     ]
 }
 
-/// The circled numbers ① to ⑳ (the footnote markers, #99) in their
-/// own face: the text faces have only ① to ⑨, and the system's
-/// fallback drew the rest badly. The text faces' own ① to ⑨ are taken
-/// out of their character maps, so all twenty come from here and
-/// match.
+/// The step numbers ① to ㊿ (the footnote markers, #99) in their own
+/// face, which draws each as a small raised number. The text faces' own
+/// ① to ⑨ are taken out of their character maps, so every number comes
+/// from here and matches.
 pub const MARKS: &str = "Gertie Marks";
 
-/// Text under `element` finds the circled numbers in [`MARKS`].
+/// Text under `element` finds the step numbers in [`MARKS`].
 pub fn with_marks<E: gpui_kit::Styled>(mut element: E) -> E {
     element.text_style().font_fallbacks =
         Some(gpui_kit::FontFallbacks::from_fonts(vec![MARKS.to_string()]));
@@ -412,12 +639,13 @@ pub fn install(mode: ThemeMode, cx: &mut App) {
 #[cfg(test)]
 mod tests {
 
-    /// ① to ⑳ come only from Gertie Marks: it has all twenty, and no
+    /// ① to ㊿ come only from Gertie Marks: it has all fifty, and no
     /// other embedded face maps any of them, so every number is drawn
     /// in one face and none falls to the system.
     #[test]
     fn the_circled_numbers_come_from_one_face() {
-        let circled = || (0x2460..=0x2473).filter_map(char::from_u32);
+        let circled =
+            || (1..=50).filter_map(|number| crate::markdown::circled(number).chars().next());
         for bytes in super::fonts() {
             let face = ttf_parser::Face::parse(&bytes, 0).expect("an embedded face");
             let family = face
@@ -430,7 +658,7 @@ mod tests {
                 .filter(|c| face.glyph_index(*c).is_some())
                 .collect();
             if family == super::MARKS {
-                assert_eq!(mapped.len(), 20, "{family} has all twenty");
+                assert_eq!(mapped.len(), 50, "{family} has all fifty");
             } else {
                 assert!(mapped.is_empty(), "{family} maps {mapped:?}");
             }

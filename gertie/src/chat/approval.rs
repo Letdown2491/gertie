@@ -1,0 +1,481 @@
+//! What waits on a person: a call's approval, in the words where it was
+//! announced, and a memory proposal, on the work side while that is
+//! open and in the words while it is folded.
+
+use super::panes::{MarkState, ProposalAnswer, mark, proposal_lines, pulsing};
+use super::shape::Kind;
+use super::transcript::NOSTR_WARNING;
+use super::*;
+use crate::ink::{self, Palette, quiet_button};
+use gpui_kit::{Div, HighlightStyle, StyledText};
+
+/// How long a card is up before Enter answers it, so the Enter that was
+/// already on its way to something else never runs a command.
+const SETTLED: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A label's `code` spans without their backticks, and where they were.
+fn spans_out(label: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut text = String::with_capacity(label.len());
+    let mut spans = Vec::new();
+    for (at, part) in label.split('`').enumerate() {
+        let start = text.len();
+        text.push_str(part);
+        if at % 2 == 1 && !part.is_empty() {
+            spans.push(start..text.len());
+        }
+    }
+    (text, spans)
+}
+
+/// The frame of a card that asks: its number in amber, then the rest.
+fn asking_card(id: String, number: Option<usize>, ground: gpui_kit::Hsla, pal: Palette) -> Div {
+    let dot = match number {
+        Some(number) => mark(number, MarkState::Waiting, false, pal),
+        None => mark(0, MarkState::Waiting, false, pal),
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap(px(11.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(11.))
+        .border_1()
+        .border_color(pal.control)
+        .bg(ground)
+        .font_family(ink::SANS)
+        .child(
+            div()
+                .pt(px(1.))
+                .child(pulsing(dot, SharedString::from(id), 1100)),
+        )
+}
+
+impl ChatView {
+    /// The call Enter and Escape answer: the first approval waiting on
+    /// you. A post to nostr and the switch to full access are left out:
+    /// those go only by their own buttons.
+    pub(crate) fn answerable(&self) -> Option<usize> {
+        self.turns.iter().position(|turn| {
+            matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
+                if call.name != "nostr_post"
+                    && !matches!(self.kind_of_call(call), Kind::Ask | Kind::Memory))
+        })
+    }
+
+    /// Remembers since when the approval in front of you has been up.
+    pub(crate) fn note_approval(&mut self) {
+        let waiting = self.answerable();
+        if self.approval_up.map(|(index, _)| index) != waiting {
+            self.approval_up = waiting.map(|index| (index, Instant::now()));
+            // The question comes first: the memory gives the words back.
+            if waiting.is_some() && self.panel == Panel::Memory {
+                self.panel = Panel::None;
+            }
+        }
+    }
+
+    /// Enter in an empty composer runs the waiting call. True when
+    /// there was one to run.
+    pub(crate) fn approve_with_enter(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.approval_up {
+            Some((index, since)) if Some(index) == self.answerable() => {
+                if since.elapsed() >= SETTLED {
+                    self.decide_tool(index, PermissionDecision::Approve, cx);
+                    cx.notify();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Escape refuses the waiting call, with the reply when one is
+    /// typed.
+    pub(crate) fn refuse_with_escape(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.answerable() {
+            self.reply_tool(index, cx);
+            cx.notify();
+        }
+    }
+
+    /// A call that waits for its OK: what it is, the exact thing that
+    /// would run or change, and the three answers.
+    pub(crate) fn render_approval(
+        &self,
+        index: usize,
+        call: &ToolCall,
+        worker: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = ink::palette(cx);
+        let (label, _, diff) = self.tool_face_for(index, call);
+        let (label, spans) = spans_out(label.trim_end_matches('…'));
+        let post = call.name == "nostr_post";
+        let confirm = call.name == "mode_confirm";
+        let keys = self.answerable() == Some(index);
+        // A card back after a quit (#58) whose file changed while
+        // Gertie was closed: say so before the OK.
+        let stale = self.stale_calls.contains(&call.id).then(|| {
+            div()
+                .pt(px(6.))
+                .text_size(px(12.))
+                .text_color(pal.danger)
+                .child(
+                    "This file changed after Gertie proposed this, while the app was closed. \
+                     Check the change still makes sense.",
+                )
+        });
+        // The exact thing to run: a command whole, however many lines
+        // it has (what is approved is what is shown), or the path a
+        // change names. A call with neither shows no box.
+        let exact = super::shape::command_of(&call.arguments)
+            .map(|command| (true, command))
+            .or_else(|| super::shape::path_of(&call.arguments).map(|path| (false, path)))
+            .map(|(command, text)| (command, gertie_core::strip_invisible(&text)));
+        let em = if cx.theme().mode.is_dark() {
+            pal.ink_em
+        } else {
+            pal.text
+        };
+        let body = v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .text_color(pal.text)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                StyledText::new(label).with_highlights(spans.into_iter().map(
+                                    |range| {
+                                        (
+                                            range,
+                                            HighlightStyle {
+                                                color: Some(em),
+                                                ..Default::default()
+                                            },
+                                        )
+                                    },
+                                )),
+                            ),
+                    )
+                    .when(worker, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(pal.text_muted)
+                                .child("a worker asks"),
+                        )
+                    }),
+            )
+            .children(stale)
+            .child(
+                div()
+                    .pt(px(6.))
+                    .text_size(px(12.))
+                    .text_color(pal.wait)
+                    .child(if call.name == "bash" {
+                        "This runs a shell command, your OK first."
+                    } else if post {
+                        NOSTR_WARNING
+                    } else {
+                        "This changes files in the workspace, your OK first."
+                    }),
+            )
+            .children(exact.map(|(command, exact)| {
+                h_flex()
+                    .id(SharedString::from(format!("exact-{index}")))
+                    .test_support()
+                    .mt(px(9.))
+                    .w_full()
+                    .items_start()
+                    .gap_2()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .px(px(11.))
+                    .py(px(9.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(pal.rail_line())
+                    .bg(pal.well)
+                    .font_family(ink::MONO)
+                    .text_size(px(11.5))
+                    .line_height(gpui_kit::relative(1.55))
+                    .text_color(pal.bubble_text)
+                    .when(command, |block| {
+                        block.child(div().flex_shrink_0().text_color(pal.faint).child("$"))
+                    })
+                    .child(div().flex_1().min_w_0().child(exact))
+            }))
+            .children(super::transcript::nostr_preview(index, call, cx))
+            .children(diff.as_ref().map(|diff| {
+                div()
+                    .id(SharedString::from(format!("approval-diff-{index}")))
+                    .mt(px(9.))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .child(super::transcript::diff_element(
+                        diff,
+                        pal.text_muted,
+                        pal,
+                        cx,
+                    ))
+            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt(px(11.))
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        quiet_button(
+                            Button::new(SharedString::from(format!("approve-{index}"))),
+                            true,
+                            cx,
+                        )
+                        .label(if post { "Post" } else { "Approve" })
+                        .tooltip(if post {
+                            "Your signer signs it, then it goes out"
+                        } else {
+                            "Run it"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.decide_tool(index, PermissionDecision::Approve, cx)
+                        })),
+                    )
+                    .child(
+                        quiet_button(
+                            Button::new(SharedString::from(format!("deny-{index}"))),
+                            false,
+                            cx,
+                        )
+                        .label(if post { "Don't post" } else { "Deny" })
+                        .tooltip(if post {
+                            "Nothing is posted; type below to say what to change"
+                        } else {
+                            "Refuse this call"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.decide_tool(index, PermissionDecision::Deny { feedback: None }, cx)
+                        })),
+                    )
+                    .when(keys, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(pal.faint)
+                                .child("Enter runs it, esc refuses"),
+                        )
+                    }),
+            )
+            // What you type here denies the call and goes back to the
+            // model: "no, use the other file" is a correction, not a
+            // dead end.
+            .children(
+                self.approval_replies
+                    .get(&index)
+                    .filter(|_| !confirm)
+                    .map(|reply| {
+                        v_flex()
+                            .w_full()
+                            .pt(px(9.))
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(crate::settings_edit::well(reply, cx).w_full()),
+                                    )
+                                    .child(
+                                        quiet_button(
+                                            Button::new(SharedString::from(format!(
+                                                "reply-{index}"
+                                            ))),
+                                            false,
+                                            cx,
+                                        )
+                                        .label("Reply")
+                                        .tooltip("Deny the call and send your text to the model")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.reply_tool(index, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(div().text_size(px(10.5)).text_color(pal.faint).child(
+                                "Reply denies this call and sends your words back, so a no \
+                                 becomes a correction.",
+                            ))
+                    }),
+            );
+        asking_card(
+            format!("approval-dot-{index}"),
+            self.mark_of(index),
+            pal.card,
+            pal,
+        )
+        .max_w(px(640.))
+        .child(body)
+        .into_any_element()
+    }
+
+    /// The memory proposals waiting for an answer, by row.
+    pub(crate) fn proposals_waiting(&self) -> Vec<usize> {
+        self.turns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, turn)| {
+                matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
+                    if call.name == "memory_proposal")
+                .then_some(index)
+            })
+            .collect()
+    }
+
+    /// "Gertie wants to remember": the words it would keep, each in a
+    /// box, and keep, revise or let go.
+    pub(crate) fn render_proposal(
+        &self,
+        index: usize,
+        on_ink: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = match ink::palette(cx) {
+            pal if on_ink => pal.on_ink(),
+            pal => pal,
+        };
+        let Some(Turn::Tool { call, .. }) = self.turns.get(index) else {
+            return div().into_any_element();
+        };
+        let web = call.arguments.contains("untrusted web content");
+        let (start, end) = self.span_around(index);
+        let number = self.shape_of(start, end).marks().len() + 1;
+        let boxes = proposal_lines(&call.arguments)
+            .into_iter()
+            .take(6)
+            .map(|line| {
+                v_flex()
+                    .mt(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .gap(px(5.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(if on_ink {
+                        pal.ink_line
+                    } else {
+                        pal.rail_line()
+                    })
+                    .bg(pal.well)
+                    .child(
+                        div()
+                            .font_family(ink::MONO)
+                            .text_size(px(10.5))
+                            .text_color(pal.vermilion)
+                            .child(match line.kind.as_str() {
+                                "new" => "MEMORY".to_string(),
+                                kind => kind.to_uppercase(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(ink::SERIF)
+                            .text_size(px(14.))
+                            .line_height(gpui_kit::relative(1.6))
+                            .text_color(if on_ink { pal.ink_label } else { pal.prose })
+                            .child(line.text),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let button = |name: &str, solid: bool, cx: &App| {
+            let button = Button::new(SharedString::from(format!("{name}-{index}")));
+            if on_ink {
+                ink::ink_quiet_button(button, solid, cx)
+            } else {
+                quiet_button(button, solid, cx)
+            }
+        };
+        let body = v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(pal.text)
+                    .child("Gertie wants to remember"),
+            )
+            .when(web, |body| {
+                body.child(
+                    div()
+                        .pt(px(6.))
+                        .text_size(px(12.))
+                        .text_color(pal.wait)
+                        .child("This chat read the web, so read it closely."),
+                )
+            })
+            .children(boxes)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt(px(11.))
+                    .items_center()
+                    .flex_wrap()
+                    .child(button("keep", true, cx).label("Keep these words").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.decide_proposal(index, ProposalAnswer::Keep, cx)
+                        }),
+                    ))
+                    .child(
+                        button("edit-memory", false, cx)
+                            .label("Revise")
+                            .tooltip("Keep them and open the memory panel to change the words")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide_proposal(index, ProposalAnswer::Edit, cx)
+                            })),
+                    )
+                    .child(
+                        button("let-go", false, cx)
+                            .label("Let it go")
+                            .border_color(gpui_kit::transparent_black())
+                            .bg(gpui_kit::transparent_black())
+                            .tooltip("Remember none of it")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.decide_proposal(index, ProposalAnswer::LetGo, cx)
+                            })),
+                    ),
+            );
+        asking_card(
+            format!("proposal-dot-{index}"),
+            Some(number),
+            if on_ink { pal.ink_card } else { pal.card },
+            pal,
+        )
+        .id(SharedString::from(format!("proposal-{index}")))
+        .test_support()
+        .flex_shrink_0()
+        .when(!on_ink, |card| card.max_w(px(640.)))
+        .child(body)
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_label_gives_up_its_backticks_and_keeps_their_places() {
+        let (text, spans) = super::spans_out("Running `cargo test` in `core`");
+        assert_eq!(text, "Running cargo test in core");
+        assert_eq!(&text[spans[0].clone()], "cargo test");
+        assert_eq!(&text[spans[1].clone()], "core");
+    }
+}

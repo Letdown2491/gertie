@@ -151,7 +151,7 @@ fn fixture_full(
                             extra_tools.clone(),
                             workspace.as_deref().unwrap_or(Path::new(".")),
                         ),
-                        endpoint_label: "no endpoint configured".into(),
+                        endpoint_label: "test · model".into(),
                         system_prompt: None,
                         instructions: None,
                         memory_index: None,
@@ -413,9 +413,10 @@ fn the_composer_chip_cycles_the_permission_mode_and_persists_it() {
 
 #[test]
 fn the_empty_state_says_ready_and_first_run_gets_the_tour() {
-    // The fixture builds views with no endpoint, so the default state
-    // leads with the blocking fact and offers the fix.
+    // No endpoint: the state leads with the blocking fact and offers
+    // the fix.
     let mut default_fixture = fixture();
+    without_endpoint(&mut default_fixture);
     let line = default_fixture.cx.update(|cx| {
         default_fixture
             .view
@@ -972,8 +973,8 @@ fn checkpoints_are_places_in_one_log_for_the_session() {
         log,
         vec![
             "§ look at a".to_string(),
-            "Read a.rs".to_string(),
-            "1. Wrote b.rs: +1 −0".to_string(),
+            "1. Read a.rs".to_string(),
+            "2. Wrote b.rs: +1 −0".to_string(),
             "§ thanks".to_string(),
         ]
     );
@@ -1076,8 +1077,8 @@ fn the_running_work_side_is_a_now_line_and_a_growing_list() {
     assert_eq!(
         lines,
         vec![
-            "Read 2 files: a.rs, b.rs".to_string(),
-            "1. Writing notes.md (waiting on you)".to_string(),
+            "1. Read 2 files: a.rs, b.rs".to_string(),
+            "2. Writing notes.md (waiting on you)".to_string(),
         ]
     );
 
@@ -1123,8 +1124,8 @@ fn the_running_work_side_is_a_now_line_and_a_growing_list() {
     assert_eq!(
         done,
         vec![
-            "Read 2 files: a.rs, b.rs".to_string(),
-            "1. Wrote notes.md: +1 −0".to_string(),
+            "1. Read 2 files: a.rs, b.rs".to_string(),
+            "2. Wrote notes.md: +1 −0".to_string(),
         ]
     );
 }
@@ -1530,7 +1531,7 @@ fn the_memory_button_shows_this_chats_memory_and_forgets_on_request() {
         window.press("enter", cx);
     });
     // Nothing remembered yet: the button is there, its popover says so.
-    fixture.act(|window, cx| window.click("memory-chip", cx));
+    open_chat_memory(&mut fixture);
     fixture.act(|window, _| {
         assert!(
             window.try_find("memory-popover").is_some(),
@@ -1538,7 +1539,7 @@ fn the_memory_button_shows_this_chats_memory_and_forgets_on_request() {
         );
         assert!(window.try_find("memory-pop-p1").is_none(), "with no rows");
     });
-    fixture.act(|window, cx| window.click("memory-chip", cx));
+    open_chat_memory(&mut fixture);
 
     // An entry this chat learned (its provenance is this session) is
     // listed, with keep, edit and forget.
@@ -1564,7 +1565,7 @@ fn the_memory_button_shows_this_chats_memory_and_forgets_on_request() {
         window.input("second turn", cx);
         window.press("enter", cx);
     });
-    fixture.act(|window, cx| window.click("memory-chip", cx));
+    open_chat_memory(&mut fixture);
     fixture.act(|window, _| {
         assert!(
             window.try_find("memory-pop-p1").is_some(),
@@ -1608,9 +1609,7 @@ fn a_down_vote_alone_lands() {
         window.input("hello", cx);
         window.press("enter", cx);
     });
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| {
         window.click("memory-all", cx);
     });
@@ -1642,9 +1641,7 @@ fn the_panel_shows_the_replacement_chain_and_links() {
         window.input("hello", cx);
         window.press("enter", cx);
     });
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| {
         window.click("memory-all", cx);
     });
@@ -1685,9 +1682,7 @@ fn the_panel_flags_an_entry_whose_evidence_changed() {
         window.input("hello", cx);
         window.press("enter", cx);
     });
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| {
         window.click("memory-all", cx);
     });
@@ -1723,9 +1718,7 @@ fn the_panel_settles_a_recheck_flag() {
         window.input("hello", cx);
         window.press("enter", cx);
     });
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| {
         window.click("memory-all", cx);
     });
@@ -1769,9 +1762,7 @@ fn voting_through_the_panel_writes_the_counters() {
         window.input("hello", cx);
         window.press("enter", cx);
     });
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| {
         window.click("memory-all", cx);
     });
@@ -1821,18 +1812,11 @@ fn voting_through_the_panel_writes_the_counters() {
     );
     // The panel refreshed: close and reopen it (a fresh scan), then
     // the second vote lands the same way the first did.
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
-    fixture.act(|window, cx| {
-        window.click("memory-all", cx);
-    });
-    fixture.act(|window, cx| {
-        window.click("memory-chip", cx);
-    });
-    fixture.act(|window, cx| {
-        window.click("memory-all", cx);
-    });
+    fixture.act(|window, cx| window.click("memory-close", cx));
+    open_chat_memory(&mut fixture);
+    if !shown(&mut fixture, &["memory-vote-down-p1"])[0] {
+        fixture.act(|window, cx| window.click("memory-all", cx));
+    }
     fixture.act(|window, cx| {
         window.click("memory-vote-down-p1", cx);
     });
@@ -2140,7 +2124,7 @@ fn markdown_and_tool_rows_draw_clean() {
                         provider: None,
                         snapshots: None,
                         tools: gertie_tools::builtin_tools(Path::new(".")),
-                        endpoint_label: "no endpoint configured".into(),
+                        endpoint_label: "test · model".into(),
                         system_prompt: None,
                         instructions: None,
                         memory_index: None,
@@ -3162,7 +3146,7 @@ fn a_chat_only_turn_keeps_the_last_work_in_view() {
 /// leave the last lines below the fold), and on switching chats. The
 /// user scrolling up lets go of the bottom.
 #[test]
-fn the_work_log_keeps_its_bottom_in_view() {
+fn the_work_log_keeps_its_newest_step_in_view() {
     let store = Arc::new(memory_store());
     let session = store.create_session("a long talk").expect("session");
     // Three questions, each with forty steps: the log runs well past
@@ -3225,9 +3209,9 @@ fn the_work_log_keeps_its_bottom_in_view() {
                 .work_scroll_for_test()
         })
     };
-    let at_bottom = |(offset, max): (f32, f32)| max > 0. && (max - offset).abs() < 1.;
+    let at_newest = |(offset, max): (f32, f32)| max > 0. && offset.abs() < 1.;
     assert!(
-        at_bottom(work(&mut fixture)),
+        at_newest(work(&mut fixture)),
         "opened at its latest: {:?}",
         work(&mut fixture)
     );
@@ -3258,22 +3242,19 @@ fn the_work_log_keeps_its_bottom_in_view() {
         chat.scroll_transcript_to_end_for_test()
     });
     assert!(
-        at_bottom(work(&mut fixture)),
+        at_newest(work(&mut fixture)),
         "still at its latest: {:?}",
         work(&mut fixture)
     );
 
-    // Scrolled up to read: the log stays where the user put it, even
+    // Scrolled down to read: the log stays where the user put it, even
     // as the header changes.
-    update(&mut fixture, |chat| chat.scroll_work_up_for_test(200.));
+    update(&mut fixture, |chat| chat.scroll_work_for_test(-200.));
     update(&mut fixture, |chat| {
         chat.scroll_transcript_to_top_for_test()
     });
     let (offset, max) = work(&mut fixture);
-    assert!(
-        max - offset > 100.,
-        "left where the user read: {offset} of {max}"
-    );
+    assert!(offset > 100., "left where the user read: {offset} of {max}");
 
     // Another chat and back: each opens at its latest.
     fixture.act(|window, cx| window.click("session-2", cx));
@@ -3281,7 +3262,7 @@ fn the_work_log_keeps_its_bottom_in_view() {
     fixture.act(|window, cx| window.click("session-1", cx));
     pump(&mut fixture, 10);
     assert!(
-        at_bottom(work(&mut fixture)),
+        at_newest(work(&mut fixture)),
         "back at its latest: {:?}",
         work(&mut fixture)
     );
@@ -3413,9 +3394,8 @@ fn the_composer_stacks_once_its_text_wraps() {
     assert!(stacked(&mut fixture), "a wrapped line stacks the composer");
 }
 
-/// The model reads by name alone, with the room to think as a ring; a
-/// click opens the card that draws the figures, and the room reads in
-/// words once it runs tight.
+/// The model reads by name alone, after the room left to think as a ring
+/// and its words; a click opens the card that draws the figures.
 #[test]
 fn the_model_card_draws_the_room_and_the_spend() {
     let mut fixture = fixture();
@@ -3457,7 +3437,10 @@ fn the_model_card_draws_the_room_and_the_spend() {
             .read(cx)
             .model_words_for_test()
     });
-    assert_eq!(tight, "15% left", "tight, the words say what is left");
+    assert_eq!(
+        tight, "15% left · glm-5.3-flash",
+        "the room left, then the model"
+    );
     fixture.cx.update(|cx| {
         fixture
             .view
@@ -3476,7 +3459,7 @@ fn the_model_card_draws_the_room_and_the_spend() {
             .model_words_for_test()
     });
     assert_eq!(
-        name, "glm-5.3-flash",
+        name, "58% left · glm-5.3-flash",
         "the model by name, the provider in the card"
     );
 }
@@ -3672,6 +3655,192 @@ impl gertie_core::Tool for WorkerAskTool {
     }
 }
 
+/// As on a first run: no endpoint set up.
+fn without_endpoint(fixture: &mut Fixture) {
+    fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .update(cx, |chat, cx| {
+                chat.set_endpoint_label_for_test("no endpoint configured", cx)
+            })
+    });
+    fixture.act(|_, _| {});
+}
+
+/// A turn held on a worker's ask, its card up. `before` runs once the
+/// turn has started and no card is there yet.
+fn waiting_on_an_approval(before: impl FnOnce(&mut Fixture)) -> Fixture {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("worker.toml"),
+        "[[steps]]\ntext = ''\n\
+         [[steps.tool_calls]]\nname = 'worker_ask'\narguments = '{}'\n\
+         [[steps]]\ntext = ''\n",
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "worker".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let broker = Arc::new(gertie_core::PermissionBroker::new());
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        None,
+        None,
+        Some(provider),
+        Some(broker.clone()),
+        vec![Arc::new(WorkerAskTool { broker })],
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios];
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+    before(&mut fixture);
+    pump_until(&mut fixture, PATIENCE, asking, "the approval card");
+    fixture
+}
+
+fn asking(fixture: &mut Fixture) -> bool {
+    view_state(fixture, |chat| {
+        chat.pending_card_index_for_test("worker_ask").is_some()
+    })
+}
+
+/// What the worker's ask came back with.
+fn ask_result(fixture: &mut Fixture) -> String {
+    pump_until(
+        fixture,
+        PATIENCE,
+        |fixture| !view_state(fixture, ChatView::streaming_state_for_test),
+        "the turn to end",
+    );
+    let session = view_state(fixture, |chat| chat.session_id()).expect("session");
+    fixture
+        .store
+        .load_messages(session)
+        .expect("rows")
+        .into_iter()
+        .filter(|row| row.role == gertie_core::Role::Tool)
+        .map(|row| row.content)
+        .collect()
+}
+
+/// Enter runs the waiting call, but not in the card's first moment: an
+/// Enter already on its way to something else answers nothing.
+#[test]
+fn enter_approves_the_waiting_call_once_its_card_has_settled() {
+    let mut fixture = waiting_on_an_approval(|_| {});
+    fixture.act(|window, cx| window.press("enter", cx));
+    assert!(asking(&mut fixture), "a stray Enter answers nothing");
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    fixture.act(|window, cx| window.press("enter", cx));
+    assert!(!asking(&mut fixture), "Enter answered the card");
+    assert_eq!(ask_result(&mut fixture), "worker approved");
+}
+
+/// Escape refuses it, and the turn goes on.
+#[test]
+fn escape_refuses_the_waiting_call() {
+    let mut fixture = waiting_on_an_approval(|_| {});
+    fixture.act(|window, cx| window.press("escape", cx));
+    assert!(!asking(&mut fixture), "Escape answered the card");
+    assert_eq!(ask_result(&mut fixture), "worker denied");
+}
+
+/// A question in the words can't hide behind the memory page.
+#[test]
+fn an_approval_takes_the_words_back_from_the_memory_page() {
+    let mut fixture = waiting_on_an_approval(|fixture| {
+        let view = fixture.view.clone();
+        fixture.cx.update(|cx| {
+            view.upgrade()
+                .expect("view alive")
+                .update(cx, |chat, cx| chat.open_memory_panel_for_test(cx));
+        });
+        assert_eq!(
+            view_state(fixture, |chat| chat.panel_for_test()),
+            "memory",
+            "the memory page is up"
+        );
+    });
+    fixture.act(|_, _| {});
+    assert_ne!(
+        view_state(&mut fixture, |chat| chat.panel_for_test()),
+        "memory"
+    );
+    assert!(!shown(&mut fixture, &["memory-words"])[0]);
+}
+
+/// Full access is one button away, never one Enter away.
+#[test]
+fn enter_never_confirms_full_access() {
+    let mut fixture = fixture();
+    let view = fixture.view.clone();
+    fixture.cx.update(|cx| {
+        view.upgrade()
+            .expect("view alive")
+            .update(cx, |chat, cx| chat.full_access_confirm(cx));
+    });
+    fixture.act(|_, _| {});
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    fixture.act(|window, cx| window.press("enter", cx));
+    assert!(
+        view_state(&mut fixture, |chat| {
+            chat.pending_card_index_for_test("mode_confirm").is_some()
+        }),
+        "the confirm still waits for its button"
+    );
+}
+
+/// Ctrl+N is New chat from anywhere, as the palette says.
+#[test]
+fn ctrl_n_starts_a_new_chat() {
+    let mut fixture = fixture_with_store(two_session_store());
+    fixture.act(|window, cx| window.click("session-1", cx));
+    assert!(view_state(&mut fixture, |chat| chat.session_id()).is_some());
+    fixture.act(|window, cx| window.press("ctrl-n", cx));
+    assert!(view_state(&mut fixture, |chat| chat.session_id()).is_none());
+}
+
+/// A chat's row opens the chat wherever its title is clicked, also
+/// while the pointer has brought its buttons up.
+#[test]
+fn a_hovered_chat_row_still_opens_from_its_middle() {
+    let (store, _) = project_store();
+    let mut fixture = fixture_with_store(store);
+    for id in ["session-2", "session-1", "session-2", "session-1"] {
+        fixture.act(|window, cx| window.hover(id, cx));
+        fixture.act(|window, cx| window.click(id, cx));
+        assert_eq!(
+            view_state(&mut fixture, |chat| chat.session_id())
+                .map(|id| format!("session-{}", id.0)),
+            Some(id.to_string())
+        );
+    }
+}
+
+/// Opens this chat's memory: the model button, then its memory line.
+fn open_chat_memory(fixture: &mut Fixture) {
+    fixture.act(|window, cx| window.click("pill-model", cx));
+    fixture.act(|window, cx| window.click("memory-chip", cx));
+}
+
 /// Settles a live turn: the pump's select loop ticks on a background
 /// timer, and test-executor timers only fire when the clock moves,
 /// so nudge time, drain, and draw, until the turn parks for good.
@@ -3719,13 +3888,13 @@ fn pump_until(
 /// Passes before a wait gives up: with the real pause, a few seconds.
 const PATIENCE: usize = 3000;
 
-fn view_state(fixture: &mut Fixture, read: impl Fn(&ChatView) -> bool) -> bool {
+fn view_state<T: Default>(fixture: &mut Fixture, read: impl Fn(&ChatView) -> T) -> T {
     fixture.cx.update(|cx| {
         fixture
             .view
             .upgrade()
             .map(|view| read(view.read(cx)))
-            .unwrap_or(false)
+            .unwrap_or_default()
     })
 }
 
@@ -4129,7 +4298,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                         provider: None,
                         snapshots: None,
                         tools: gertie_tools::builtin_tools(Path::new(".")),
-                        endpoint_label: "no endpoint configured".into(),
+                        endpoint_label: "test · model".into(),
                         system_prompt: None,
                         instructions: None,
                         memory_index: None,
@@ -5656,7 +5825,7 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
             .read(cx)
             .footnotes_for_test(1)
     });
-    assert_eq!(tips, vec!["① Wrote out.txt: +1 −0".to_string()]);
+    assert_eq!(tips, vec!["1. Wrote out.txt: +1 −0".to_string()]);
     // The footnoted paragraph is selectable like any other prose, its
     // marker included: drag across it and Ctrl+C copies it as shown.
     fixture.act(|window, cx| {
@@ -5692,7 +5861,7 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
         assert!(window.try_find("edit-card-2").is_some(), "on its card");
     });
     // Work to words: the card's mark lights the paragraph it came from.
-    fixture.act(|window, cx| window.click("mark-edit-2-1", cx));
+    fixture.act(|window, cx| window.click("mark-step-2-1", cx));
     let lit = fixture.cx.update(|cx| {
         fixture
             .view
@@ -5705,7 +5874,7 @@ fn a_mark_links_its_words_and_its_card_both_ways() {
 }
 
 #[test]
-fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
+fn a_pending_write_waits_in_the_words_and_settles_on_the_work_side() {
     let scenarios = tempfile::tempdir().expect("scenario dir");
     std::fs::write(
         scenarios.path().join("edits.toml"),
@@ -5772,8 +5941,8 @@ fn a_pending_write_lives_on_the_work_side_and_the_turn_settles_there() {
     assert_eq!(verb(&mut fixture), "waiting on you");
     fixture.act(|window, _| {
         assert!(
-            window.try_find("work-pane").is_some(),
-            "a pending write opens the work side, even narrow"
+            window.try_find("work-pane").is_none(),
+            "a pending write waits in the words, not on the work side"
         );
         assert!(
             window.try_find("approve-2").is_some(),
@@ -7840,15 +8009,15 @@ fn the_settings_page_groups_four_sections_and_covers_the_middle_column() {
             window.try_find("add-endpoint").is_none(),
             "settings does not open on Endpoints"
         );
-        // The dialog is its body's height (680px), not the window's:
-        // a modal sizes to its content, no full-screen void.
+        // The dialog has one size, whatever the section (600px), not
+        // the window's height.
         let panel = window
             .try_find("settings-panel")
             .expect("panel painted")
             .bounds();
         assert!(
-            (panel.size.height - px(680.)).abs() < px(2.),
-            "the dialog sizes to its body: {panel:?}"
+            (panel.size.height - px(598.)).abs() < px(2.),
+            "the dialog keeps its size: {panel:?}"
         );
         // The card column fills the pane right of the nav: its gaps
         // to the nav's edge and the dialog's edge are both the pane's
@@ -8024,7 +8193,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                             provider: None,
                             snapshots: None,
                             tools: gertie_tools::builtin_tools(Path::new(".")),
-                            endpoint_label: "no endpoint configured".into(),
+                            endpoint_label: "test · model".into(),
                             system_prompt: None,
                             instructions: None,
                             memory_index: None,
@@ -8135,10 +8304,10 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
             (left_gap - right_gap).abs() < px(40.),
             "the dialog centers: left gap {left_gap:?}, right gap {right_gap:?}"
         );
-        // The dialog is its body's height (680px), not the window's.
+        // The dialog has one size (600px), not the window's height.
         assert!(
-            (panel.size.height - px(680.)).abs() < px(2.),
-            "the dialog is its body's height: {panel:?}"
+            (panel.size.height - px(598.)).abs() < px(2.),
+            "the dialog keeps its size: {panel:?}"
         );
     });
     // Esc closes, and the modal is gone.
@@ -8499,7 +8668,7 @@ fn the_memory_panel_folds_what_needs_nothing() {
          - [p2] helpful=0 harmful=0 quiet belief\n",
     )
     .expect("topic file");
-    fixture.act(|window, cx| window.click("memory-chip", cx));
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| window.click("memory-all", cx));
     fixture.act(|window, _| {
         assert!(window.try_find("memory-row-p1").is_some(), "needs a look");
@@ -8526,7 +8695,7 @@ fn revising_a_long_memory_saves_it_and_clears_its_flag() {
         format!("- [p1] helpful=0 harmful=0 {long} [recheck: p9]\n"),
     )
     .expect("topic file");
-    fixture.act(|window, cx| window.click("memory-chip", cx));
+    open_chat_memory(&mut fixture);
     fixture.act(|window, cx| window.click("memory-all", cx));
     fixture.act(|window, cx| window.click("memory-revise-p1", cx));
     fixture.act(|window, cx| window.input(" today", cx));
@@ -8629,7 +8798,7 @@ fn the_memory_panel_and_the_work_trade_places() {
         assert!(window.try_find("memory-panel").is_some(), "memory shows");
         assert!(window.try_find("work-pane").is_none(), "in its place");
     });
-    fixture.act(|window, cx| window.click("work-open", cx));
+    fixture.act(|window, cx| window.click("memory-close", cx));
     fixture.act(|window, _| {
         assert!(window.try_find("work-pane").is_some(), "and back again");
         assert!(window.try_find("memory-panel").is_none());
@@ -8641,6 +8810,7 @@ fn the_memory_panel_and_the_work_trade_places() {
 #[test]
 fn first_run_asks_for_a_key_only_where_one_is_needed() {
     let mut fixture = fixture();
+    without_endpoint(&mut fixture);
     // Groq: its key is the least likely to be in a test environment.
     fixture.act(|window, cx| window.click("first-run-provider-2", cx));
     if std::env::var_os("GROQ_API_KEY").is_none() {

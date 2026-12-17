@@ -1,6 +1,6 @@
-Copyright © 2017-2024 Adobe (http://www.adobe.com/).
+Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
 
-Gertie Marks is the circled numbers U+2460 to U+2473 from Noto Serif CJK JP Regular (https://github.com/notofonts/noto-cjk), subset and renamed for Gertie.
+Gertie Marks is the numbers 1 to 50 from IBM Plex Mono Regular (https://github.com/IBM/plex), made small and raised, placed on the circled-number code points and renamed for Gertie.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

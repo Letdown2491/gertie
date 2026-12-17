@@ -679,7 +679,10 @@ impl ChatView {
             self.worker_progress.clear(call_id);
         }
         // The card's clock retires with the card.
-        self.tool_starts.remove(call_id);
+        if let Some(started) = self.tool_starts.remove(call_id) {
+            self.tool_times
+                .insert(call_id.to_string(), started.elapsed());
+        }
         self.before_contents.remove(call_id);
         self.streaming_assistant = None;
 

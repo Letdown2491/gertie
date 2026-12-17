@@ -9,7 +9,7 @@
 use gpui_kit::component::command::CommandItem;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, FontWeight, HighlightStyle, StyledText, actions, div, prelude::*, px,
+    AnyElement, App, FontWeight, HighlightStyle, StyledText, actions, div, prelude::*, px, relative,
 };
 
 // Open the palette from anywhere in the chat window: no context
@@ -97,6 +97,7 @@ pub fn command_items(
         .map(|(name, description, command)| {
             let label = (*name).to_string();
             let description = (*description).to_string();
+            let shortcut = (*command == PaletteCommand::NewChat).then_some("Ctrl+N");
             // Red is failed or full access, here as everywhere.
             let dangerous = *command == PaletteCommand::FullAccess;
             CommandItem::new()
@@ -104,8 +105,10 @@ pub fn command_items(
                 .keywords([description.as_str()])
                 .child(move |_, cx| {
                     h_flex()
-                        .gap_3()
-                        .py_1()
+                        .gap(px(12.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .line_height(relative(1.4))
                         .items_center()
                         .min_w_0()
                         .flex_1()
@@ -131,6 +134,14 @@ pub fn command_items(
                                 .truncate()
                                 .child(description.clone()),
                         )
+                        .children(shortcut.map(|keys| {
+                            div()
+                                .flex_shrink_0()
+                                .font_family(crate::ink::MONO)
+                                .text_size(px(10.5))
+                                .text_color(crate::ink::palette(cx).text_muted)
+                                .child(keys)
+                        }))
                 })
         })
         .collect()
@@ -139,12 +150,23 @@ pub fn command_items(
 /// The palette rows' first column: who said it, or what it is.
 fn who_column(who: &str, cx: &App) -> AnyElement {
     div()
-        .w(px(56.))
+        .w(px(52.))
         .flex_shrink_0()
         .font_family(crate::ink::MONO)
         .text_size(px(10.5))
         .text_color(cx.theme().muted_foreground)
         .child(who.to_string())
+        .into_any_element()
+}
+
+/// What Enter does with a row: it opens.
+fn enter_mark(cx: &App) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .font_family(crate::ink::SANS)
+        .text_size(px(13.))
+        .text_color(crate::ink::palette(cx).faint)
+        .child("↵")
         .into_any_element()
 }
 
@@ -176,56 +198,78 @@ fn marked(snippet: &str) -> (String, Vec<std::ops::Range<usize>>) {
     (text, ranges)
 }
 
+/// A key, drawn as its cap.
+pub fn key_cap(key: &'static str, cx: &App) -> AnyElement {
+    let pal = crate::ink::palette(cx);
+    div()
+        .px(px(6.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(pal.control)
+        .font_family(if key == "↵" {
+            crate::ink::SANS
+        } else {
+            crate::ink::MONO
+        })
+        .text_size(px(10.5))
+        .text_color(pal.faint)
+        .child(key)
+        .into_any_element()
+}
+
+/// What the foot counts: the rows here, of everything that matches.
+pub enum Tally {
+    Commands(usize),
+    Found { shown: usize, total: usize },
+}
+
 /// The palette's foot: the keys that work here, and how many rows
-/// there are. `capped` says the count is a page, not the total.
-pub fn footer(commands: bool, count: usize, capped: bool, cx: &App) -> AnyElement {
-    let theme = cx.theme();
+/// there are.
+pub fn footer(tally: &Tally, cx: &App) -> AnyElement {
+    let pal = crate::ink::palette(cx);
+    let commands = matches!(tally, Tally::Commands(_));
     let key = |key: &'static str, what: &'static str| {
         h_flex()
-            .gap_1p5()
+            .gap(px(4.))
             .items_center()
-            .child(
-                div()
-                    .px_1p5()
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(theme.border)
-                    .font_family(crate::ink::MONO)
-                    .text_size(px(10.5))
-                    .child(key),
-            )
+            .child(key_cap(key, cx))
             .child(what)
     };
-    let what = match (commands, count) {
-        (true, 1) => "command",
-        (true, _) => "commands",
-        (false, 1) => "result",
-        (false, _) => "results",
-    };
-    let tally = if capped {
-        format!("first {count} {what}")
-    } else {
-        format!("{count} {what}")
+    let (count, rest) = match tally {
+        Tally::Commands(1) => (1, "command".to_string()),
+        Tally::Commands(count) => (*count, "commands".to_string()),
+        Tally::Found { shown, total } => (*shown, format!("of {total}")),
     };
     h_flex()
         .id("palette-foot")
-        .px_4()
-        .py_2p5()
-        .gap_4()
+        .px(px(18.))
+        .py(px(10.))
+        .gap(px(18.))
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(pal.control)
         .font_family(crate::ink::SANS)
         .text_size(px(11.))
-        .text_color(theme.muted_foreground)
+        .text_color(pal.text_muted)
         .child(key("↑↓", "move"))
-        .child(key("enter", if commands { "run" } else { "open" }))
+        .child(key("↵", if commands { "run" } else { "open" }))
         .child(if commands {
             key("esc", "close")
         } else {
             key(">", "commands")
         })
         .child(div().flex_1())
-        .when(count > 0, |foot| foot.child(tally))
+        .when(count > 0, |foot| {
+            foot.child(
+                h_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(count.to_string()),
+                    )
+                    .child(rest),
+            )
+        })
         .into_any_element()
 }
 
@@ -240,8 +284,10 @@ pub fn project_items(projects: &[gertie_core::Project]) -> Vec<CommandItem> {
                 .keywords(["project"])
                 .child(move |_, cx| {
                     h_flex()
-                        .gap_3()
-                        .py_1()
+                        .gap(px(12.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .line_height(relative(1.4))
                         .items_center()
                         .min_w_0()
                         .flex_1()
@@ -255,6 +301,7 @@ pub fn project_items(projects: &[gertie_core::Project]) -> Vec<CommandItem> {
                                 .truncate()
                                 .child(name.clone()),
                         )
+                        .child(enter_mark(cx))
                 })
         })
         .collect()
@@ -280,8 +327,10 @@ pub fn search_items(hits: &[gertie_core::HistoryHit]) -> Vec<CommandItem> {
                         ..Default::default()
                     };
                     h_flex()
-                        .gap_3()
-                        .py_1()
+                        .gap(px(12.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .line_height(relative(1.4))
                         .items_center()
                         .min_w_0()
                         .flex_1()
@@ -308,6 +357,7 @@ pub fn search_items(hits: &[gertie_core::HistoryHit]) -> Vec<CommandItem> {
                                         )),
                                 ),
                         )
+                        .child(enter_mark(cx))
                 })
         })
         .collect()

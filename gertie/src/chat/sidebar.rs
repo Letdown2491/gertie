@@ -77,19 +77,19 @@ impl ChatView {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(pal.text)
-                .bg(project_tint(summary.project_id, pal))
+                .text_size(px(11.5))
+                .border_1()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .map(|chat| {
                     if active {
-                        chat.border_2()
-                            .border_color(pal.text)
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        chat.bg(pal.square_on)
+                            .border_color(pal.square_line)
+                            .text_color(pal.text)
                     } else {
-                        chat.border_1()
-                            .border_color(pal.control)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .hover(|style| style.border_color(pal.text))
+                        chat.bg(pal.square)
+                            .border_color(gpui_kit::transparent_black())
+                            .text_color(pal.text_muted)
+                            .hover(|style| style.text_color(pal.text))
                     }
                 })
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -99,40 +99,29 @@ impl ChatView {
                         this.open_chat(session_id, stored_root.clone(), window, cx);
                     }
                 }))
-                .child(initials(&summary.title, false))
-                .when(state == Live::Running, |chat| {
-                    // The breathing ring: this chat runs.
-                    let ring = div()
-                        .absolute()
-                        .top(px(-5.))
-                        .left(px(-5.))
-                        .size(px(LIVE_SIZE + 10.))
-                        .rounded(px(14.))
-                        .border_1()
-                        .border_color(pal.text.opacity(0.7));
-                    chat.child(crate::chat::panes::pulsing(
-                        ring,
-                        SharedString::from(format!("rail-breath-{}", session_id.0)),
-                        2400,
-                    ))
-                })
-                .when(matches!(state, Live::NeedsYou | Live::Unseen), |chat| {
-                    chat.child(
-                        div()
-                            .absolute()
-                            .top(px(-3.))
-                            .right(px(-3.))
-                            .size(px(10.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(pal.rail)
-                            .bg(if state == Live::NeedsYou {
-                                pal.wait
-                            } else {
-                                pal.text_muted
-                            }),
-                    )
-                })
+                .child(chat_initial(&summary.title))
+                // A dot in the one hue that says why: waiting on you, or
+                // running where you can't see it.
+                .when(
+                    state == Live::NeedsYou || (!active && state != Live::Quiet),
+                    |chat| {
+                        chat.child(
+                            div()
+                                .absolute()
+                                .top(px(-2.))
+                                .right(px(-2.))
+                                .size(px(10.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(pal.rail)
+                                .bg(match state {
+                                    Live::NeedsYou => pal.wait,
+                                    Live::Running => pal.live,
+                                    _ => pal.text_muted,
+                                }),
+                        )
+                    },
+                )
         });
 
         let mut groups: Vec<(Option<i64>, String)> = self
@@ -141,6 +130,11 @@ impl ChatView {
             .map(|project| (Some(project.id), project.name.clone()))
             .collect();
         groups.push((None, "Other".to_string()));
+        // The open chat is the one lit square; its project is lit only
+        // while there is no chat to light.
+        let chat_shown = self
+            .session_id
+            .is_some_and(|id| self.sessions.iter().any(|summary| summary.id == id));
         let circles = groups.into_iter().filter_map(|(project, name)| {
             let count = self
                 .sessions
@@ -159,34 +153,37 @@ impl ChatView {
                     .test_support()
                     .size(px(PROJECT_SIZE))
                     .flex_shrink_0()
-                    .rounded_full()
+                    .rounded(px(10.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(pal.text)
-                    .map(|circle| match (project, current) {
-                        (None, _) => circle
-                            .border_1()
-                            .border_dashed()
-                            .border_color(pal.text_muted)
-                            .text_color(pal.text_muted)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .hover(|style| style.border_color(pal.text).text_color(pal.text)),
-                        (Some(_), true) => circle
-                            .bg(project_tint(project, pal))
-                            .border_2()
-                            .border_color(pal.text)
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD),
-                        (Some(_), false) => circle
-                            .bg(project_tint(project, pal))
-                            .border_1()
-                            .border_color(pal.control)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .hover(|style| style.border_color(pal.text)),
+                    .text_size(px(11.5))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .bg(pal.square)
+                    .text_color(if project.is_some() {
+                        pal.text_muted
+                    } else {
+                        pal.faint
                     })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(current && !chat_shown, |square| {
+                        square
+                            .bg(pal.square_on)
+                            .border_color(pal.square_line)
+                            .text_color(pal.text)
+                    })
+                    .hover(|style| style.text_color(pal.text))
+                    // Not over its own open list.
+                    .when(
+                        !matches!(self.rail_popover, Some((open, _)) if open == project),
+                        |square| {
+                            square.tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                        },
+                    )
                     .on_click(
                         cx.listener(move |this, event: &gpui_kit::ClickEvent, _, cx| {
                             let y: f32 = event.position().y.into();
@@ -207,11 +204,10 @@ impl ChatView {
             .flex_shrink_0()
             .items_center()
             .border_r_1()
-            .border_color(pal.line)
+            .border_color(pal.rail_line())
             .bg(pal.rail)
-            .pt_4()
-            .pb_4()
-            .gap_2()
+            .py(px(15.))
+            .gap(px(9.))
             .key_context("Sidebar")
             .track_focus(&self.sidebar_focus)
             .child(
@@ -222,8 +218,19 @@ impl ChatView {
                         Tooltip::new("Gertie · open the sidebar").build(window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                    .child(logo(32.))
+                    .child(logo(30.))
                     .test_support(),
+            )
+            .child(
+                rail_icon("rail-new-chat", IconName::Plus, "New chat", cx)
+                    .mt(px(6.))
+                    .size(px(34.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(pal.line)
+                    .bg(pal.button)
+                    .text_color(pal.text)
+                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
             )
             .child(
                 v_flex()
@@ -232,40 +239,14 @@ impl ChatView {
                     .min_h_0()
                     .w_full()
                     .items_center()
-                    .gap(px(10.))
-                    .pt_3()
+                    .gap(px(9.))
+                    // Room for a dot over the first square's corner.
+                    .pt(px(3.))
                     .pb_2()
                     .overflow_y_scroll()
                     .children(live_marks)
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(24.))
-                            .h(px(1.))
-                            .my_1()
-                            .bg(pal.control),
-                    )
                     .children(circles),
             )
-            .child(
-                rail_icon("rail-new-chat", IconName::Plus, "New chat", cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
-            )
-            .when(self.shell_ask.is_some(), |rail| {
-                rail.child(
-                    rail_icon(
-                        "rail-worktree-chat",
-                        IconName::GitBranch,
-                        "New worktree chat: its own checkout, so parallel edits never collide",
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(ask) = this.shell_ask.clone() {
-                            ask(ShellRequest::NewWorktreeChat, window, cx);
-                        }
-                    })),
-                )
-            })
             .child(
                 rail_icon("rail-search", IconName::Search, "Search (Ctrl+K)", cx)
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
@@ -273,7 +254,7 @@ impl ChatView {
             .child(
                 rail_icon("rail-settings", IconName::Settings, "Settings", cx)
                     .when(self.panel == Panel::Settings, |icon| {
-                        icon.bg(cx.theme().foreground.opacity(0.09))
+                        icon.bg(pal.square_on).text_color(pal.text)
                     })
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
             )
@@ -325,7 +306,7 @@ impl ChatView {
                         if needs_you {
                             dot.bg(pal.wait)
                         } else if running {
-                            dot.border_1().border_color(pal.text)
+                            dot.bg(pal.live)
                         } else if unseen {
                             dot.bg(pal.text_muted)
                         } else {
@@ -341,16 +322,16 @@ impl ChatView {
                     .py_1p5()
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .when(active, |row| row.bg(pal.paper_raised))
-                    .hover(|row| row.bg(pal.paper_raised))
+                    .when(active, |row| row.bg(pal.square_on))
+                    .hover(|row| row.bg(pal.square_on))
                     .child(state)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(crate::ink::SERIF)
-                            .text_size(px(14.))
+                            .font_family(crate::ink::SANS)
+                            .text_size(px(12.5))
                             .text_color(pal.text)
                             .child(summary.title.clone()),
                     )
@@ -389,7 +370,7 @@ impl ChatView {
             .rounded(px(14.))
             .border_1()
             .border_color(pal.line)
-            .bg(pal.paper)
+            .bg(pal.sheet)
             .shadow_lg()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.rail_popover = None;
@@ -408,8 +389,7 @@ impl ChatView {
                             .min_w_0()
                             .truncate()
                             .font_family(crate::ink::SERIF)
-                            .text_size(px(17.))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
                             .text_color(pal.text)
                             .child(name),
                     )
@@ -532,7 +512,7 @@ impl ChatView {
                     .font_family(crate::ink::SANS)
                     .text_size(px(12.))
                     .text_color(pal.text)
-                    .hover(|style| style.bg(pal.paper_raised))
+                    .hover(|style| style.bg(pal.square_on))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         if let Some(shell) = this.shell_ask.clone() {
@@ -585,6 +565,7 @@ impl ChatView {
             return self.render_sidebar_rail(cx);
         }
         let visible = self.visible_sessions();
+        let pal = crate::ink::palette(cx);
 
         // Session sidebar: sessions scroll, the utility
         // buttons stay put at the foot. A focus area (F6):
@@ -596,14 +577,16 @@ impl ChatView {
             .key_context("Sidebar")
             .track_focus(&self.sidebar_focus)
             .border_r_1()
-            .border_color(cx.theme().border)
+            .border_color(pal.rail_line())
+            .bg(pal.rail)
+            .font_family(crate::ink::SANS)
             .child(
                 v_flex()
                     .id("session-sidebar")
                     .flex_1()
                     .min_h_0()
-                    .pt_3()
-                    .px_2()
+                    .pt(px(15.))
+                    .px(px(10.))
                     .gap_0p5()
                     .overflow_y_scroll()
                     .track_scroll(&self.sidebar_scroll)
@@ -611,15 +594,17 @@ impl ChatView {
                     // the launcher.
                     .child(
                         h_flex()
-                            .gap_2()
-                            .px_2()
-                            .pb_2()
-                            .child(logo(22.))
+                            .gap(px(10.))
+                            .pl_1()
+                            .pb(px(13.))
+                            .items_center()
+                            .child(logo(30.))
                             .child(
                                 div()
                                     .flex_1()
                                     .text_size(px(15.))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .font_family(crate::ink::SERIF)
+                                    .text_color(pal.text)
                                     .child("Gertie"),
                             )
                             .child(
@@ -627,9 +612,14 @@ impl ChatView {
                                 // status column's: same button, mirrored
                                 // chevron, in the header where folds live.
                                 Button::new("sidebar-collapse")
-                                    .label("‹")
-                                    .small()
-                                    .ghost()
+                                    .icon(IconName::ChevronLeft)
+                                    .xsmall()
+                                    .outline()
+                                    .size(px(26.))
+                                    .rounded(px(8.))
+                                    .bg(pal.button)
+                                    .border_color(pal.line)
+                                    .text_color(pal.text_muted)
                                     .tooltip("Fold the sidebar")
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
@@ -637,7 +627,11 @@ impl ChatView {
                             ),
                     )
                     .child(
-                        sidebar_row("new-chat", IconName::SquarePen, "New chat", None, false, cx)
+                        sidebar_row("new-chat", IconName::Plus, "New chat", None, false, cx)
+                            .border_1()
+                            .border_color(pal.line)
+                            .bg(pal.button)
+                            .text_color(pal.text)
                             .tooltip(|window, cx| {
                                 Tooltip::new("Start a new conversation").build(window, cx)
                             })
@@ -703,13 +697,7 @@ impl ChatView {
                                     })
                                     .with_size(px(12.)),
                                 )
-                                .child(
-                                    div()
-                                        .font_family(crate::ink::SERIF)
-                                        .text_size(px(13.))
-                                        .font_weight(gpui_kit::FontWeight::NORMAL)
-                                        .child(format!("settled ({count})")),
-                                )
+                                .child(div().text_size(px(11.)).child(format!("Settled ({count})")))
                                 .tooltip(|window, cx| {
                                     Tooltip::new("Conversations put down, expand to bring one back")
                                         .build(window, cx)
@@ -730,9 +718,9 @@ impl ChatView {
                 // in the way.
                 v_flex()
                     .gap_0p5()
-                    .px_2()
+                    .px(px(10.))
                     .pt_2()
-                    .pb_3()
+                    .pb(px(15.))
                     // The undo toast: sessions inside their
                     // five-second window, newest first. One
                     // line, one button, the whole mechanism.
@@ -841,7 +829,7 @@ impl ChatView {
             if !project.collapsed {
                 rows.extend(chats.iter().map(|summary| {
                     div()
-                        .pl_3()
+                        .pl(px(24.))
                         .child(self.session_row(summary, cx))
                         .into_any_element()
                 }));
@@ -856,7 +844,7 @@ impl ChatView {
             if !self.other_collapsed {
                 rows.extend(others.iter().map(|summary| {
                     div()
-                        .pl_3()
+                        .pl(px(24.))
                         .child(self.session_row(summary, cx))
                         .into_any_element()
                 }));
@@ -872,16 +860,15 @@ impl ChatView {
             .pb_1()
             .items_center()
             .child(
-                // Lowercase serif section names (#54), never caps.
                 div()
                     .flex_1()
-                    .font_family(crate::ink::SERIF)
-                    .text_size(px(13.5))
+                    .text_size(px(11.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(cx.theme().muted_foreground)
                     .child(if self.projects.is_empty() {
-                        "chats"
+                        "Chats"
                     } else {
-                        "projects"
+                        "Projects"
                     }),
             )
             .child(
@@ -930,33 +917,24 @@ impl ChatView {
             .group(group.clone())
             .w_full()
             .min_w_0()
-            .h(px(28.))
+            .h(px(34.))
             .mt_1()
-            .pl_1()
+            .pl(px(5.))
             .pr_1()
             .flex()
             .items_center()
-            .gap_1()
-            .rounded(px(6.))
+            .gap_2()
+            .rounded(px(9.))
             .cursor_pointer()
             .hover(move |row| row.bg(hover_bg))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(id, cx)))
-            .child(
-                Icon::new(if project.collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                })
-                .with_size(px(12.))
-                .text_color(cx.theme().muted_foreground),
-            )
+            .child(small_square(&project.name, false, cx))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_size(px(12.5))
                     .child(project.name.clone()),
             )
             .when(project.collapsed && chats > 0, |row| {
@@ -1018,32 +996,23 @@ impl ChatView {
             .id("project-other")
             .test_support()
             .w_full()
-            .h(px(28.))
+            .h(px(34.))
             .mt_1()
-            .pl_1()
+            .pl(px(5.))
             .pr_2()
             .flex()
             .items_center()
-            .gap_1()
-            .rounded(px(6.))
+            .gap_2()
+            .rounded(px(9.))
             .cursor_pointer()
             .hover(move |row| row.bg(hover_bg))
             .tooltip(|window, cx| Tooltip::new("Chats not in any project").build(window, cx))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_other(cx)))
-            .child(
-                Icon::new(if self.other_collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                })
-                .with_size(px(12.))
-                .text_color(cx.theme().muted_foreground),
-            )
+            .child(small_square("Other", true, cx))
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(13.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_size(px(12.5))
                     .text_color(cx.theme().muted_foreground)
                     .child("Other"),
             )
@@ -1059,31 +1028,28 @@ impl ChatView {
     }
 }
 
-/// The folded sidebar's one icon row: a 32px square, the glyph at
-/// full foreground strength, the name in the tooltip. Icon-only —
-/// a 44px rail cannot show words, and `sidebar_row`'s label would
-/// clip.
+/// One icon on the rail: quiet until the pointer is on it, its name in
+/// the tooltip.
 fn rail_icon(
     id: &'static str,
     icon: IconName,
     tip: &'static str,
     cx: &App,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let theme = cx.theme();
-    let (fg, hover_bg) = (theme.foreground, theme.foreground.opacity(0.06));
+    let pal = crate::ink::palette(cx);
     div()
         .id(id)
-        .h(px(44.))
-        .w(px(44.))
+        .size(px(36.))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .rounded(px(10.))
         .cursor_pointer()
-        .text_color(fg)
-        .hover(move |row| row.bg(hover_bg).text_color(fg))
+        .text_color(pal.faint)
+        .hover(move |icon| icon.bg(pal.square_on).text_color(pal.text))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(Icon::new(icon).with_size(px(18.)))
+        .child(Icon::new(icon).with_size(px(15.)))
 }
 
 /// A chat's age in a few characters: "now", "5m", "3h", "2d", "6w".
@@ -1098,9 +1064,9 @@ pub(crate) fn age_words(secs: u64) -> String {
 }
 
 /// The rail's width (#54).
-pub(crate) const RAIL_WIDTH: f32 = 56.;
+pub(crate) const RAIL_WIDTH: f32 = 64.;
 /// A live chat's square on the rail, and a project's circle.
-const LIVE_SIZE: f32 = 34.;
+const LIVE_SIZE: f32 = 36.;
 const PROJECT_SIZE: f32 = 36.;
 /// The most live chats the rail shows; the sidebar has the rest.
 const LIVE_SHOWN: usize = 8;
@@ -1153,20 +1119,27 @@ pub(crate) fn initials(name: &str, by_parts: bool) -> String {
         .collect()
 }
 
-/// A project's colour on the rail (#105): a muted tint, the same for
-/// the project every time, readable under the text in either theme.
-/// "Other" has none.
-pub(crate) fn project_tint(project: Option<i64>, pal: crate::ink::Palette) -> gpui_kit::Hsla {
-    const HUES: [f32; 8] = [0.11, 0.58, 0.25, 0.95, 0.48, 0.75, 0.04, 0.16];
-    match project {
-        Some(id) => gpui_kit::hsla(
-            HUES[id.rem_euclid(HUES.len() as i64) as usize],
-            0.42,
-            0.56,
-            0.32,
-        ),
-        None => pal.rail,
-    }
+/// A chat's square carries one letter, a project's two, so the rail
+/// tells them apart without a rule between them.
+pub(crate) fn chat_initial(title: &str) -> String {
+    initials(title, false).chars().take(1).collect()
+}
+
+/// The rail's square, small, beside a project's name in the sidebar.
+fn small_square(name: &str, quiet: bool, cx: &App) -> gpui_kit::Div {
+    let pal = crate::ink::palette(cx);
+    div()
+        .flex_shrink_0()
+        .size(px(24.))
+        .rounded(px(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(pal.square)
+        .text_size(px(10.))
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(if quiet { pal.faint } else { pal.text_muted })
+        .child(initials(name, true))
 }
 
 #[cfg(test)]
@@ -1184,12 +1157,12 @@ mod tests {
 #[cfg(test)]
 mod rail_tests {
     /// #105: a project in parts takes each part's letter, one word its
-    /// first two; a chat takes its first word's.
+    /// first two; a chat takes its first letter alone.
     #[test]
-    fn marks_on_the_rail_have_two_letters() {
+    fn a_project_has_two_letters_on_the_rail_and_a_chat_one() {
         assert_eq!(super::initials("gertie-try", true), "GT");
         assert_eq!(super::initials("gertie", true), "Ge");
-        assert_eq!(super::initials("Step numbers as footnotes", false), "St");
+        assert_eq!(super::chat_initial("step numbers as footnotes"), "S");
         assert_eq!(super::initials("x", false), "X");
         assert_eq!(super::initials("--", true), "·");
     }

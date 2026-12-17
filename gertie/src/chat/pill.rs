@@ -100,86 +100,68 @@ impl ChatView {
             .flex_shrink_0()
             .gap_1p5()
             .items_center()
-            .h(px(32.))
-            .px_2()
+            .h(px(24.))
+            .px(px(10.))
             .rounded_full()
+            .border_1()
+            .border_color(pal.line)
+            .bg(pal.chip)
             .cursor_pointer()
             .font_family(ink::SANS)
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .text_color(color)
             .hover(|style| style.bg(pal.paper).text_color(pal.text))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            // Not over its own open menu.
+            .when(!self.mode_menu, |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            })
             .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx)))
-            .child(div().size(px(7.)).rounded_full().bg(color))
+            .child(div().size(px(6.)).rounded_full().bg(color))
             .child(posture_words(self.mode))
             .test_support()
             .children(self.mode_menu.then(|| self.render_mode_menu(cx)))
             .into_any_element()
     }
 
-    /// The pill's right side: this chat's memory, then the model with
-    /// the room left to think drawn as a ring beside it. Once the room
-    /// runs tight the ring turns amber and the words say what is
-    /// left. A click opens the model card.
+    /// The pill's right side: the room left to think, a ring and its
+    /// words, then the model. Amber once the room runs tight. A click
+    /// opens the model card, which also leads to this chat's memory.
     pub(super) fn render_pill_trailing(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
-        let count = self.memory_here_count();
-        let memory = self.memory_store.is_some().then(|| {
-            let open = self.memory_popover;
-            h_flex()
-                .id("memory-chip")
-                .relative()
-                .flex_shrink_0()
-                .gap_1()
-                .items_center()
-                .h(px(32.))
-                .px_2()
-                .rounded_full()
-                .cursor_pointer()
-                .font_family(ink::SANS)
-                .text_size(px(12.))
-                .text_color(if open { pal.text } else { pal.text_muted })
-                .when(open, |chip| chip.bg(pal.paper))
-                .hover(|style| style.bg(pal.paper).text_color(pal.text))
-                .tooltip(|window, cx| {
-                    Tooltip::new("What this chat used and learned").build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_memory_popover(cx)))
-                .child("memory")
-                .when(count > 0, |chip| {
-                    chip.child(div().text_color(pal.text).child(count.to_string()))
-                })
-                .test_support()
-        });
-        let tight = self.room_left().filter(|left| *left <= ROOM_TIGHT);
-        let open = self.model_card;
-        let words = self.model_words();
-        let color = if tight.is_some() {
+        let left = self.room_left();
+        let room = if left.is_some_and(|left| left <= ROOM_TIGHT) {
             pal.wait
-        } else if open {
-            pal.text
         } else {
             pal.text_muted
         };
-        let model = h_flex()
+        let open = self.model_card;
+        h_flex()
             .id("pill-model")
+            .test_support()
             .flex_shrink(1.)
             .min_w_0()
-            .gap(px(7.))
+            .gap(px(14.))
             .items_center()
-            .h(px(32.))
-            .px_2()
-            .rounded_full()
+            .h(px(30.))
             .cursor_pointer()
             .font_family(ink::SANS)
             .text_size(px(12.))
-            .text_color(color)
-            .when(open, |chip| chip.bg(pal.paper))
-            .hover(|style| style.bg(pal.paper))
+            .text_color(if open { pal.text } else { pal.text_muted })
+            .hover(|style| style.text_color(pal.text))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_model_card(cx)))
-            .children(self.room_used().map(|used| {
-                let ring = if tight.is_some() { pal.wait } else { pal.text };
-                room_ring(14., used, ring, pal.line).into_any_element()
+            .children(left.map(|left| {
+                h_flex()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .items_center()
+                    .font_family(ink::MONO)
+                    .text_size(px(11.))
+                    .text_color(room)
+                    .children(
+                        self.room_used()
+                            .map(|used| room_ring(11., used, room, pal.line)),
+                    )
+                    .child(format!("{left}% left"))
             }))
             .child(
                 div()
@@ -187,43 +169,18 @@ impl ChatView {
                     .max_w(px(180.))
                     .truncate()
                     .whitespace_nowrap()
-                    .child(words),
+                    .child(model_name(&self.endpoint_label).to_string()),
             )
-            // Tight, the words are the room left: the name stays beside
-            // them, quiet.
-            .when(tight.is_some(), |chip| {
-                chip.child(
-                    div()
-                        .min_w_0()
-                        .max_w(px(140.))
-                        .truncate()
-                        .whitespace_nowrap()
-                        .text_color(pal.text_muted)
-                        .child(model_name(&self.endpoint_label).to_string()),
-                )
-            })
-            .test_support();
-        h_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .items_center()
-            .children(memory)
-            .child(model)
             .into_any_element()
-    }
-
-    /// What the model button says: the model's name, or the room left
-    /// once it runs tight.
-    fn model_words(&self) -> String {
-        match self.room_left().filter(|left| *left <= ROOM_TIGHT) {
-            Some(left) => format!("{left}% left"),
-            None => model_name(&self.endpoint_label).to_string(),
-        }
     }
 
     /// The model button's words, for tests.
     pub fn model_words_for_test(&self) -> String {
-        self.model_words()
+        let name = model_name(&self.endpoint_label);
+        match self.room_left() {
+            Some(left) => format!("{left}% left · {name}"),
+            None => name.to_string(),
+        }
     }
 
     /// The share of the context used, 0 to 1, when the window is known.
@@ -405,7 +362,7 @@ impl ChatView {
                 .rounded(px(14.))
                 .border_1()
                 .border_color(pal.control)
-                .bg(pal.paper_raised)
+                .bg(pal.sheet)
                 .shadow_lg()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     if this.model_card {
@@ -420,6 +377,30 @@ impl ChatView {
                 .when(nothing, |card| {
                     card.child(small("Nothing sent yet in this chat.".to_string()))
                 })
+                .children(self.memory_store.is_some().then(|| {
+                    let count = self.memory_here_count();
+                    h_flex()
+                        .id("memory-chip")
+                        .test_support()
+                        .pt_3()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(pal.line)
+                        .cursor_pointer()
+                        .font_family(ink::SANS)
+                        .text_size(px(12.))
+                        .text_color(pal.text_muted)
+                        .hover(|row| row.text_color(pal.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.model_card = false;
+                            this.toggle_memory_popover(cx);
+                        }))
+                        .child(div().flex_1().child("memory in this chat"))
+                        .child(match count {
+                            0 => "nothing used yet".to_string(),
+                            count => format!("{count} used or learned"),
+                        })
+                }))
                 .into_any_element(),
         )
     }
@@ -600,7 +581,7 @@ impl ChatView {
                 .rounded(px(16.))
                 .border_1()
                 .border_color(pal.control)
-                .bg(pal.paper_raised)
+                .bg(pal.sheet)
                 .shadow_lg()
                 .overflow_hidden()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {

@@ -1,26 +1,24 @@
 //! The work side while a turn runs (#101): a now line pinned in the
-//! header, and below it the turn's steps in order, oldest first, in a
-//! list that only grows. Every step gets its line the moment it shows
+//! header, and below it the turn's steps, newest first, in a list that
+//! only grows. Every step gets its line the moment it shows
 //! (as it is written, #97) and keeps it; only the line's ending
 //! changes. Consecutive looking (reads, searches) folds into one line
 //! that grows. Nothing jumps between kinds of element or places, so a
 //! step that finishes in milliseconds still leaves something to read.
 
-use super::panes::WorkView;
+use super::panes::{WORK_PAD, WorkView};
 use super::shape::Kind;
 use super::turn::Writing;
 use super::*;
 use crate::ink::{self, Palette};
+use gpui_kit::{HighlightStyle, StyledText};
 
-/// One turn in the session's log (#98): its question, the checkpoint,
-/// and its steps.
+/// One turn in the session's log (#98): its question and its steps.
 pub(crate) struct LogTurn {
     /// The question's row in the transcript.
     pub question: usize,
     /// The question's first line.
     pub text: String,
-    /// A saved question, so a place the workspace can return to.
-    pub checkpoint: bool,
     pub view: WorkView,
     pub lines: Vec<LiveLine>,
 }
@@ -51,6 +49,9 @@ pub(crate) struct LiveLine {
     pub index: Option<usize>,
     pub label: String,
     pub ending: Ending,
+    /// What else is known about it: how long it took, how much it read,
+    /// why a file changed.
+    pub detail: Option<String>,
 }
 
 impl LiveLine {
@@ -82,6 +83,11 @@ impl LiveLine {
 #[derive(Default)]
 struct Looking {
     key: String,
+    number: Option<usize>,
+    /// The first call's row.
+    index: Option<usize>,
+    /// Lines that came back, over every finished call.
+    lines: usize,
     labels: Vec<String>,
     /// The files read, by path, for the folded "Read N files" line.
     files: Vec<String>,
@@ -109,10 +115,15 @@ impl Looking {
         };
         LiveLine {
             key: self.key,
-            number: None,
-            index: None,
+            number: self.number,
+            index: self.index,
             label,
             ending,
+            detail: match self.lines {
+                0 => None,
+                1 => Some("1 line".into()),
+                lines => Some(format!("{lines} lines")),
+            },
         }
     }
 }
@@ -223,6 +234,8 @@ impl ChatView {
             if item.kind == Kind::Explore && !pending {
                 let group = looking.get_or_insert_with(|| Looking {
                     key: format!("look-{}", item.index),
+                    number: item.number,
+                    index: Some(item.index),
                     ..Looking::default()
                 });
                 group
@@ -237,10 +250,12 @@ impl ChatView {
                     );
                 }
                 group.live |= running;
-                if let ToolStatus::Done(result) = status
-                    && crate::tools_ui::result_failed(result)
-                {
-                    group.failed += 1;
+                if let ToolStatus::Done(result) = status {
+                    if crate::tools_ui::result_failed(result) {
+                        group.failed += 1;
+                    } else {
+                        group.lines += result.lines().count();
+                    }
                 }
                 continue;
             }
@@ -264,7 +279,17 @@ impl ChatView {
                     Ending::Done(self.done_summary(item.index, item.kind, &call.name, result))
                 }
             };
+            // A change says why, in the words that announced it; the
+            // rest say how long they took.
+            let detail = match status {
+                ToolStatus::Done(_) if item.kind == Kind::Edit => self
+                    .why_for(item.index)
+                    .map(|why| why.trim_end_matches(['.', ':']).to_string()),
+                ToolStatus::Done(_) => self.tool_times.get(&call.id).map(|took| clock(*took)),
+                _ => None,
+            };
             lines.push(LiveLine {
+                detail,
                 key: format!("step-{}", item.index),
                 number: item.number,
                 index: Some(item.index),
@@ -281,9 +306,10 @@ impl ChatView {
         // joins the looking line it will fold into, so the line grows
         // rather than appearing twice.
         for (call, number) in self.writing_numbers(view) {
-            if number.is_none() && self.writing_kind(&call) == Kind::Explore {
+            if self.writing_kind(&call) == Kind::Explore {
                 let group = looking.get_or_insert_with(|| Looking {
                     key: format!("look-writing-{}", call.index),
+                    number,
                     ..Looking::default()
                 });
                 group.labels.push(writing_doing(&call));
@@ -302,6 +328,7 @@ impl ChatView {
                 lines.push(group.line());
             }
             lines.push(LiveLine {
+                detail: None,
                 key: format!("writing-{}", call.index),
                 number,
                 index: None,
@@ -487,17 +514,15 @@ impl ChatView {
                     },
                     running,
                 };
-                let (text, checkpoint) = match &self.turns[question] {
-                    Turn::Message { text, db_id, .. } => (
-                        text.lines().next().unwrap_or_default().to_string(),
-                        db_id.is_some(),
-                    ),
-                    _ => (String::new(), false),
+                let text = match &self.turns[question] {
+                    Turn::Message { text, .. } => {
+                        text.lines().next().unwrap_or_default().to_string()
+                    }
+                    _ => String::new(),
                 };
                 LogTurn {
                     question,
                     text,
-                    checkpoint,
                     lines: self.live_lines(&view),
                     view,
                 }
@@ -505,50 +530,73 @@ impl ChatView {
             .collect()
     }
 
+    /// Remembers when the running turn's question was asked, for "you
+    /// asked, 2m ago" in the log.
+    pub(crate) fn note_question(&mut self) {
+        let Some(started) = self.run_started else {
+            return;
+        };
+        let asked = self.turns.iter().rev().find_map(|turn| match turn {
+            Turn::Message {
+                role: Role::User,
+                db_id: Some(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        });
+        if let Some(id) = asked {
+            self.asked_at.entry(id).or_insert(started);
+        }
+    }
+
     /// A checkpoint dot was clicked (#98): the log opens and scrolls to
     /// its separator. Returning is the separator's own button.
     pub fn find_checkpoint(&mut self, question: usize, cx: &mut Context<Self>) {
         self.scroll_to_checkpoint = Some(question);
+        self.work_turn = Some(question);
         self.open_work();
         cx.notify();
     }
 
-    /// Keeps the log at its bottom while the user is there: as lines
-    /// arrive, when the turn's summary and actions join, and when the
-    /// column itself changes height (the header growing back as the
-    /// conversation returns to its end moves the bottom a frame after
-    /// any one-off scroll, which left the last lines below the fold).
-    /// Scrolling up lets go; scrolling back to the bottom holds again.
-    fn follow_work_bottom(&mut self) {
+    /// Keeps the log at its newest step, which is its first line, while
+    /// the reader is there. Scrolled down to read, it stays on what is
+    /// being read as new steps push it along; back at the top it
+    /// follows again.
+    fn follow_work_top(&mut self) {
         // Last frame's layout: the offset and how far it could go.
-        let offset = self.work_scroll.offset().y;
+        let offset = self.work_scroll.offset();
         let max = self.work_scroll.max_offset().y;
         let (last_offset, last_max) = self.work_last;
-        // Only the user moves the offset while the extent stays put;
-        // a layout change moves both, and must not let go.
-        if max == last_max && offset != last_offset {
-            self.work_stuck = offset <= -max + px(2.);
+        if max == last_max && offset.y != last_offset {
+            self.work_stuck = offset.y >= px(-2.);
         }
+        let mut at = offset.y;
         if self.work_stuck {
-            self.work_scroll.scroll_to_bottom();
+            at = px(0.);
+        } else if max > last_max {
+            at = (offset.y - (max - last_max)).max(-max);
         }
-        self.work_last = (offset, max);
+        if at != offset.y {
+            self.work_scroll.set_offset(gpui_kit::point(offset.x, at));
+        }
+        self.work_last = (at, max);
     }
 
-    /// The whole log: a separator per question, the lines under it, a
-    /// card waiting on the human in its own line's place, and an opened
-    /// card under its line.
+    /// The whole log, newest first: a turn's steps, then the question
+    /// they answered, then the turn before it.
     pub(crate) fn render_session_log(
         &mut self,
         live: &WorkView,
-        mut waiting: std::collections::HashMap<usize, AnyElement>,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let log = self.session_log(live);
-        self.follow_work_bottom();
-        // A mark in the words asked for a step: open its card.
-        let wanted_call = self.scroll_to_call.take();
+        self.follow_work_top();
+        // A mark in the words asked for a step: open it.
+        let wanted_call = self
+            .scroll_to_call
+            .take()
+            .map(|call| self.line_call(&log, call));
         if let Some(call) = wanted_call {
             self.live_open.insert(call);
         }
@@ -556,46 +604,40 @@ impl ChatView {
         let latest = log.last().map(|turn| turn.question);
         let mut elements = Vec::new();
         let mut scroll_to = None;
-        for turn in log {
-            if Some(turn.question) == wanted_question {
-                scroll_to = Some(elements.len());
-            }
-            elements.push(self.render_separator(&turn, Some(turn.question) == latest, pal, cx));
-            for line in &turn.lines {
+        for turn in log.iter().rev() {
+            let last = turn.lines.len().saturating_sub(1);
+            for (at, line) in turn.lines.iter().rev().enumerate() {
                 if line.index.is_some() && line.index == wanted_call {
                     scroll_to = Some(elements.len());
                 }
-                elements.push(self.render_live_line(line, pal, cx));
-                let Some(index) = line.index else {
-                    continue;
-                };
-                // A card waiting on the human stands in its place, whole.
-                if let Some(card) = waiting.remove(&index) {
-                    elements.push(card);
-                } else if self.live_open.contains(&index) {
-                    let card = self.live_card(&turn.view, index, pal, cx);
-                    let flashing = line
-                        .number
-                        .is_some_and(|number| self.card_flashing(turn.view.start, number));
-                    elements.push(if flashing {
-                        div()
-                            .flex_shrink_0()
-                            .rounded(px(17.))
-                            .border_2()
-                            .border_color(pal.live)
-                            .child(card)
-                            .into_any_element()
-                    } else {
-                        card
-                    });
-                }
+                elements.push(self.render_step(turn, line, at == last, pal, cx));
             }
+            // The turn's question closes it: finding a checkpoint shows
+            // the question and what came of it.
+            if Some(turn.question) == wanted_question {
+                scroll_to = Some(elements.len());
+            }
+            elements.push(self.render_separator(turn, Some(turn.question) == latest, pal, cx));
         }
         if let Some(position) = scroll_to {
             self.work_stuck = false;
             self.work_scroll.scroll_to_item(position);
         }
         elements
+    }
+
+    /// The row a call's line hangs on: its own, or for a call folded
+    /// into a line of looking or a file's earlier edit, that line's.
+    fn line_call(&self, log: &[LogTurn], call: usize) -> usize {
+        let number = self.mark_of(call);
+        log.iter()
+            .filter(|turn| (turn.view.start..turn.view.end).contains(&call))
+            .flat_map(|turn| &turn.lines)
+            .find(|line| {
+                line.index == Some(call) || (line.number.is_some() && line.number == number)
+            })
+            .and_then(|line| line.index)
+            .unwrap_or(call)
     }
 
     /// The run of steps that starts at `index`: its rows up to the next
@@ -702,22 +744,32 @@ impl ChatView {
             parts.push(("Working…".to_string(), false));
         }
         let pal = ink::palette(cx);
-        let numbered = self.turns[run.clone()]
-            .iter()
-            .position(|turn| {
-                matches!(turn, Turn::Tool { call, .. } if self.kind_of_call(call).numbered())
-            })
-            .map(|at| run.start + at);
+        // The step worth opening: what failed, else the first that did
+        // something, else the first look.
+        let step = |wanted: &dyn Fn(Kind, &ToolStatus) -> bool| {
+            self.turns[run.clone()]
+                .iter()
+                .position(|turn| {
+                    matches!(turn, Turn::Tool { call, status, .. }
+                        if self.kind_of_call(call).numbered()
+                            && wanted(self.kind_of_call(call), status))
+                })
+                .map(|at| run.start + at)
+        };
+        let numbered = step(&|_, status| {
+            matches!(status, ToolStatus::Done(result) if super::panes::result_failed(result))
+        })
+        .or_else(|| step(&|kind, _| kind != Kind::Explore))
+        .or_else(|| step(&|_, _| true));
         let mut line = h_flex()
             .id(SharedString::from(format!("work-line-{index}")))
             .test_support()
             .flex_wrap()
-            .gap_2()
-            .py_1()
+            .gap(px(9.))
             .items_center()
             .cursor_pointer()
             .font_family(ink::SANS)
-            .text_size(px(12.5))
+            .text_size(px(12.))
             .text_color(pal.text_muted)
             .hover(|line| line.text_color(pal.text))
             .tooltip(|window, cx| Tooltip::new("Open the work here").build(window, cx))
@@ -732,20 +784,23 @@ impl ChatView {
                 this.open_work();
                 cx.notify();
             }))
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .size(px(12.))
-                    .text_color(pal.text_past),
-            );
+            .child(super::panes::disclosure(false, pal.faint));
         for (at, (text, failed)) in parts.into_iter().enumerate() {
             if at > 0 {
-                line = line.child(div().text_color(pal.text_past).child("·"));
+                line = line.child(div().text_color(pal.faint).child("·"));
             }
-            line = line.child(
-                div()
-                    .when(failed, |part| part.text_color(pal.danger))
-                    .child(text),
-            );
+            line = line.child(if failed {
+                div().text_color(pal.danger).child(text)
+            } else {
+                // The count and its noun stand out from the verb.
+                let verb = text.find(' ').map_or(0, |at| at + 1);
+                let count = HighlightStyle {
+                    color: Some(pal.count),
+                    ..Default::default()
+                };
+                let end = text.len();
+                div().child(StyledText::new(text).with_highlights([(verb..end, count)]))
+            });
         }
         Some(line.into_any_element())
     }
@@ -765,9 +820,9 @@ impl ChatView {
             .collect()
     }
 
-    /// A question's separator: its first line, the turn in a sentence,
-    /// and for an earlier turn its diff and what was sent; "Return to
-    /// here" on any saved question, through the rewind's confirm.
+    /// A question between two turns' steps: "you asked", how long ago
+    /// when this run of the app saw it. A click picks its turn, for the
+    /// actions at the foot.
     fn render_separator(
         &self,
         turn: &LogTurn,
@@ -776,102 +831,62 @@ impl ChatView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let question = turn.question;
-        let start = turn.view.start;
-        let summary = (!turn.view.running)
-            .then(|| self.turn_summary(start, turn.view.end, &turn.view.shape).0);
-        let review = turn
-            .view
-            .shape
-            .work()
-            .last()
-            .map(|item| item.index)
-            .filter(|_| !latest && self.snapshots.is_some());
-        let sent = !latest && self.has_sent(start);
-        v_flex()
+        let chosen = self.work_turn == Some(question);
+        let ago = match &self.turns[question] {
+            Turn::Message {
+                db_id: Some(id), ..
+            } => self
+                .asked_at
+                .get(id)
+                .map(|at| format!(" · {} ago", clock(at.elapsed()))),
+            _ => None,
+        };
+        let tip = SharedString::from(display_text(&turn.text));
+        h_flex()
             .id(SharedString::from(format!("log-question-{question}")))
             .test_support()
             .flex_shrink_0()
             .w_full()
             .min_w_0()
-            .gap_1()
-            .pt_3()
-            .pb_1()
-            .border_t_1()
-            .border_color(pal.ink_line)
+            .gap(px(10.))
+            .pt(px(14.))
+            .pb(px(6.))
+            .items_center()
+            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.work_turn = (this.work_turn != Some(question)).then_some(question);
+                cx.notify();
+            }))
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_family(ink::SERIF)
-                            .text_size(px(15.))
-                            .text_color(pal.ink_text)
-                            .child(display_text(&turn.text)),
-                    )
-                    .when(turn.checkpoint && !self.streaming, |row| {
-                        row.child(
-                            Button::new(SharedString::from(format!("return-{question}")))
-                                .label("Return to here")
-                                .xsmall()
-                                .custom(pal.ink_button(false, cx))
-                                .tooltip("Put the workspace back to before this message")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.begin_rewind(question, cx)
-                                })),
-                        )
-                    }),
+                div()
+                    .size(px(7.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(if latest { pal.live } else { pal.ink_ring }),
             )
-            .when(summary.is_some() || sent || review.is_some(), |column| {
-                column.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .children(summary.map(|summary| {
-                            div()
-                                .font_family(ink::SANS)
-                                .text_size(px(12.))
-                                .text_color(pal.ink_muted)
-                                .child(summary)
-                        }))
-                        .when(sent, |row| {
-                            row.child(
-                                Button::new(SharedString::from(format!("sent-{question}")))
-                                    .label("What Gertie sent")
-                                    .xsmall()
-                                    .custom(pal.ink_button(false, cx))
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.open_sent(start, cx)
-                                        }),
-                                    ),
-                            )
-                        })
-                        .when_some(review, |row, index| {
-                            row.child(
-                                Button::new(SharedString::from(format!("review-{question}")))
-                                    .label("Review the diff")
-                                    .xsmall()
-                                    .custom(pal.ink_button(false, cx))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_turn_diff(index, window, cx)
-                                    })),
-                            )
-                        }),
-                )
-            })
+            .child(div().flex_1().h(px(1.)).bg(pal.ink_line))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(ink::SANS)
+                    .text_size(px(11.))
+                    .text_color(if chosen { pal.ink_text } else { pal.ink_muted })
+                    .child(format!("you asked{}", ago.unwrap_or_default())),
+            )
             .into_any_element()
     }
 
-    fn render_live_line(&self, line: &LiveLine, pal: Palette, cx: &Context<Self>) -> AnyElement {
+    /// One step: its number, what it did, and under it how it went. A
+    /// click opens what it ran or changed, in place.
+    fn render_step(
+        &self,
+        turn: &LogTurn,
+        line: &LiveLine,
+        last: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use super::panes::MarkState;
         let state = match &line.ending {
             Ending::Writing | Ending::Running => MarkState::Running,
@@ -880,13 +895,37 @@ impl ChatView {
             Ending::Next | Ending::Done(_) => MarkState::Rest,
         };
         let (ending, color) = match &line.ending {
-            Ending::Writing => ("writing…".to_string(), pal.ink_muted),
-            Ending::Next => ("next".to_string(), pal.ink_muted),
-            Ending::Running => ("…".to_string(), pal.ink_muted),
+            Ending::Writing => ("writing…".to_string(), pal.ink_faint),
+            Ending::Next => ("next".to_string(), pal.ink_faint),
+            Ending::Running => ("running…".to_string(), pal.ink_faint),
             Ending::Waiting => ("waiting on you".to_string(), pal.wait),
-            Ending::Done(summary) if summary.is_empty() => ("✓".to_string(), pal.ink_muted),
-            Ending::Done(summary) => (format!("✓ {summary}"), pal.ink_muted),
-            Ending::Failed(summary) => (format!("✗ {summary}"), pal.danger),
+            Ending::Done(summary) => (summary.clone(), pal.ink_faint),
+            Ending::Failed(summary) => (summary.clone(), pal.danger),
+        };
+        let meta = [Some(ending), line.detail.clone()]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let number = line.number.unwrap_or_default();
+        let dot = match line.index {
+            Some(index) => self.mark_link(number, state, true, index, "step", cx),
+            None if state.pulses() => super::panes::pulsing(
+                super::panes::mark(number, state, true, pal),
+                SharedString::from(format!("live-blink-{}", line.key)),
+                1100,
+            ),
+            None => super::panes::mark(number, state, true, pal).into_any_element(),
+        };
+        let opened = line
+            .index
+            .filter(|index| self.live_open.contains(index))
+            .map(|index| self.render_opened(&turn.view, line, index, pal, cx));
+        let flashing = self.card_flashing(turn.view.start, number);
+        let em = HighlightStyle {
+            color: Some(pal.ink_em),
+            ..Default::default()
         };
         let mut row = h_flex()
             .id(SharedString::from(format!("live-{}", line.key)))
@@ -894,57 +933,58 @@ impl ChatView {
             .flex_shrink_0()
             .w_full()
             .min_w_0()
-            .gap_3()
-            .items_center()
-            .py(px(3.))
-            .child(match line.number {
-                Some(number) if state.pulses() => super::panes::pulsing(
-                    super::panes::mark(number, state, true, pal),
-                    SharedString::from(format!("live-blink-{}", line.key)),
-                    1100,
-                ),
-                Some(number) => super::panes::mark(number, state, true, pal).into_any_element(),
-                // Looking has no number: a small dot keeps the column.
-                None => div()
-                    .w(px(20.))
-                    .flex()
-                    .justify_center()
-                    .child(div().size(px(5.)).rounded_full().bg(pal.ink_muted))
-                    .into_any_element(),
-            })
+            .gap(px(11.))
+            .py(px(11.))
+            .items_start()
+            .when(!last, |row| row.border_b_1().border_color(pal.ink_line))
+            .when(flashing, |row| row.bg(pal.live.opacity(0.08)))
+            .child(div().pt(px(1.)).child(dot))
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
                     .font_family(ink::SANS)
-                    .text_size(px(13.))
-                    .text_color(pal.ink_text)
-                    .child(line.label.clone()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(px(220.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .font_family(ink::SANS)
-                    .text_size(px(12.))
-                    .text_color(color)
-                    .child(ending),
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.5))
+                            .line_height(gpui_kit::relative(1.5))
+                            .text_color(pal.ink_label)
+                            .child(
+                                StyledText::new(line.label.clone()).with_highlights(
+                                    exact_words(&line.label)
+                                        .into_iter()
+                                        .map(|range| (range, em)),
+                                ),
+                            ),
+                    )
+                    .when(!meta.is_empty(), |body| {
+                        body.child(
+                            div()
+                                .pt(px(3.))
+                                .truncate()
+                                .font_family(ink::MONO)
+                                .text_size(px(11.))
+                                .text_color(color)
+                                .child(meta),
+                        )
+                    })
+                    .children(opened),
             );
-        if let (Some(index), Some(_)) = (line.index, line.number) {
+        if let Some(index) = line.index {
+            let question = turn.question;
             row = row
                 .cursor_pointer()
-                .hover(|style| style.opacity(0.8))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.live_open.remove(&index) {
+                    if this.live_open.remove(&index) {
+                        if this.live_open.is_empty() {
+                            this.work_turn = None;
+                        }
+                    } else {
                         this.live_open.insert(index);
-                        // Reading a step: its card opens where it is,
-                        // the log doesn't jump to the bottom under it.
+                        // Its turn's actions take the foot, and the log
+                        // stays where it is being read.
+                        this.work_turn = Some(question);
                         this.work_stuck = false;
                     }
                     cx.notify();
@@ -953,40 +993,382 @@ impl ChatView {
         row.into_any_element()
     }
 
-    /// A step's full card, opened from its line.
-    fn live_card(
+    /// An opened step: the exact command or file over what came of it.
+    fn render_opened(
         &self,
         view: &WorkView,
+        line: &LiveLine,
         index: usize,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(item) = view.shape.items.iter().find(|item| item.index == index) else {
+        let item = view.shape.items.iter().find(|item| item.index == index);
+        let (Some(item), Some(Turn::Tool { call, status, .. })) = (item, self.turns.get(index))
+        else {
             return div().into_any_element();
         };
-        let Some(number) = item.number else {
-            return div().into_any_element();
-        };
-        let Some(Turn::Tool { call, status, .. }) = self.turns.get(index) else {
-            return div().into_any_element();
-        };
-        match item.kind {
-            Kind::Edit => {
-                let group: Vec<usize> = view
-                    .shape
+        let group: Vec<usize> = line
+            .number
+            .map(|number| {
+                view.shape
                     .group(number)
                     .iter()
                     .map(|item| item.index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let frame = |id: String, head: AnyElement, body: Vec<AnyElement>| {
+            v_flex()
+                .id(SharedString::from(id))
+                .test_support()
+                .mt(px(8.))
+                .w_full()
+                .min_w_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(pal.ink_line)
+                .bg(pal.ink_raised)
+                .overflow_hidden()
+                .font_family(ink::MONO)
+                .text_size(px(11.))
+                // Reading or selecting in here doesn't fold the step.
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .when(!body.is_empty(), |head| {
+                            head.border_b_1().border_color(pal.ink_line)
+                        })
+                        .text_color(pal.ink_body)
+                        .child(head),
+                )
+                .when(!body.is_empty(), |card| {
+                    card.child(
+                        v_flex()
+                            .id(SharedString::from(format!("opened-{index}")))
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(9.))
+                            .max_h(px(OPENED_HEIGHT))
+                            .overflow_y_scroll()
+                            .line_height(gpui_kit::relative(1.6))
+                            .text_color(pal.ink_muted)
+                            .children(body),
+                    )
+                })
+                .into_any_element()
+        };
+        let result = match status {
+            ToolStatus::Done(result) => Some(gertie_core::strip_invisible(result)),
+            _ => None,
+        };
+        match item.kind {
+            Kind::Edit => {
+                let path = super::shape::path_of(&call.arguments).unwrap_or_default();
+                let path =
+                    super::status::normalize_path(&self.workspace_root, &path).unwrap_or(path);
+                let mut spans = Vec::new();
+                let mut body = Vec::new();
+                for &at in &group {
+                    let Some(Turn::Tool { call, status, .. }) = self.turns.get(at) else {
+                        continue;
+                    };
+                    if let ToolStatus::Done(result) = status
+                        && super::panes::result_failed(result)
+                    {
+                        body.extend(output_lines(result, pal));
+                        continue;
+                    }
+                    spans.extend(self.change_spans(at, call));
+                    if let Some(patch) = self.patch_for(at, call) {
+                        body.push(super::transcript::diff_element(
+                            &patch,
+                            pal.ink_muted,
+                            pal,
+                            cx,
+                        ));
+                    }
+                }
+                let head = v_flex()
+                    .gap_2()
+                    .child(gertie_core::strip_invisible(&path))
+                    .children(self.render_overview(index, &spans, pal))
+                    .into_any_element();
+                frame(format!("edit-card-{index}"), head, body)
+            }
+            Kind::Check | Kind::Run if call.name == "bash" => {
+                let command = super::shape::command_of(&call.arguments).unwrap_or_default();
+                let head = h_flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(div().flex_shrink_0().text_color(pal.ink_faint).child("$"))
+                    .child(div().flex_1().min_w_0().child(gertie_core::strip_invisible(
+                        &super::panes::strip_cd(
+                            &command,
+                            &self.workspace_root.display().to_string(),
+                        ),
+                    )))
+                    .into_any_element();
+                let body = result
+                    .map(|result| output_lines(&result, pal))
+                    .unwrap_or_default();
+                frame(format!("run-card-{index}"), head, body)
+            }
+            // A line of looking opens to what it looked at.
+            Kind::Explore if group.len() > 1 => {
+                let body = group
+                    .iter()
+                    .filter_map(|&at| match self.turns.get(at) {
+                        Some(Turn::Tool { call, status, .. }) => {
+                            let mut words = self.step_label_at(at, call, false, false);
+                            if let ToolStatus::Done(result) = status {
+                                words.push_str(&format!(
+                                    " · {}",
+                                    self.done_summary(at, Kind::Explore, &call.name, result)
+                                ));
+                            }
+                            Some(div().child(words).into_any_element())
+                        }
+                        _ => None,
+                    })
                     .collect();
-                self.render_edit_card(&group, number, true, pal, cx)
+                let head = div()
+                    .child(format!("{} lookups", group.len()))
+                    .into_any_element();
+                frame(format!("step-card-{index}"), head, body)
             }
-            // A post is a numbered step, not a command (#108).
-            Kind::Check | Kind::Run if call.name != "nostr_post" => {
-                self.render_run_card(index, number, item.kind, call, status, pal, cx)
+            _ => {
+                let (_, label, _) = self.tool_face_for(index, call);
+                let head = div().child(label.replace('`', "")).into_any_element();
+                let body = result
+                    .map(|result| output_lines(&result, pal))
+                    .unwrap_or_default();
+                frame(format!("step-card-{index}"), head, body)
             }
-            _ => self.render_step_card(index, number, call, status, pal, cx),
         }
     }
+
+    /// Where in the file: a thin track the file's length, a block per
+    /// change at its place.
+    fn render_overview(
+        &self,
+        index: usize,
+        spans: &[(f32, f32)],
+        pal: Palette,
+    ) -> Option<AnyElement> {
+        (!spans.is_empty()).then(|| {
+            div()
+                .id(SharedString::from(format!("edit-overview-{index}")))
+                .test_support()
+                .relative()
+                .w_full()
+                .h(px(3.))
+                .rounded_full()
+                .bg(pal.ink_line)
+                .children(spans.iter().map(|(from, to)| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .rounded_full()
+                        .left(gpui_kit::relative(from.clamp(0., 0.99)))
+                        .w(gpui_kit::relative((to - from).max(0.012)))
+                        .bg(pal.live)
+                }))
+                .into_any_element()
+        })
+    }
+
+    /// The log's foot: the diff and the commit, with the checkpoints at
+    /// the right. With a turn picked, or a step of it open, that turn's
+    /// own actions instead.
+    pub(crate) fn render_work_foot(
+        &self,
+        view: &WorkView,
+        changed: usize,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let link = |id: String, words: &'static str| {
+            div()
+                .id(SharedString::from(id))
+                .test_support()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .text_color(pal.ink_muted)
+                .hover(|link| link.text_color(pal.ink_text))
+                .child(words)
+        };
+        let foot = h_flex()
+            .id("work-foot")
+            .test_support()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(WORK_PAD))
+            .py(px(12.))
+            .gap(px(14.))
+            .items_center()
+            .border_t_1()
+            .border_color(pal.ink_line)
+            .font_family(ink::SANS)
+            .text_size(px(11.5));
+        let chosen = self.work_turn.filter(|&question| {
+            matches!(
+                self.turns.get(question),
+                Some(Turn::Message {
+                    role: Role::User,
+                    ..
+                })
+            )
+        });
+        let Some(question) = chosen else {
+            let review = (!view.running && self.snapshots.is_some())
+                .then(|| view.shape.touched())
+                .flatten();
+            let commit = !view.running
+                && changed > 0
+                && self
+                    .templates
+                    .iter()
+                    .any(|template| template.name == "commit");
+            return foot
+                .children(review.map(|index| {
+                    link("work-review".into(), "Review the diff").on_click(cx.listener(
+                        move |this, _, window, cx| this.open_turn_diff(index, window, cx),
+                    ))
+                }))
+                .when(commit, |foot| {
+                    foot.child(
+                        link("work-commit".into(), "Commit")
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "Put the commit command in the composer, ready to send",
+                                )
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(template) = this
+                                    .templates
+                                    .iter()
+                                    .find(|template| template.name == "commit")
+                                {
+                                    let text = template.render("");
+                                    this.accept_slash_text(false, text, window, cx);
+                                }
+                            })),
+                    )
+                })
+                .child(div().flex_1())
+                .child(self.render_checkpoints(pal, cx))
+                .into_any_element();
+        };
+        let start = question + 1;
+        let (_, end) = self.span_around(start);
+        let saved = matches!(&self.turns[question], Turn::Message { db_id: Some(_), .. });
+        let review = self
+            .shape_of(start, end.max(start))
+            .touched()
+            .filter(|_| self.snapshots.is_some());
+        foot.when(saved && !self.streaming, |foot| {
+            foot.child(
+                link(format!("return-{question}"), "Return to here")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Put the workspace back to before this message")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.begin_rewind(question, cx))),
+            )
+        })
+        .when(self.has_sent(start), |foot| {
+            foot.child(
+                link(format!("sent-{question}"), "What Gertie sent")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("The exact request, section by section, with its tokens")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_sent(start, cx))),
+            )
+        })
+        .children(review.map(|index| {
+            link(format!("review-{question}"), "Review the diff").on_click(
+                cx.listener(move |this, _, window, cx| this.open_turn_diff(index, window, cx)),
+            )
+        }))
+        .into_any_element()
+    }
+}
+
+/// The most of an opened step that shows at once; the rest scrolls.
+const OPENED_HEIGHT: f32 = 260.;
+/// The last lines of an output an opened step keeps.
+const OUTPUT_LINES: usize = 200;
+
+/// A command's output, its errors red and its passes green.
+fn output_lines(result: &str, pal: Palette) -> Vec<AnyElement> {
+    // The tool's own first line says the exit code, which the step does.
+    let lines: Vec<&str> = result
+        .lines()
+        .enumerate()
+        .filter(|(at, line)| *at > 0 || !line.starts_with("exit exit "))
+        .map(|(_, line)| line)
+        .collect();
+    let skipped = lines.len().saturating_sub(OUTPUT_LINES);
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if skipped > 0 {
+        rows.push(
+            div()
+                .child(format!("… {skipped} earlier lines"))
+                .into_any_element(),
+        );
+    }
+    rows.extend(lines[skipped..].iter().map(|line| {
+        let style = |color| HighlightStyle {
+            color: Some(color),
+            ..Default::default()
+        };
+        let mark = said(line)
+            .map(|(range, failed)| (range, style(if failed { pal.danger } else { pal.pass })));
+        div()
+            .min_h(px(17.))
+            .child(StyledText::new(line.to_string()).with_highlights(mark))
+            .into_any_element()
+    }));
+    rows
+}
+
+/// The part of an output line that says how it went, and whether it
+/// went badly: "error[E0308]", "test result: ok".
+fn said(line: &str) -> Option<(std::ops::Range<usize>, bool)> {
+    let start = line.len() - line.trim_start().len();
+    let words = &line[start..];
+    if words.starts_with("error") {
+        let end = words.find(':').unwrap_or("error".len());
+        return Some((start..start + end, true));
+    }
+    for (said, failed) in [("test result: ok", false), ("test result: FAILED", true)] {
+        if words.starts_with(said) {
+            return Some((start..start + said.len(), failed));
+        }
+    }
+    None
+}
+
+/// The words of a step that name something exactly, a path or a file:
+/// drawn a shade brighter than the sentence around them.
+fn exact_words(label: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for word in label.split(' ') {
+        let name = word.trim_end_matches([',', ':']);
+        let inside = name.trim_matches('.');
+        if inside.contains('/') || inside.contains('.') {
+            ranges.push(at..at + name.len());
+        }
+        at += word.len() + 1;
+    }
+    ranges
 }
 
 /// Four or more steps after one paragraph read as a range (#99).
@@ -1018,7 +1400,7 @@ impl ChatView {
                     .map(LiveLine::words)
                     .collect();
                 let call = view.shape.group(number).first().map(|item| item.index);
-                let tip = format!("{} {}", crate::markdown::circled(number), words.join("; "));
+                let tip = format!("{number}. {}", words.join("; "));
                 (number, call, live, tip)
             })
             .collect()
@@ -1039,7 +1421,7 @@ impl ChatView {
             (
                 vec![crate::markdown::Footnote {
                     label: format!(
-                        "{}–{}",
+                        "{}⁻{}",
                         crate::markdown::circled(first.0),
                         crate::markdown::circled(last.0)
                     ),

@@ -5,19 +5,18 @@ you open a new chat.
 
 ## What you'll see
 
-- A **memory** button in the composer, with a count of what this chat used and learned.
+- A **memory** line in the model card (click the model in the composer), with a count of what this chat used and learned.
   Click it for those entries, each with **keep** (it's still true), **edit** and
   **forget**. **See all** at its foot (or "memory" from the palette) opens everything
   Gertie remembers here. It starts with a count and whether anything needs you. Entries that do come first, each with **Revise**, **Keep as is** and **Let it go**; the others stay folded until you open them. Those are grouped by topic, say where they came from and what you've marked, and offer **still true**, **wrong**, **edit** and **forget**. Your marks decide what gets kept.
 - A **seal** in the conversation when you settle a session (✓), listing the facts worth
-  keeping from it: **keep** them, **edit** (keeps them and opens the panel to change
-  them), or **let it go**. Either way it never asks about that session again. Short
+  keeping from it: **Keep these words**, **Revise** (keeps them and opens the panel to change them), or **Let it go**. Either way it never asks about that session again. Short
   sessions and hello-world chats don't produce one.
 - The same seal **between turns**: when the chat has been quiet for a little while after a few turns, Gertie looks for facts worth keeping without waiting for ✓. Sending a message stops it. A seal you leave unanswered for a day comes back once, in your next session in the project.
 - A seal marked **applied automatically** for the few changes too safe to ask about: by default, links between memories you already have. **Let it go** undoes them. Set `auto_apply = "adds"` under `[memory]` to also save brand-new facts this way, or `"off"` to review everything.
 - A **seal note** when the work relied on a memory, naming it; when a file it cites has
   changed, the note asks **still true** or **revise**.
-- A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making, or that two sessions have relied on, as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for **keep**. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
+- A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making, or that two sessions have relied on, as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for your answer. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
 
 That's the whole interaction. Beyond the links on an **applied automatically** seal, nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
 

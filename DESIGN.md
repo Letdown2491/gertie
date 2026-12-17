@@ -882,8 +882,7 @@ The same pass reworked the surface around it. The sidebar is a list, not a colum
 buttons: the logo and name on top, New chat and New worktree chat (worktree chats
 need a label; a bare branch glyph was a riddle), the conversations as plain rows (the open one tinted), and Search and Settings at the
 foot. Every transcript row (messages, tool runs, the activity line), the composer,
-and the footer under it share one reading width (820 px, centered), past which lines
-get too long to follow. Message actions are icons with tooltips: a user
+and the footer under it share the pane's margins and fill the room between them. Message actions are icons with tooltips: a user
 turn's fork and rewind stay visible (hiding rewind behind hover made it
 undiscoverable); an assistant's copy and quote show ghosted on the reply that ends a
 turn and only on hover for the narration before it, so a long turn is not dotted
@@ -901,8 +900,8 @@ Config file); endpoint rows read name over model, left-aligned.
 (Superseded by the two-panes redesign, issue #54, as is the paragraph above where it
 speaks of the footer, the conversation header, the reading width and the composer's ghost
 text: see "The two-panes window" below. The column and the riding card are gone; their
-fact folding now feeds the header sentence, Gertie's face on the seam, the touched chips
-and the seal notes. The rest of this note is the history.)
+fact folding now feeds the header sentence, Gertie's face at the head of the work, the log's
+own header and the seal notes. The rest of this note is the history.)
 
 The status column is the open session's durable state beside the transcript
 (toggleable, collapsible to a rail), fed by folding the session's rows on open and
@@ -929,65 +928,38 @@ promises its content.
 
 ### The two-panes window (#54)
 
-The window is paper for words and ink for work, and the work is never an equal half. At rest it is folded to a strip and the words have the window. Open, it takes 38% of the window, between 420 and 620 px, and the words keep the rest. When that would leave the words under a readable width (420 px), the work opens over the words instead, beside its strip. It opens when you ask for it (the strip's arrow, a step's number, a work line) and stays as you set it. A card waiting on the human opens it by itself, and it stays open until that turn ends. The memory panel takes the work's place while it shows, and a new card takes it back.
+The window is paper for words and ink for work, and the work is never an equal half. At rest it is folded to a strip and the words have the window. Open, it takes 38% of the window, between 420 and 620 px, and the words keep the rest. When that would leave the words under a readable width (420 px), the work opens over the words instead, beside its strip. It opens when you ask for it (the strip's arrow, a step's number, a work line) and stays as you set it. Nothing opens it for you: a call waiting on your OK asks in the words, where it was announced. The memory panel takes the work's place while it shows, with a page about memory over the words, and an approval closes both so it can't be missed.
+
+The words use all the room between their margins: the conversation starts at the title's left edge, your messages sit at the right, and the composer spans the pane. There is no reading cap. It was tried twice, and both times it left wide windows mostly empty.
 
 **One hue, one meaning.** Blue is running, amber is waiting on you, red is failed or full access, green is passed, gray is at rest. The colours live in `ink.rs`, each with a day and a night value. The work side stays ink in both modes, so it uses the night values (`Palette::on_ink`), and a test holds every hue to a 3:1 contrast on its ground. Vermilion has one job left: the matched word in a search result.
 
 **The rail** is the default edge (the full sidebar is one click, and the choice is
-kept): the logo, a circle per project (click for its chats: title, state, age, the
-newest twelve, the rest through Ctrl+K), New chat, New worktree chat, search, settings.
-A project's circle breathes while one of its chats runs; an amber dot means one waits
+kept): the logo, New chat, a square per live chat, a square per project (click for its chats: title, state, age, the
+newest twelve, the rest through Ctrl+K), then New worktree chat, search and settings at the foot.
+A live chat's square breathes while it runs; an amber dot means one waits
 on you. In the popover, a chat waiting on a question shows it under its row with the
 answers as buttons (#33, once the status column's WAITING ON YOU): the click goes to the
 window, which applies it on the owning chat's own card, so the record is the one a click
 there makes, and the card says it was answered from another chat. Approvals only say
 what they want; they are given in their own chat.
 
-**The words** (left, paper): a header with the breadcrumb (project, then the folder,
-which is the workspace switch), the title (click to rename), and two lines, Now and Then
-(the model's `status` goal and next step, else what the turn is doing; "Done." or
-"Done, but the check failed." once it ends). Under it the conversation: user messages
-in a bubble on the right, Gertie's prose in a serif, asks inline, and one amber line for a step that needs an OK. While the work is folded, each run of steps leaves one line of counts ("Read 4 files · ran 2 commands · 1 failed"), and a click opens the log there. Each step's
-number hangs in the left margin beside the paragraph that announced it, and links both
-ways: click it in the words and the work opens on its card, which lights for a moment;
-click it on a card and the words scroll back to its paragraph. Memory appears as seals:
-a note naming the entry the work relied on (still true, or revise when its cited files
-changed), and a settle's proposal (keep, edit, let it go).
+**The words** (left, paper): a header with the breadcrumb (project, then the folder, which is the workspace switch), the title (click to rename), and a line for now with its clock (the model's `status` goal, else what the turn is doing; "Done." or "Done, but the check failed." once it ends), with the stated next step under it when there is one. Under it the conversation: your messages in a bubble on the right, Gertie's prose in a serif, asks inline. While the work is folded, each run of steps leaves one line of counts ("Read 4 files · ran 2 commands · 1 failed"); a click opens the log at the step that failed, or at the first that did something. A step's number sits raised at the end of the paragraph that announced it and links both ways. A message's buttons (copy, quote, fork, rewind) wait in the right margin and show on hover. Memory appears as seals: a note naming the entry the work relied on, and a proposal to remember something (**Keep these words**, **Revise**, **Let it go**). A proposal sits on the work side while that is open and in the words while it is folded.
 
-**The work** (right, ink): one sentence for what the turn left behind ("2 files changed,
-the check passed."), the touched files as one line of chips (changed first, "and N
-more" with the rest on hover), and "N learned" when a proposal was kept. Then one card
-per step, newest first, pending before all: an edit card per file (several edits to one
-file share its number), with the change's size, where in the file it sits, and the diff
-on demand; a check card with its command, its last lines and its counts; other steps as
-plain cards. Commit and Review the whole diff under them, the checkpoint timeline at
-the foot. A check's verdict is one rule for every surface: Gertie's own check when it
+**An approval** is one card in the words: the step's number in amber, what it is, why it asks, the exact command or change, then **Approve** and **Deny**, and a field to say what to do instead. Enter runs it and Escape refuses it, but Enter does nothing in the card's first 400 ms, so an Enter meant for something else never runs a command. Two things never go by a key: a post to nostr and the switch to full access.
+
+**The work** (right, ink): a header with Gertie's face, the steps and files changed, and how the check went; then the log, newest first. A step is one row: its number in a ring, what it did, and a quiet line with its size, time or exit code. Looking counts as a step, and looks in a row share one number. Click a row for its exact command and output, or its diff. A thin line marks where you asked. Review the diff and Commit sit at the foot with the checkpoints as dots; with a step open the foot offers Return to here, What Gertie sent and Review the diff instead. A check's verdict is one rule for every surface: Gertie's own check when it
 ran one, else the checks since the last edit, passing if any passed, and a check whose
 output counts failures failed whatever its exit code said.
 
-**The seam** carries Gertie's face from the app icon, inside a ring that fills by stage,
-and a label under it, sized to its words. The states: ready (empty chat), thinking,
+**Gertie's face**, from the app icon, sits at the head of the work side: on the folded strip, and in the header once it is open. A ring around it fills by stage, blue while the turn runs and amber while it waits on you. Its tooltip says the state, and the words' header says it in a line with the clock. The states: ready (empty chat), thinking,
 answering (writing, no tools), reading (looking), working (editing, running), checking
 (verifying), waiting on you (amber, the ring's head pulsing fast), done, check failed
-and stopped (an error). The label adds the clock while a turn runs and the step count
-once it ends.
+and stopped (an error). The tooltip adds the step count once a turn ends.
 
-**The composer** is one pill that carries its own controls: attach and the permission
-level (a dot and its word, the mode menu on click) on the left; the memory button (a
-count of what this chat used and learned) and the model on the right. It is one slim
-row while the text fits; once the text wraps (or holds a newline) the text takes a
-full-width row and the controls drop under it, returning to the slim row only when the
-text would fit there again, so it never flickers at the edge. Where the words are narrow (under 580 px) it keeps the two rows. The text grows to eight
-rows, then scrolls. The model reads by name alone (the provider is in its card), with
-the room to think as a small ring beside it: the share of the context used, drawn from
-the top. Once a quarter or less is left, where compaction begins, the ring turns
-amber and "N% left" joins the name. A click opens the model card: the model,
-its provider and window; the room as a bar with a mark where compaction starts; and
-what this chat has read from cache, read fresh and written, as one split bar with its
-figures. Nothing sits under the pill. Its idle text is "Talk it through. / for
-commands, @ for files".
+**The composer** is one pill that carries its own controls: attach and the permission level (a dot and its word, the mode menu on click) on the left; the room left to think and the model on the right. It is one slim row while the text fits; once the text wraps (or holds a newline) the text takes a full-width row and the controls drop under it, returning to the slim row only when the text would fit there again, so it never flickers at the edge. Where the words are narrow (under 530 px) it keeps the two rows. The text grows to eight rows, then scrolls. The room is a small ring with "58% left"; once a quarter or less is left, where compaction begins, it turns amber. A click on the model opens its card: the model, its provider and window; the room as a bar with a mark where compaction starts; what this chat has read from cache, read fresh and written, as one split bar with its figures; and the memory this chat used and learned, which opens the list. Nothing sits under the pill. Its idle text is "Talk it through. / for commands, @ for files".
 
-**Look**: night (the default) and day palettes over the kit's theme, embedded subset fonts (Inter, Shippori Mincho, IBM Plex Mono, all OFL), lowercase serif labels, no uppercase in the chat window. The circled footnote numbers ① to ⑳ come from Gertie Marks, a small subset of Noto Serif CJK (OFL), since the text fonts stop at ⑨; the text fonts' own ① to ⑨ are left out of their character maps so all twenty match. The pulse, the breathing ring and the blinking live mark follow gpui's reduce-motion setting, which the Motion switch (Settings, Chat, Appearance) sets and ui.json keeps.
+**Look**: night (the default) and day palettes over the kit's theme, embedded subset fonts (Inter, Shippori Mincho, IBM Plex Mono, all OFL), lowercase serif labels, no uppercase in the chat window. Night is a cool graphite, day is paper, and the work side is ink in both. The step numbers in the words are small raised figures, 1 to 50, from Gertie Marks: a font made for this from IBM Plex Mono (OFL), because the text layer can't raise or shrink a run of text by itself. The words that stand upright on the folded strip are drawn from the fonts' own outlines (`upright.rs`), since the kit doesn't rotate text. The pulse, the breathing ring and the blinking live mark follow gpui's reduce-motion setting, which the Motion switch (Settings, Chat, Appearance) sets and ui.json keeps.
 
 ## Onboarding
 

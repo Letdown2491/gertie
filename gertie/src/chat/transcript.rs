@@ -19,17 +19,10 @@ impl ChatView {
         if index >= self.turns.len() {
             return div()
                 .w_full()
-                .px_4()
+                .px(px(super::panes::WORDS_PAD))
                 .pt_1()
                 .pb_2()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(READING_WIDTH))
-                        .child(self.render_activity_row(cx)),
-                )
+                .child(self.render_activity_row(cx))
                 .into_any_element();
         }
         // The words pane holds words (#54): a call's work lives on the
@@ -43,7 +36,10 @@ impl ChatView {
             match self.kind_of_call(call) {
                 super::shape::Kind::Ask => {}
                 super::shape::Kind::Memory if call.name == "memory_proposal" => {
-                    return words_row(self.render_proposal_seal(index, cx));
+                    return match self.render_proposal_seal(index, cx) {
+                        Some(seal) => words_row(seal),
+                        None => div().w_full().into_any_element(),
+                    };
                 }
                 super::shape::Kind::Memory => {
                     return match self.render_memory_seals(index, cx) {
@@ -52,7 +48,12 @@ impl ChatView {
                     };
                 }
                 _ if matches!(status, ToolStatus::Pending(_)) => {
-                    return words_row(self.render_waiting_pointer(index, cx));
+                    let (call, worker) = match &self.turns[index] {
+                        Turn::Tool { call, worker, .. } => (call.clone(), *worker),
+                        _ => return div().w_full().into_any_element(),
+                    };
+                    self.approval_reply_for(index, window, cx);
+                    return words_row(self.render_approval(index, &call, worker, cx));
                 }
                 _ => {
                     return match self.render_work_line(index, cx) {
@@ -124,7 +125,7 @@ impl ChatView {
                     .child(
                         Button::new("load-earlier")
                             .label("load earlier")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .tooltip("Page in older messages from the archive")
                             .on_click(cx.listener(|this, _, _, cx| this.load_earlier(cx))),
@@ -203,8 +204,7 @@ impl ChatView {
                 let text: std::sync::Arc<str> = text.as_str().into();
                 let copy_text = text.clone();
                 Some(
-                    h_flex()
-                        .gap_1()
+                    v_flex()
                         .child(
                             Button::new(format!("copy-{index}"))
                                 .icon(IconName::Copy)
@@ -231,38 +231,10 @@ impl ChatView {
             }
             _ => None,
         };
-        // One affordance row under the bubble. Visibility rule: user
-        // turns show fork/rewind persistently (they mark the
-        // conversation's decision points; hide-behind-hover made an
-        // old turn's rewind undiscoverable), assistant turns
-        // hover-reveal copy/quote (per-reading conveniences, not
-        // landmarks) via the group idiom. Tests click both kinds: a
-        // hover-revealed row stays clickable for the harness
-        // (invisible is not display:none) but an explicit
-        // visibility assertion would need a hover first.
-        let user_turn = fork_button.is_some();
-        // The reply that ends its turn: no later assistant message
-        // before the next user message.
-        let last_reply = self.turns[index + 1..]
-            .iter()
-            .take_while(|turn| {
-                !matches!(
-                    turn,
-                    Turn::Message {
-                        role: Role::User,
-                        ..
-                    }
-                )
-            })
-            .all(|turn| {
-                !matches!(
-                    turn,
-                    Turn::Message {
-                        role: Role::Assistant,
-                        ..
-                    }
-                )
-            });
+        // A turn's actions wait in the right margin and show on hover:
+        // the words keep their rhythm, and nothing at rest asks for a
+        // look. Opacity, not visibility: they stay present and clickable.
+        let asked = fork_button.is_some();
         let mut buttons: Vec<AnyElement> = Vec::new();
         if let Some(button) = fork_button {
             buttons.push(button.into_any_element());
@@ -277,44 +249,30 @@ impl ChatView {
             inner
         } else {
             div()
-                .w_full()
                 .id(format!("turn-{index}"))
                 .test_support()
                 .group(format!("turn-{index}"))
                 .relative()
-                .flex()
-                .flex_col()
-                .map(|row| {
-                    if user_turn {
-                        row.items_end()
-                    } else {
-                        row.items_start()
-                    }
-                })
+                // Into the margin, so the way to the buttons is still
+                // the turn.
+                .mr(px(-30.))
+                .pr(px(30.))
                 .child(inner)
                 .child(
-                    // Assistant rows: the reply that ends a turn keeps
-                    // its copy and quote ghosted (35%) at rest, where
-                    // they are wanted; earlier narration in the turn
-                    // ("let me check…") shows them only on hover, so
-                    // the transcript is not dotted with icons. Opacity,
-                    // not visibility: the row stays present and
-                    // clickable (the harness's synthetic hover can't
-                    // drive gpui's group-hover state).
-                    // Earlier narration's row floats in the right margin
-                    // (#54): consecutive paragraphs keep their rhythm,
-                    // no hole where hidden icons would sit.
-                    h_flex()
-                        .gap_1()
-                        .when(!user_turn && !last_reply, |row| {
-                            row.absolute().top_0().right(px(-52.)).flex_col()
+                    v_flex()
+                        .absolute()
+                        .right(px(2.))
+                        // A long reply is read to its end: that is
+                        // where its buttons are.
+                        .map(|column| {
+                            if asked {
+                                column.top(px(2.))
+                            } else {
+                                column.bottom(px(2.))
+                            }
                         })
-                        .when(!user_turn, |row| {
-                            row.opacity(if last_reply { 0.35 } else { 0. })
-                        })
-                        .when(!user_turn, |row| {
-                            row.group_hover(format!("turn-{index}"), |style| style.opacity(1.0))
-                        })
+                        .opacity(0.)
+                        .group_hover(format!("turn-{index}"), |style| style.opacity(1.0))
                         .children(buttons),
                 )
                 .into_any_element()
@@ -377,16 +335,16 @@ impl ChatView {
                         div()
                             .min_w_0()
                             .max_w(px(BUBBLE_WIDTH))
-                            .px(px(14.))
+                            .px(px(13.))
                             .py(px(9.))
-                            .rounded(px(12.))
+                            .rounded(px(11.))
                             .border_1()
-                            .border_color(pal.line)
-                            .bg(pal.paper_raised)
+                            .border_color(pal.bubble_line)
+                            .bg(pal.bubble)
                             .font_family(crate::ink::SANS)
-                            .text_size(px(14.))
+                            .text_size(px(13.))
                             .line_height(gpui_kit::relative(1.55))
-                            .text_color(pal.text)
+                            .text_color(pal.bubble_text)
                             // What the row shows (cleaned of invisible
                             // tricks) is what a selection copies.
                             .child(crate::selectable::text(
@@ -424,14 +382,13 @@ impl ChatView {
                 // The prose face: serif, large, unhurried (#54).
                 div()
                     .w_full()
-                    .pb_2()
                     .font_family(crate::ink::SERIF)
-                    .text_size(px(17.5))
-                    .line_height(gpui_kit::relative(1.7))
+                    .text_size(px(15.5))
+                    .line_height(gpui_kit::relative(1.72))
                     .text_color(if is_error {
                         cx.theme().danger
                     } else {
-                        cx.theme().foreground
+                        crate::ink::palette(cx).prose
                     })
                     .when(is_error, |row| {
                         // Error text is for the human, verbatim, don't
@@ -607,20 +564,22 @@ impl ChatView {
                         .gap_2()
                         .child(Input::new(reply).small().flex_1())
                         .child(
-                            Button::new(SharedString::from(format!("ask-send-{index}")))
-                                .label("Send")
-                                .small()
-                                .primary()
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.reply_tool(index, cx)),
-                                ),
+                            crate::ink::quiet_button(
+                                Button::new(SharedString::from(format!("ask-send-{index}"))),
+                                true,
+                                cx,
+                            )
+                            .label("Send")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.reply_tool(index, cx)),
+                            ),
                         )
                 }));
             }
             inner = inner.child(
                 Button::new(SharedString::from(format!("deny-{index}")))
                     .label("Dismiss")
-                    .small()
+                    .xsmall()
                     .ghost()
                     // Approve is the ask's "closed unanswered" (answers
                     // ride Deny's feedback); the loop words it as a
@@ -640,160 +599,7 @@ impl ChatView {
 
         let face = match status {
             ToolStatus::Pending(_) => {
-                let reply = self.approval_replies.get(&index);
-                // A card back after a quit (#58) whose file changed
-                // while Gertie was closed: say so before the OK.
-                let stale = self.stale_calls.contains(&call.id).then(|| {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().danger)
-                        .child(
-                            "This file changed after Gertie proposed this, while the app was \
-                             closed. Check the change still makes sense.",
-                        )
-                });
-                // The exact thing to run, in mono, before the buttons:
-                // a command whole, however many lines it has (what is
-                // approved is what is shown), or the path a change
-                // names. A call with neither shows no block.
-                let exact = super::shape::command_of(&call.arguments)
-                    .map(|command| (true, command))
-                    .or_else(|| super::shape::path_of(&call.arguments).map(|path| (false, path)))
-                    .map(|(command, text)| (command, gertie_core::strip_invisible(&text)));
-                inner = inner
-                    .children(stale)
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().warning)
-                            .child(if call.name == "bash" {
-                                "This runs a shell command, your OK first."
-                            } else if call.name == "nostr_post" {
-                                NOSTR_WARNING
-                            } else {
-                                "This changes files in the workspace, your OK first."
-                            }),
-                    )
-                    .children(exact.map(|(command, exact)| {
-                        h_flex()
-                            .id(SharedString::from(format!("exact-{index}")))
-                            .test_support()
-                            .w_full()
-                            .items_start()
-                            .gap_2()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .bg(cx.theme().foreground.opacity(0.05))
-                            .font_family(crate::ink::MONO)
-                            .text_size(px(12.))
-                            .when(command, |block| {
-                                block.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("$"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(cx.theme().foreground)
-                                    .child(exact),
-                            )
-                    }))
-                    .children(nostr_preview(index, call, cx))
-                    .children(diff.as_ref().map(|diff| {
-                        diff_element(
-                            diff,
-                            cx.theme().muted_foreground,
-                            crate::ink::palette(cx),
-                            cx,
-                        )
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!("approve-{index}")))
-                                    .label(if call.name == "nostr_post" {
-                                        "Post"
-                                    } else {
-                                        "Approve"
-                                    })
-                                    .small()
-                                    .primary()
-                                    .tooltip(if call.name == "nostr_post" {
-                                        "Your signer signs it, then it goes out"
-                                    } else {
-                                        "Run it"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.decide_tool(index, PermissionDecision::Approve, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("deny-{index}")))
-                                    .label(if call.name == "nostr_post" {
-                                        "Don't post"
-                                    } else {
-                                        "Deny"
-                                    })
-                                    .small()
-                                    .outline()
-                                    .tooltip(if call.name == "nostr_post" {
-                                        "Nothing is posted; type below to say what to change"
-                                    } else {
-                                        "Refuse this call"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.decide_tool(
-                                            index,
-                                            PermissionDecision::Deny { feedback: None },
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    // The text path: what you type here denies the call
-                    // AND goes back to the model, "no, use the other
-                    // file" becomes a correction, not a dead end.
-                    .children(reply.map(|reply| {
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(Input::new(reply).small().flex_1())
-                                    .child(
-                                        Button::new(SharedString::from(format!("reply-{index}")))
-                                            .label("Reply")
-                                            .small()
-                                            .outline()
-                                            .tooltip(
-                                                "Deny the call and send your text to the model",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.reply_tool(index, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        "Reply denies this call and sends your words back, so a \
-                                         no becomes a correction.",
-                                    ),
-                            )
-                    }));
-                ask_group(inner, cx)
+                return self.render_approval(index, call, worker, cx);
             }
             ToolStatus::Running => {
                 // The label and the spinner say it all; a second
@@ -907,17 +713,17 @@ impl ChatView {
 }
 
 /// The widest a person's message runs before it wraps.
-const BUBBLE_WIDTH: f32 = 520.;
+const BUBBLE_WIDTH: f32 = 430.;
 
-/// A row of the words pane: its margins (#54), the reading width.
+/// A row of the words pane: its margins (#54), and all the room between
+/// them. A reading cap has been tried twice and cramped wide windows.
 pub(crate) fn words_row(inner: AnyElement) -> AnyElement {
     div()
         .w_full()
-        .pl(px(48.))
-        .pr(px(56.))
-        .mt_3()
-        .flex()
-        .child(div().w_full().max_w(px(READING_WIDTH)).child(inner))
+        .px(px(super::panes::WORDS_PAD))
+        // Padding, not a margin: the list drops its rows' outer margins.
+        .pt(px(14.))
+        .child(inner)
         .into_any_element()
 }
 
@@ -1136,7 +942,7 @@ pub(crate) fn diff_element(
     pal: crate::ink::Palette,
     cx: &App,
 ) -> AnyElement {
-    let mut container = v_flex().pl_3().py_1().overflow_hidden();
+    let mut container = v_flex().w_full().overflow_hidden();
 
     // The counts lead: what changed, before any line of it.
     container = container.child(
@@ -1170,19 +976,7 @@ pub(crate) fn diff_element(
                 .text_color(quiet)
                 .child("\u{22ef}")
                 .into_any_element(),
-            DiffRow::Line(line) => {
-                let (text, color) = match line {
-                    crate::diff::Line::Same(text) => (format!("  {text}"), quiet),
-                    crate::diff::Line::Add(text) => (format!("+ {text}"), pal.live),
-                    crate::diff::Line::Remove(text) => (format!("\u{2212} {text}"), pal.danger),
-                };
-                div()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(11.))
-                    .text_color(color)
-                    .child(text)
-                    .into_any_element()
-            }
+            DiffRow::Line(line) => diff_line(line, 0., quiet, pal),
         };
         container = container.child(element);
     }
@@ -1198,9 +992,36 @@ pub(crate) fn diff_element(
     container.into_any_element()
 }
 
+/// One line of a diff: added on blue, removed on red, the rest quiet.
+pub(crate) fn diff_line(
+    line: &crate::diff::Line,
+    inset: f32,
+    quiet: gpui_kit::Hsla,
+    pal: crate::ink::Palette,
+) -> AnyElement {
+    let (sign, text, color, ground) = match line {
+        crate::diff::Line::Same(text) => (" ", text, quiet, None),
+        crate::diff::Line::Add(text) => ("+", text, pal.added, Some(pal.live)),
+        crate::diff::Line::Remove(text) => ("\u{2212}", text, pal.removed, Some(pal.danger)),
+    };
+    h_flex()
+        .w_full()
+        .items_start()
+        .pl(px(inset))
+        .pr(px(inset.min(16.)))
+        .font_family(crate::ink::MONO)
+        .text_size(px(11.5))
+        .line_height(gpui_kit::relative(1.65))
+        .text_color(color)
+        .when_some(ground, |row, ground| row.bg(ground.opacity(0.1)))
+        .child(div().w(px(21.)).flex_shrink_0().child(sign))
+        .child(div().flex_1().min_w_0().child(text.clone()))
+        .into_any_element()
+}
+
 /// A nostr post's card body (#108): the exact text, what it answers,
 /// and where it goes, so the OK is for this post and nothing else.
-fn nostr_preview(index: usize, call: &ToolCall, cx: &App) -> Option<AnyElement> {
+pub(crate) fn nostr_preview(index: usize, call: &ToolCall, cx: &App) -> Option<AnyElement> {
     let (what, text) = nostr_post_words(call)?;
     let pal = crate::ink::palette(cx);
     let relays = gertie_tools::nostr::Nostr::installed()
@@ -1244,7 +1065,8 @@ fn nostr_preview(index: usize, call: &ToolCall, cx: &App) -> Option<AnyElement> 
 }
 
 /// What a post's card says above its OK (#108).
-const NOSTR_WARNING: &str = "This posts publicly in your name. Nostr can't take a post back.";
+pub(crate) const NOSTR_WARNING: &str =
+    "This posts publicly in your name. Nostr can't take a post back.";
 
 /// A post's card in words: what it is, and its exact text.
 fn nostr_post_words(call: &ToolCall) -> Option<(String, Option<String>)> {

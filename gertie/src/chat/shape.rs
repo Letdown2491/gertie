@@ -28,10 +28,13 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether the call is a numbered work item: something the work
-    /// pane shows as its own card and the words pane marks.
+    /// Whether the call is a numbered work item: a step the work side
+    /// lists and the words mark.
     pub fn numbered(self) -> bool {
-        matches!(self, Kind::Edit | Kind::Check | Kind::Run | Kind::Worker)
+        matches!(
+            self,
+            Kind::Explore | Kind::Edit | Kind::Check | Kind::Run | Kind::Worker
+        )
     }
 
     /// The stage this kind of call reaches.
@@ -153,16 +156,29 @@ pub fn looks_like_check(command: &str, verify: Option<&str>) -> bool {
         })
 }
 
-/// Hands out thread marks: one per command or worker run, one per
-/// edited file (a second edit to the same file joins the first's card).
+/// Hands out thread marks: one per command or worker run, one per run
+/// of looking (reads and searches with nothing between them are one
+/// step), one per edited file (a second edit to the same file joins the
+/// first's step).
 #[derive(Default)]
 pub struct Numbering {
     next: usize,
+    /// The step the last call was looking for, while it still is.
+    looking: Option<usize>,
     files: Vec<(String, usize)>,
 }
 
 impl Numbering {
     pub fn next(&mut self, kind: Kind, path: Option<&str>) -> usize {
+        if kind == Kind::Explore {
+            if let Some(number) = self.looking {
+                return number;
+            }
+            self.next += 1;
+            self.looking = Some(self.next);
+            return self.next;
+        }
+        self.looking = None;
         if kind == Kind::Edit
             && let Some(path) = path
         {
@@ -231,6 +247,15 @@ impl Shape {
     /// Whether the turn did no work worth a pane: no numbered items.
     pub fn chat_only(&self) -> bool {
         self.items.iter().all(|item| item.number.is_none())
+    }
+
+    /// The last step that may have changed something, so there can be a
+    /// diff to review.
+    pub fn touched(&self) -> Option<usize> {
+        self.work()
+            .filter(|item| item.kind != Kind::Explore)
+            .last()
+            .map(|item| item.index)
     }
 
     /// The numbered items, every call (a file's second edit too).
@@ -314,31 +339,6 @@ pub fn first_sentence(text: &str) -> String {
     }
 }
 
-/// The density bar's blocks for a change: log-scaled so a one-line fix
-/// reads as small and a rewrite as large, eight blocks at most, split
-/// between additions and removals by their share, each side that is
-/// non-zero getting at least one block.
-pub fn density(adds: usize, removes: usize) -> (usize, usize) {
-    let total = adds + removes;
-    if total == 0 {
-        return (0, 0);
-    }
-    let blocks = ((total as f32).log2().ceil() as usize + 1).clamp(1, 8);
-    let mut add_blocks = ((adds as f32 / total as f32) * blocks as f32).round() as usize;
-    if adds > 0 && add_blocks == 0 {
-        add_blocks = 1;
-    }
-    if removes > 0 && add_blocks == blocks {
-        add_blocks = blocks.saturating_sub(1).max(usize::from(adds > 0));
-    }
-    let remove_blocks = if removes > 0 {
-        (blocks - add_blocks).max(1)
-    } else {
-        0
-    };
-    (add_blocks, remove_blocks)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn work_items_number_in_order_and_skip_looking() {
+    fn work_items_number_in_order() {
         let shape = Shape::of(
             [
                 (3, "read_file", r#"{"path":"a.rs"}"#),
@@ -391,12 +391,27 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(shape.number_at(3), None);
-        assert_eq!(shape.number_at(4), Some(1));
-        assert_eq!(shape.number_at(7), Some(2));
-        assert_eq!(shape.numbers_in(4..7), vec![1]);
+        assert_eq!(shape.number_at(3), Some(1));
+        assert_eq!(shape.number_at(4), Some(2));
+        assert_eq!(shape.number_at(7), Some(4));
+        assert_eq!(shape.numbers_in(4..7), vec![2, 3]);
         assert_eq!(shape.stage(), Stage::Verify);
         assert!(!shape.chat_only());
+    }
+
+    #[test]
+    fn looking_is_one_step_until_something_else_happens() {
+        let shape = Shape::of(
+            [
+                (1, "read_file", r#"{"path":"a.rs"}"#),
+                (2, "grep", "{}"),
+                (3, "bash", r#"{"command":"cargo test"}"#),
+                (4, "read_file", r#"{"path":"b.rs"}"#),
+            ],
+            None,
+        );
+        let numbers: Vec<_> = (1..=4).map(|at| shape.number_at(at)).collect();
+        assert_eq!(numbers, [Some(1), Some(1), Some(2), Some(3)]);
     }
 
     #[test]
@@ -421,10 +436,14 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_that_only_looked_is_chat_only() {
-        let shape = Shape::of([(1, "read_file", "{}"), (2, "search_memory", "{}")], None);
-        assert!(shape.chat_only());
-        assert_eq!(shape.stage(), Stage::Understand);
+    fn looking_is_a_step_and_memory_is_not() {
+        let looked = Shape::of([(1, "read_file", "{}"), (2, "search_memory", "{}")], None);
+        assert!(!looked.chat_only());
+        assert_eq!(looked.marks().len(), 1);
+        assert_eq!(looked.touched(), None, "nothing to review");
+        assert_eq!(looked.stage(), Stage::Understand);
+        let recalled = Shape::of([(1, "search_memory", "{}")], None);
+        assert!(recalled.chat_only());
         assert_eq!(Shape::default().stage(), Stage::None);
     }
 
@@ -436,17 +455,5 @@ mod tests {
         );
         assert_eq!(first_sentence("\n## Plan\nno period here"), "Plan");
         assert_eq!(first_sentence("version 1.2 is out"), "version 1.2 is out");
-    }
-
-    #[test]
-    fn density_scales_and_keeps_both_sides() {
-        assert_eq!(density(0, 0), (0, 0));
-        assert_eq!(density(1, 0), (1, 0));
-        let (adds, removes) = density(5, 18);
-        assert!(adds >= 1 && removes > adds && adds + removes <= 8);
-        let (adds, removes) = density(4000, 0);
-        assert_eq!((adds, removes), (8, 0));
-        let (adds, removes) = density(1, 1);
-        assert_eq!((adds, removes), (1, 1));
     }
 }
