@@ -208,6 +208,31 @@ pub fn store_motion(on: bool) {
     }
 }
 
+fn load_notify_from(path: &std::path::Path) -> crate::notices::NotifyChoice {
+    read_ui_state(path)
+        .get("notify")
+        .and_then(|value| value.as_str())
+        .and_then(crate::notices::NotifyChoice::parse)
+        .unwrap_or_default()
+}
+
+/// Which desktop notifications go out (#57): all of them unless
+/// narrowed in Chat settings.
+pub fn load_notify() -> crate::notices::NotifyChoice {
+    ui_state_path()
+        .map(|path| load_notify_from(&path))
+        .unwrap_or_default()
+}
+
+pub fn store_notify(choice: crate::notices::NotifyChoice) {
+    let Some(path) = ui_state_path() else {
+        return;
+    };
+    if let Err(error) = store_ui_key(&path, "notify", json!(choice.as_str())) {
+        eprintln!("warning: could not save the notification choice: {error}");
+    }
+}
+
 pub fn store_theme(mode: ThemeMode) {
     let Some(path) = ui_state_path() else {
         return;
@@ -230,6 +255,22 @@ mod tests {
         assert_eq!(load_theme_from(&path), Some(ThemeMode::Light));
         store_theme_at(&path, ThemeMode::Dark).unwrap();
         assert_eq!(load_theme_from(&path), Some(ThemeMode::Dark));
+    }
+
+    #[test]
+    fn the_notification_choice_round_trips_and_defaults_to_all() {
+        use crate::notices::NotifyChoice;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        assert_eq!(load_notify_from(&path), NotifyChoice::All);
+        store_ui_key(&path, "notify", json!("waiting")).unwrap();
+        assert_eq!(load_notify_from(&path), NotifyChoice::Waiting);
+        store_ui_key(&path, "notify", json!("shout")).unwrap();
+        assert_eq!(
+            load_notify_from(&path),
+            NotifyChoice::All,
+            "an unknown word is the default"
+        );
     }
 
     #[test]

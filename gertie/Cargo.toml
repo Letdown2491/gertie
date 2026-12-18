@@ -64,6 +64,8 @@ gertie-tools = { workspace = true }
 base64 = "0.22"
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# A notification click comes back to the window on this channel (#57).
+futures-channel = "0.3"
 gpui-kit = "=0.11.0"
 # The kit's icon catalog (gpui-kit-assets) is a rust-embed folder. In a
 # debug build rust-embed does not embed: it reads the files at runtime
@@ -90,6 +92,12 @@ tempfile = "3"
 # (the toolkit does not turn text); already in the tree through the text
 # stack.
 ttf-parser = "0.25"
+
+# Desktop notifications (#57): already in the tree through gpui's Linux
+# platform, used directly because gpui's wrapper cannot replace or
+# withdraw a notification there.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+notify-rust = "4"
 
 [dev-dependencies]
 # The headless UI harness: window.input()/press() to drive the real

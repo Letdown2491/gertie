@@ -1719,6 +1719,40 @@ impl SettingsPanelView {
         )
         .into_any_element();
 
+        // Desktop notifications (#57): UI state too, read by every
+        // window through the process-wide choice.
+        const NOTIFY: [crate::notices::NotifyChoice; 3] = [
+            crate::notices::NotifyChoice::All,
+            crate::notices::NotifyChoice::Waiting,
+            crate::notices::NotifyChoice::Off,
+        ];
+        let notify = crate::notices::choice();
+        let notify_row = setting_row(
+            "Notifications",
+            Some("While Gertie isn't focused: a chat waiting on you, or a turn over 30 seconds ending".into()),
+            crate::ink::segments(
+                NOTIFY.map(|choice| {
+                    (
+                        SharedString::from(format!("notify-{}", choice.as_str())),
+                        match choice {
+                            crate::notices::NotifyChoice::All => "All",
+                            crate::notices::NotifyChoice::Waiting => "Waiting",
+                            crate::notices::NotifyChoice::Off => "Off",
+                        },
+                        notify == choice,
+                    )
+                }),
+                |_: &mut Self, at, cx| {
+                    crate::notices::set_choice(NOTIFY[at]);
+                    crate::settings::store_notify(NOTIFY[at]);
+                    cx.notify();
+                },
+                cx,
+            ),
+            cx,
+        )
+        .into_any_element();
+
         // New sessions' permission mode: the composer's chip overrides
         // per session; this seeds it.
         let modes = [
@@ -1870,7 +1904,7 @@ impl SettingsPanelView {
 
         vec![
             settings_card("Appearance", cx)
-                .child(lined(vec![theme_row, motion_row], cx))
+                .child(lined(vec![theme_row, motion_row, notify_row], cx))
                 .into_any_element(),
             settings_card("New sessions start in", cx)
                 .child(lined(mode_rows, cx))

@@ -270,7 +270,7 @@ Fourteen built-ins, each done well; MCP fills the rest:
 `read_file` · `write_file` · `edit_file` (search/replace with occurrence validation) · `bash` ·
 `glob` · `grep` · `web_fetch` (reqwest + readability extraction) · `web_search` (pluggable
 backend: Brave/Exa/SearXNG; **gracefully disabled with a clear message when no backend is
-configured**) · `search_history` (native, FTS5 over our own session DB) · `memory` (the
+configured**) · `search_history` (native, FTS5 over our own session DB; an earlier search's results never match, and a worker's rows rank below the conversation, #121) · `memory` (the
 `memory_20250818` command surface over both memory tiers, mutation audited to the index's
 own trail) · `search_memory` (FTS5 over the derived sidecar, ranked pointers) · `remember`
 (the structured write path: add, supersede, update, archive, link as a JSON schema, applied
@@ -279,6 +279,8 @@ learning the grammar) · `repo_map` (the workspace's code structure from tree-si
 directories, a directory's files and their top-level symbols, or a file's signatures with
 line numbers; Rust, Python, Go, JavaScript, TypeScript) · `screenshot` (a URL rendered in
 headless Chromium, or a window, or the whole screen; below).
+
+**Calls asked for together run together (#134).** When one reply asks for several calls in a row that only read (`read_file`, `glob`, `grep`, `repo_map`, `search_memory`, `search_history`, `read_session`, `web_search`, `load_skill`, and reading workers), they start at once, up to four, and their results enter history in the order the model asked. A tool opts in with `Tool::alongside`; the default is no, because changing no file is not the same as touching nothing shared (`remember` and `status` write state). A call that changes something, or owes a card, runs alone, so a write never overlaps a read of the file it changes and a card never waits behind work it might have stopped. Every system prompt asks for independent calls in one reply for the same reason: the round trip is most of the wait.
 
 **Tools can show the model pictures (#50).** A tool result carries images beside its text
 (`Tool::run_with_images`; the default adds none). `read_file` on a png, jpg, gif or webp
@@ -610,7 +612,7 @@ the ledger is how gertie checks them against itself.
   in its own turn before it reports. The leader's check counts only the leader's own edit
   calls, so without this a delegated edit was never checked; the worker also holds the
   context to fix a failure.
-- **Concurrency**: parent may launch multiple `agent` calls per turn; default cap 4 (configurable).
+- **Concurrency (#134)**: a worker that can only read (explore, plan, review, research, librarian, or a config type whose tools change nothing) runs beside the leader's other calls in the same reply, up to four at once, when the mode needs no card for it. A worker that can edit or run commands, or one waiting on your OK, runs alone. Results go back in the order the leader asked.
 - **Model routing**: inherit parent model by default; per-type override in `gertie.toml`
   (e.g. `explore` on a cheap fast model, synthesis on the strong model).
 - **Persistence**: every subagent run is a child session row (parent ID, type, prompt, report)
@@ -960,6 +962,8 @@ and stopped (an error). The tooltip adds the step count once a turn ends.
 **The composer** is one pill that carries its own controls: attach and the permission level (a dot and its word, the mode menu on click) on the left; the room left to think and the model on the right. It is one slim row while the text fits; once the text wraps (or holds a newline) the text takes a full-width row and the controls drop under it, returning to the slim row only when the text would fit there again, so it never flickers at the edge. Where the words are narrow (under 530 px) it keeps the two rows. The text grows to eight rows, then scrolls. The room is a small ring with "58% left"; once a quarter or less is left, where compaction begins, it turns amber. A click on the model opens its card: the model, its provider and window; the room as a bar with a mark where compaction starts; what this chat has read from cache, read fresh and written, as one split bar with its figures; and the memory this chat used and learned, which opens the list. Nothing sits under the pill. Its idle text is "Talk it through. / for commands, @ for files".
 
 **Look**: night (the default) and day palettes over the kit's theme, embedded subset fonts (Inter, Shippori Mincho, IBM Plex Mono, all OFL), lowercase serif labels, no uppercase in the chat window. Night is a cool graphite, day is paper, and the work side is ink in both. The step numbers in the words are small raised figures, 1 to 50, from Gertie Marks: a font made for this from IBM Plex Mono (OFL), because the text layer can't raise or shrink a run of text by itself. The words that stand upright on the folded strip are drawn from the fonts' own outlines (`upright.rs`), since the kit doesn't rotate text. The pulse, the breathing ring and the blinking live mark follow gpui's reduce-motion setting, which the Motion switch (Settings, Chat, Appearance) sets and ui.json keeps.
+
+**Notifications (#57)**: only while Gertie's window is not focused, a desktop notification says a chat is waiting on you (an approval, a question, a memory proposal, a worker's ask: "Waiting on you:" and what it wants) or that a turn longer than 30 seconds ended, in the face's words ("Done.", "Done, but the check failed."). The rules are a pure state machine (`notices.rs`) fed each open chat's state by the shell: edges, not levels, so a chat that stays waiting posts once, and a wait that began while you were looking never posts later. One notification per chat, the newest replacing the older; focus coming back withdraws them all, and a click brings Gertie forward on that chat. They go straight to the freedesktop notification server through `notify-rust`, since gpui's wrapper can neither replace nor withdraw on Linux; the flatpak talks to `org.freedesktop.Notifications` for it. The Notifications row in Settings › Chat › Appearance chooses All (the default), Waiting (only a chat waiting on you) or Off, kept in ui.json. `gertie run` has no window and never notifies.
 
 ## Onboarding
 

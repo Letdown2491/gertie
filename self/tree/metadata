@@ -17,3 +17,6 @@ filesystems=home;
 # wrapper): your toolchains, your git, your MCP servers, gated by
 # gertie's permission modes.
 org.freedesktop.Flatpak=talk
+# Desktop notifications (#57): a chat waiting on you, or a long turn
+# that ended, while the window is not focused.
+org.freedesktop.Notifications=talk

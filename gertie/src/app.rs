@@ -48,6 +48,7 @@ pub fn run_with(config_path: Option<std::path::PathBuf>) {
         // otherwise; UI state, not config-file material).
         let theme = crate::settings::load_theme().unwrap_or(gpui_kit::component::ThemeMode::Dark);
         crate::ink::install(theme, cx);
+        crate::notices::set_choice(crate::settings::load_notify());
         open_chat_window(boot.clone(), cx);
         cx.activate(true);
     });
@@ -67,7 +68,14 @@ fn open_chat_window(boot: Arc<crate::bootstrap::Bootstrap>, cx: &mut App) {
             ..Default::default()
         },
         cx,
-        |window, cx| cx.new(|cx| crate::tabs::WorkspaceView::new(boot, window, cx)),
+        |window, cx| {
+            cx.new(|cx| {
+                let mut shell = crate::tabs::WorkspaceView::new(boot, window, cx);
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                shell.notify_the_desktop(window, cx);
+                shell
+            })
+        },
     );
     if let Err(error) = opened {
         eprintln!("could not open the gertie window: {error}");

@@ -38,6 +38,11 @@ pub struct WorkspaceView {
     /// When the close gate refused the first close attempt: the second
     /// one inside the confirm window means it.
     armed_close: Option<std::time::Instant>,
+    /// Desktop notifications (#57): the rules, where they post, and
+    /// whether the window has focus (nothing posts while it does).
+    notices: crate::notices::Notices,
+    desk: Box<dyn crate::notices::Desk>,
+    focused: bool,
 }
 
 /// How long a refused close stays armed: the notice says "close
@@ -182,6 +187,9 @@ impl WorkspaceView {
             next_worktree: 0,
             shown: None,
             armed_close: None,
+            notices: Default::default(),
+            desk: Box::new(crate::notices::Quiet),
+            focused: true,
         };
         let boot = this.boot.clone();
         // Launch resume, take two. The old rule resumed only this
@@ -238,7 +246,105 @@ impl WorkspaceView {
         window.on_window_should_close(cx, move |_, cx| {
             handle.update(cx, |this, cx| this.confirm_close(cx))
         });
+        this.focused = window.is_window_active();
+        cx.observe_window_activation(window, |this, window, _| {
+            this.set_focused(window.is_window_active());
+        })
+        .detach();
         this
+    }
+
+    /// The window gained or lost the focus. Gaining it withdraws every
+    /// notification: you are looking now.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
+        if focused {
+            for notice in self.notices.focused() {
+                self.desk.tell(notice);
+            }
+        }
+    }
+
+    /// Where notifications go: the desktop in the app, a recorder in
+    /// tests. Until this is called nothing posts.
+    pub fn set_desk(&mut self, desk: Box<dyn crate::notices::Desk>) {
+        self.desk = desk;
+    }
+
+    /// Posts this window's notifications to the desktop, and opens the
+    /// chat a clicked one names.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn notify_the_desktop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use futures_util::StreamExt as _;
+        let (clicked, mut clicks) = futures_channel::mpsc::unbounded();
+        let Some(desk) = crate::notices::SystemDesk::start(clicked) else {
+            return;
+        };
+        self.desk = Box::new(desk);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(session) = clicks.next().await {
+                let opened = this.update_in(cx, |this, window, cx| {
+                    this.open_from_notice(session, window, cx)
+                });
+                if opened.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A notification was clicked: Gertie comes forward on that chat.
+    pub fn open_from_notice(
+        &mut self,
+        session: gertie_core::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.activate_window();
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.view.read(cx).session_id() == Some(session))
+        {
+            self.activate(index, cx);
+        }
+    }
+
+    /// One chat's state reached the shell: the notification rules
+    /// decide whether the desktop hears of it.
+    fn tell_the_desk(&mut self, view: &Entity<ChatView>, cx: &Context<Self>) {
+        let choice = crate::notices::choice();
+        let chat = view.read(cx);
+        let Some(session) = chat.session_id() else {
+            return;
+        };
+        let streaming = chat.is_streaming();
+        let waiting = if chat.pending_ask_count() > 0 {
+            chat.pending_asks()
+                .into_iter()
+                .next()
+                .map(|ask| ask.question)
+        } else {
+            None
+        };
+        let signal = crate::notices::ChatSignal {
+            session,
+            title: chat.tab_title().to_string(),
+            streaming,
+            waiting,
+            // The settled face's word: worked out only once the turn
+            // is over, never per streamed token.
+            verb: if streaming {
+                ""
+            } else {
+                chat.seam_state().verb
+            },
+            elapsed: chat.run_elapsed(),
+        };
+        for notice in self.notices.observe(&signal, self.focused, choice) {
+            self.desk.tell(notice);
+        }
     }
 
     /// The close gate's body: a turn running anywhere holds the first
@@ -299,6 +405,7 @@ impl WorkspaceView {
                 && tab.seen != Some(seen)
             {
                 tab.seen = Some(seen);
+                this.tell_the_desk(&view, cx);
                 cx.notify();
             }
         })
@@ -890,6 +997,9 @@ mod tests {
             next_worktree: 0,
             shown: None,
             armed_close: None,
+            notices: Default::default(),
+            desk: Box::new(crate::notices::Quiet),
+            focused: true,
         };
         let root = shell
             .decide_first_root()

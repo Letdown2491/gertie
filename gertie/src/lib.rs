@@ -14,6 +14,7 @@ pub mod headless;
 pub mod ink;
 pub mod keymap;
 pub mod markdown;
+pub mod notices;
 pub mod palette;
 pub mod selectable;
 pub mod settings;

@@ -79,6 +79,18 @@ fn escape_envelope_delimiters(text: &str) -> String {
         .join("\n")
 }
 
+/// How to spend rounds (#134): every system prompt carries it, the leader's
+/// and each worker's, config-defined workers included. Each reply is a
+/// full model round trip, and rounds, not tools, are most of a turn's
+/// wait: two-thirds of rounds in real sessions made a single call.
+pub const ROUNDS_SECTION: &str = "## Rounds\n\n\
+     Every reply you send costs a full round trip to the model, and \
+     those round trips are most of the user's wait. When you need several \
+     things that don't depend on each other (files to read, searches, \
+     read-only commands), ask for all of them in one reply as parallel \
+     tool calls, or chain related shell commands in one bash call. Wait \
+     for a result only when the next call needs it.";
+
 /// The registry shipped with gertie: one worker per distinct *posture*
 /// (what it may touch, what it answers for), not per vibe. A config
 /// `[[agents]]` entry with the same name replaces the built-in; extra
@@ -634,6 +646,15 @@ impl Tool for AgentTool {
         true
     }
 
+    /// A worker that can only read (explore, plan, review, research,
+    /// librarian) runs beside the others the leader asked for in the
+    /// same reply (#134): they are minutes each, and none can change
+    /// what another reads. One that can edit or run commands waits its
+    /// turn.
+    fn alongside(&self) -> bool {
+        self.worker_tools.values().all(|tool| !tool.mutates())
+    }
+
     fn run<'a>(
         &'a self,
         arguments: &'a str,
@@ -798,7 +819,7 @@ impl AgentTool {
                 memory_index: None,
                 repo_map: None,
                 memory: self.memory.clone(),
-                system_prompt: Some(self.system_prompt.clone()),
+                system_prompt: Some(format!("{}\n\n{ROUNDS_SECTION}", self.system_prompt)),
             });
 
             // Drive the worker turn; its asks are already in the shared
@@ -1190,6 +1211,16 @@ mod tests {
         assert!(envelope.contains("no em dashes"));
         assert!(envelope.contains("A brief file has been written for you:"));
         assert!(envelope.contains("Do the thing."));
+        // Every worker hears how to spend rounds, whatever its own
+        // prompt says.
+        let system = seen[0]
+            .messages
+            .iter()
+            .find(|message| message.role == crate::Role::System)
+            .and_then(|message| message.content.as_deref())
+            .expect("the worker's system prompt");
+        assert!(system.starts_with("work hard"), "{system}");
+        assert!(system.contains(ROUNDS_SECTION), "{system}");
     }
 
     #[test]
@@ -1370,6 +1401,74 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
             Box::pin(async { Ok(String::new()) })
         }
+    }
+
+    /// #134: a worker that can only read runs beside the leader's
+    /// other calls; one that can change things waits its turn.
+    #[test]
+    fn only_a_reading_worker_runs_alongside() {
+        struct Writes;
+        impl Tool for Writes {
+            fn name(&self) -> &'static str {
+                "write_file"
+            }
+            fn description(&self) -> String {
+                "writes".into()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn mutates(&self) -> bool {
+                true
+            }
+            fn run<'a>(
+                &'a self,
+                _arguments: &'a str,
+            ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+        }
+        let all: ToolRegistry = Arc::new(
+            [
+                (
+                    "read_file".to_string(),
+                    Arc::new(NoopTool { name: "read_file" }) as Arc<dyn Tool>,
+                ),
+                ("write_file".to_string(), Arc::new(Writes) as Arc<dyn Tool>),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        // Never asked for anything: the test reads a flag, it runs
+        // no turn.
+        struct Silent;
+        impl crate::Provider for Silent {
+            fn stream(&self, _request: crate::Request) -> BoxStream<'static, crate::Event> {
+                Box::pin(futures_util::stream::iter(Vec::new()))
+            }
+        }
+        let worker = |tools: Option<Vec<String>>| {
+            AgentTool::new(
+                AgentType {
+                    name: "worker".into(),
+                    description: "does the thing".into(),
+                    system_prompt: "work hard".into(),
+                    tools,
+                },
+                Arc::new(Silent),
+                &all,
+                None,
+                Arc::new(PermissionBroker::new()),
+                None,
+                std::env::temp_dir(),
+                None,
+                crate::SessionScope::new(),
+                ModeScope::new(),
+                false,
+            )
+        };
+        assert!(worker(Some(vec!["read_file".into()])).alongside());
+        assert!(!worker(None).alongside(), "it can write, so it runs alone");
     }
 
     #[test]

@@ -417,6 +417,8 @@ impl Tool for Status {
          beside the transcript. Call it when the goal sharpens or the \
          next step changes, typically at the start of multi-step work \
          and when the plan shifts, never as per-turn boilerplate. \
+         Send it alongside your next tool call, never alone: a reply \
+         with only this call costs a whole round trip. \
          Both fields are short: the goal one sentence, the next step \
          a phrase. Omit a field to keep what you said before."
             .into()
@@ -680,6 +682,11 @@ fn read_image(path: &Path, label: &str) -> Result<(String, String), String> {
 }
 
 impl Tool for ReadFile {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "read_file"
     }
@@ -1158,6 +1165,11 @@ fn run_bash(
 }
 
 impl Tool for Glob {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "glob"
     }
@@ -1264,6 +1276,11 @@ fn glob_files(root: &Path, pattern: &str) -> ToolResult {
 const GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Tool for Grep {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "grep"
     }

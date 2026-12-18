@@ -29,8 +29,8 @@ pub mod timing_log;
 pub mod tool;
 
 pub use agent::{
-    AgentTool, AgentType, builtin_agent_types, contract_for, contract_gaps, sanitize_untrusted,
-    scout_note, uncontracted_agent_types, worker_registry,
+    AgentTool, AgentType, ROUNDS_SECTION, builtin_agent_types, contract_for, contract_gaps,
+    sanitize_untrusted, scout_note, uncontracted_agent_types, worker_registry,
 };
 pub use agent_loop::{
     DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LoopEvent, PermissionDecision, SharedHistory,
@@ -811,9 +811,19 @@ impl SessionStore {
     /// Full-text search over every message ever recorded: the model's
     /// memory of past sessions. `query` is a plain phrase: it is quoted
     /// for FTS5, so model-written punctuation can't inject syntax.
+    ///
+    /// Retrieval, not storage, decides what counts (#121); every row
+    /// stays in the record. An earlier search's own results never
+    /// match: they hold the same terms and repeat old snippets, so a
+    /// chat that searched often would find its searches first. And a
+    /// worker's run ranks below the conversation: its final report
+    /// (also the leader's tool result) a little, its routine tool
+    /// output well below, still found when nothing else matches.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<HistoryHit>, rusqlite::Error> {
         let connection = self.connection.lock().unwrap();
         let quoted = format!("\"{}\"", query.replace('"', "\"\""));
+        // FTS5's rank is bm25, negative, lower is better: scaling it
+        // toward zero is the demotion.
         let mut statement = connection.prepare(
             "SELECT sessions.title, messages.session_id, messages.id,
                     messages.role, snippet(messages_fts, 0, '▶', '◀', '…', 16)
@@ -821,7 +831,14 @@ impl SessionStore {
              JOIN messages ON messages.rowid = messages_fts.rowid
              JOIN sessions ON sessions.id = messages.session_id
              WHERE messages_fts MATCH ?1
-             ORDER BY rank LIMIT ?2",
+               AND NOT (messages.role = 'tool'
+                        AND COALESCE(messages.tool_name, '') IN ('search_history', 'read_session'))
+             ORDER BY rank * CASE
+                     WHEN sessions.kind = 'worker' AND messages.role = 'tool' THEN 0.25
+                     WHEN sessions.kind = 'worker' THEN 0.6
+                     ELSE 1.0
+                 END
+             LIMIT ?2",
         )?;
         let rows = statement.query_map(rusqlite::params![quoted, limit as i64], |row| {
             Ok(HistoryHit {
@@ -2254,6 +2271,66 @@ mod tests {
         assert!(hits[0].snippet.chars().count() <= SNIPPET_CAP + 10);
         assert_eq!(cap_chars("héllo".into(), 2), "hé…[cut]");
         assert_eq!(cap_chars("short".into(), 400), "short");
+    }
+
+    #[test]
+    fn search_skips_its_own_echoes_and_ranks_workers_below_the_conversation() {
+        let store = SessionStore::open(Path::new(":memory:")).unwrap();
+        let chat = store.create_session("chat").unwrap();
+        // The leader's own words about the parser.
+        store
+            .append_message(
+                chat,
+                None,
+                Role::Assistant,
+                "The quokka parser drops trailing commas.",
+            )
+            .unwrap();
+        // A later search for it, whose result repeats the terms.
+        store
+            .append_tool_result(
+                chat,
+                None,
+                "s1",
+                "search_history",
+                r#"{"query":"quokka parser"}"#,
+                "chat: ▶quokka parser◀ drops trailing commas",
+            )
+            .unwrap();
+        store
+            .append_tool_result(
+                chat,
+                None,
+                "r1",
+                "read_session",
+                "{}",
+                "quokka parser quokka parser",
+            )
+            .unwrap();
+        // A worker's routine read, heavy on the terms.
+        let worker = store.create_worker_run(Some(chat), "explore").unwrap();
+        store
+            .append_tool_result(
+                worker,
+                None,
+                "g1",
+                "grep",
+                "{}",
+                "quokka parser quokka parser quokka parser",
+            )
+            .unwrap();
+        let hits = store.search("quokka parser", 10).unwrap();
+        assert!(
+            hits.iter()
+                .all(|hit| hit.role != "tool" || hit.session_id == worker),
+            "no search echo comes back: {hits:?}"
+        );
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].session_id, chat, "the conversation first: {hits:?}");
+        assert_eq!(
+            hits[1].session_id, worker,
+            "the worker still found: {hits:?}"
+        );
     }
 
     #[test]
