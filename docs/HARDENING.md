@@ -261,7 +261,7 @@ A read-through of everything since 2.1.0 (11 pull requests, about 7,300 lines) f
 
 Checked and left as they are: automatic writes only touch current entries, never apply from a proposal flagged for web content, and send adds bound for a nested project to review; a dream's links only join current entries of the group it was shown, with a known relation; rate-limited retries stop after four tries and never wait more than a minute; the timing log holds tool names and durations only, capped at 256 KB; the command reader is a label only, and a command waiting on approval always shows itself. The one new dependency, `similar`, was already in the tree through gpui-component. `cargo audit` was not available in the build volume this time, and no other dependency changed since 2.1.0.
 
-Still open from 2.1.0: the virtualized work log (#113), now planned for 2.3.
+The virtualized work log (#113), open from 2.1.0 and planned for 2.3, landed in 2.4.0 (c7a1bb7): the log lays out only the rows on screen, 66.7 ms to 11.5 ms on a 300-step frame with the side open.
 
 ## Code audit for 2.4.0 (2026-12-17)
 
