@@ -2312,6 +2312,11 @@ impl ChatView {
     }
 
     /// The run clock's read: accumulated time plus the live segment.
+    /// How long the latest run took, or has taken so far.
+    pub fn run_elapsed(&self) -> std::time::Duration {
+        self.run_elapsed_total()
+    }
+
     fn run_elapsed_total(&self) -> std::time::Duration {
         self.run_elapsed
             + self

@@ -8832,3 +8832,122 @@ fn first_run_asks_for_a_key_only_where_one_is_needed() {
         assert!(window.try_find("first-run-error").is_none(), "a new start");
     });
 }
+
+/// #57 against the real shell: with Gertie unfocused, a card waiting
+/// on you posts one notification for its chat, a second card in the
+/// same wait posts none, and focus coming back withdraws it. (Nothing
+/// posting while focused is the rules' own test, in `notices`.)
+#[test]
+fn a_card_waiting_while_unfocused_notifies_once_and_focus_withdraws_it() {
+    use gertie::notices::{Desk, Notice};
+
+    struct Recorder(Arc<std::sync::Mutex<Vec<Notice>>>);
+    impl Desk for Recorder {
+        fn tell(&mut self, notice: Notice) {
+            self.0.lock().unwrap().push(notice);
+        }
+    }
+
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(&config_path, "").expect("empty config");
+    let boot = Arc::new(gertie::bootstrap::Bootstrap::load(
+        Some(&config_path),
+        false,
+    ));
+    let root = tempfile::tempdir().expect("root");
+    let session = boot.store.create_session("notice work").expect("session");
+    boot.store
+        .append_message(session, None, gertie_core::Role::User, "hello")
+        .expect("row");
+    boot.store.set_session_workspace(session, root.path());
+
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::Assets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gertie::chat::bind_chat_keys(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shell: std::sync::Mutex<Option<gpui_kit::WeakEntity<gertie::tabs::WorkspaceView>>> =
+        std::sync::Mutex::new(None);
+    let window = cx
+        .open_window(size(px(1200.), px(800.)), |window, cx| {
+            let view = cx.new(|cx| gertie::tabs::WorkspaceView::new(boot.clone(), window, cx));
+            *shell.lock().unwrap() = Some(view.downgrade());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .expect("window");
+    let shell = shell.lock().unwrap().clone().expect("shell");
+    let draw = |cx: &mut HeadlessAppContext| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw");
+    };
+    draw(&mut cx);
+    let propose = |cx: &mut HeadlessAppContext, text: &str| {
+        let text = text.to_string();
+        cx.update(|cx| {
+            let shell = shell.upgrade().expect("shell alive");
+            let (_, view, _) = shell.read(cx).tab_probe(cx);
+            view.update(cx, |chat, cx| {
+                assert!(chat.session_id().is_some(), "the launch tab resumed a chat");
+                assert!(chat.memory_store_for_test().is_some(), "memory is on");
+                chat.propose_memory_for_test(
+                    vec![gertie_core::Op::Add {
+                        file: "gotchas.md".into(),
+                        text,
+                        evidence: Vec::new(),
+                        source: None,
+                    }],
+                    cx,
+                )
+            });
+        });
+        draw(cx);
+    };
+
+    // The launch tab opens blank here: load the seeded chat into it.
+    cx.update_window(window.into(), |_, window, cx| {
+        let shell = shell.upgrade().expect("shell");
+        let (_, view, _) = shell.read(cx).tab_probe(cx);
+        view.update(cx, |chat, cx| chat.switch_to_session(session, window, cx));
+    })
+    .expect("open the chat");
+    draw(&mut cx);
+    // Unfocused, as when you are in another window.
+    cx.update(|cx| {
+        let recorder = Recorder(told.clone());
+        shell.upgrade().expect("shell").update(cx, |shell, _| {
+            shell.set_desk(Box::new(recorder));
+            shell.set_focused(false);
+        });
+    });
+    propose(&mut cx, "The build needs the container.");
+    propose(&mut cx, "The tests need four shards.");
+    {
+        // The second card is the same wait: no second notification.
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "one notification: {told:?}");
+        assert!(
+            matches!(&told[0], Notice::Show { session: posted, body, .. }
+                if *posted == session && body.starts_with("Waiting on you")),
+            "{told:?}"
+        );
+    }
+    cx.update(|cx| {
+        shell
+            .upgrade()
+            .expect("shell")
+            .update(cx, |shell, _| shell.set_focused(true));
+    });
+    assert_eq!(
+        told.lock().unwrap().last(),
+        Some(&Notice::Withdraw { session }),
+        "focus coming back withdraws it"
+    );
+}
