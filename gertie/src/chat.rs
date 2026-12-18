@@ -2486,8 +2486,39 @@ impl ChatView {
     /// riding card's why is news the running card does not carry, so
     /// the card stays while the work is grounded.
     fn show_activity_row(&self) -> bool {
-        // The face on the seam carries the now (#54); the riding row
-        // it replaced never shows.
+        // The face on the seam carries the now (#54), but it sits on
+        // the work side's edge: in the words, a turn's live run says
+        // what is happening on its work line. Before any step, or
+        // after a memory seal, there is no such line, so the row says
+        // it instead: the long first think must not look like nothing.
+        self.streaming && !self.waiting_on_human() && !self.words_show_the_now()
+    }
+
+    /// Whether the words already show the turn's now: a reply's words
+    /// arriving, or a step run reaching the end (its work line carries
+    /// the live part).
+    fn words_show_the_now(&self) -> bool {
+        for turn in self.turns.iter().rev() {
+            match turn {
+                Turn::Message {
+                    role: Role::Assistant,
+                    text,
+                    ..
+                } if text.trim().is_empty() => continue,
+                Turn::Tool { call, .. } => {
+                    return match self.kind_of_call(call) {
+                        shape::Kind::Quiet => continue,
+                        shape::Kind::Ask | shape::Kind::Memory => false,
+                        _ => true,
+                    };
+                }
+                Turn::Message {
+                    role: Role::Assistant,
+                    ..
+                } => return true,
+                _ => return false,
+            }
+        }
         false
     }
 
@@ -6817,7 +6848,7 @@ impl ChatView {
     /// (2 fps, only while a turn runs), because "is it stuck or just
     /// slow" is a question the words alone answer too late.
     fn render_activity_row(&self, cx: &Context<Self>) -> AnyElement {
-        self.render_riding_card(cx)
+        self.render_now_row(cx)
     }
 
     /// How much this workspace remembers, for the footer. Shown when

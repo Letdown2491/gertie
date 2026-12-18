@@ -183,6 +183,8 @@ pub(crate) struct StepCounts {
     pub missed: usize,
     pub commands: usize,
     pub agents: usize,
+    /// Pictures generate_image drew.
+    pub drew: usize,
     pub failed: usize,
 }
 
@@ -201,6 +203,7 @@ impl StepCounts {
             count(self.changed, "changed", "file", "files"),
             count(self.missed, "tried", "edit", "edits"),
             count(self.commands, "ran", "command", "commands"),
+            count(self.drew, "drew", "picture", "pictures"),
             count(self.agents, "sent", "agent", "agents"),
             (self.failed > 0).then(|| (format!("{} failed", self.failed), true)),
         ]
@@ -803,6 +806,12 @@ impl ChatView {
                 counts.failed += 1;
             }
             let path = super::shape::path_of(&call.arguments);
+            if call.name == "generate_image" {
+                if !failed {
+                    counts.drew += 1;
+                }
+                continue;
+            }
             match kind {
                 Kind::Explore if call.name == "read_file" => {
                     read.extend(path);
@@ -835,7 +844,11 @@ impl ChatView {
         }
         let run = self.step_run(index)?;
         let mut parts = self.step_counts(run.clone()).parts();
-        if parts.is_empty() {
+        // The run still going on: what is happening now, after the
+        // counts, so the words say the work goes on after a step ends
+        // (a second picture drawing, a think between steps).
+        let now = self.work_line_now(&run);
+        if parts.is_empty() && now.is_none() {
             parts.push(("Working…".to_string(), false));
         }
         let pal = ink::palette(cx);
@@ -880,6 +893,7 @@ impl ChatView {
                 cx.notify();
             }))
             .child(super::panes::disclosure(false, pal.faint));
+        let counted = !parts.is_empty();
         for (at, (text, failed)) in parts.into_iter().enumerate() {
             if at > 0 {
                 line = line.child(div().text_color(pal.faint).child("·"));
@@ -897,7 +911,91 @@ impl ChatView {
                 div().child(StyledText::new(text).with_highlights([(verb..end, count)]))
             });
         }
+        if let Some(now) = now {
+            if counted {
+                line = line.child(div().text_color(pal.faint).child("·"));
+            }
+            line = line.child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(self.live_dot(pal.count))
+                    .child(now),
+            );
+        }
         Some(line.into_any_element())
+    }
+
+    /// The words' live row before any step: the same dot and words as
+    /// a work line's live part, alone.
+    pub(crate) fn render_now_row(&self, cx: &Context<Self>) -> AnyElement {
+        let pal = ink::palette(cx);
+        let activity = if self.thinking.is_some() || self.activity.starts_with("Thinking") {
+            self.activity.as_str()
+        } else if self.activity.ends_with('…') {
+            // A rate-limit wait, a compaction: what it says.
+            self.activity.as_str()
+        } else {
+            "Thinking…"
+        };
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .font_family(ink::SANS)
+            .text_size(px(12.))
+            .text_color(pal.text_muted)
+            .child(self.live_dot(pal.count))
+            .child(now_words(activity, self.activity_at.elapsed()))
+            .into_any_element()
+    }
+
+    /// The live dot: one 2s breath, time-derived on the working tick
+    /// (2 fps), so nothing animates at rest.
+    fn live_dot(&self, color: gpui_kit::Hsla) -> gpui_kit::Div {
+        const PULSE: [f32; 4] = [1.0, 0.65, 0.3, 0.65];
+        let pulse = PULSE[(self.activity_at.elapsed().as_millis() as usize / 500) % PULSE.len()];
+        div()
+            .size(px(6.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(color)
+            .opacity(pulse)
+    }
+
+    /// What the run is doing now, when it is the turn's live run: the
+    /// latest steps, nothing after them yet but a reply still empty,
+    /// and the turn running. None while an ask waits on you (its card
+    /// says so) and once the reply's words start.
+    pub(crate) fn work_line_now(&self, run: &std::ops::Range<usize>) -> Option<String> {
+        if !self.streaming || self.waiting_on_human() || run.end < self.turns.len() {
+            return None;
+        }
+        let running = self.turns[run.clone()].iter().any(|turn| {
+            matches!(
+                turn,
+                Turn::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            )
+        });
+        // A step running, or a think with its count: the activity says
+        // it. Between steps the activity is the last step's done label
+        // ("Drew a picture"), which would read as idle: the model is
+        // thinking, timed from when that step ended.
+        let activity = if running || self.thinking.is_some() {
+            self.activity.as_str()
+        } else {
+            "Thinking…"
+        };
+        Some(now_words(activity, self.activity_at.elapsed()))
+    }
+
+    /// The words' live part of the work lines, for tests.
+    pub fn work_line_now_for_test(&self) -> Option<String> {
+        (0..self.turns.len())
+            .filter_map(|index| self.step_run(index))
+            .find_map(|run| self.work_line_now(&run))
     }
 
     /// The words' work lines as text, for tests.
@@ -1619,8 +1717,44 @@ fn step_label(name: &str, arguments: &str, live: bool, waiting: bool) -> String 
     .to_string()
 }
 
+/// The live part's words: the activity and how long it has gone on,
+/// "Drawing a picture · 14s" or "Thinking… 1,200 tokens · 8s".
+pub(crate) fn now_words(activity: &str, elapsed: std::time::Duration) -> String {
+    format!("{activity} · {}", super::clock(elapsed))
+}
+
 #[cfg(test)]
 mod tests {
+    /// The work line's live part: the activity and its clock.
+    #[test]
+    fn the_live_part_names_the_activity_and_its_time() {
+        use std::time::Duration;
+        assert_eq!(
+            super::now_words("Drawing a picture", Duration::from_secs(14)),
+            "Drawing a picture · 14s"
+        );
+        assert_eq!(
+            super::now_words("Thinking… 1,200 tokens", Duration::from_secs(75)),
+            "Thinking… 1,200 tokens · 1m 15s"
+        );
+    }
+
+    /// Drawings count as made, never as looks.
+    #[test]
+    fn drawings_count_as_pictures() {
+        let counts = super::StepCounts {
+            read: 1,
+            drew: 2,
+            ..Default::default()
+        };
+        let parts: Vec<String> = counts.parts().into_iter().map(|(text, _)| text).collect();
+        assert_eq!(parts, ["Read 1 file", "drew 2 pictures"]);
+        assert_eq!(
+            crate::chat::shape::kind_of("generate_image", "{}", None),
+            crate::chat::shape::Kind::Run
+        );
+    }
+
     use super::{Kind, command_ending, front_splice};
 
     /// #113: a new step arrives above the rest, newest first; only it is

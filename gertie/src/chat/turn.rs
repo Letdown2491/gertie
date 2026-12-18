@@ -135,6 +135,17 @@ impl ChatView {
                             Some(id) if !this.waiting_on_human() => this.worker_progress.get(id),
                             _ => None,
                         };
+                        // The words' live row comes and goes with the
+                        // turn's shape (a first think, a memory seal):
+                        // the list's count follows it here, between
+                        // the transitions that reset it.
+                        let want = this.item_count();
+                        let have = this.list_state.item_count();
+                        if want > have {
+                            this.list_state.splice(have..have, want - have);
+                        } else if want < have {
+                            this.list_state.splice(want..have, 0);
+                        }
                         if let Some(step) = step {
                             let label = format!(
                                 "worker: {}",

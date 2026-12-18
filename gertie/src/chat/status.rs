@@ -17,7 +17,6 @@
 
 use super::*;
 use gertie_core::{CorrectionStep, MemoryEntry};
-use gpui_kit::relative;
 
 /// Grounding rows per tier: the consulted entries, then the
 /// file-sharing ones (the weaker signal, so fewer).
@@ -796,106 +795,6 @@ impl ChatView {
             cx,
         );
         true
-    }
-
-    /// The riding card (#33 decision 1, #34): the latest turn's
-    /// momentary state, the mockup's `.riding`. One line: the pulsing
-    /// dot, the verb (what the work is doing now), and the why (the
-    /// memory entry the work consulted). The full form, a second line
-    /// in the flag color, only while a correction or evidence flag is
-    /// in play on that entry; the card's edge and dot turn the flag
-    /// color with it. Goal and next live in the column, never here:
-    /// the two surfaces do not duplicate.
-    pub(crate) fn render_riding_card(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let verb = self.activity_line();
-        let riding = self.riding_grounding();
-        let flag = riding.as_ref().and_then(|(_, _, flag)| flag.clone());
-        let edge = if flag.is_some() {
-            theme.danger
-        } else {
-            theme.blue
-        };
-        // The pulse, time-derived like the spinner it replaces: four
-        // steps on the working tick's 2 fps, one 2s breath, so nothing
-        // animates at rest (the card only renders while a turn runs).
-        const PULSE: [f32; 4] = [1.0, 0.65, 0.3, 0.65];
-        let pulse = PULSE[(self.activity_at.elapsed().as_millis() as usize / 500) % PULSE.len()];
-        let line = h_flex()
-            .gap(px(10.))
-            .items_center()
-            .min_w_0()
-            .child(
-                div()
-                    .size(px(7.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(edge)
-                    .opacity(pulse),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.6))
-                    .truncate()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    // Activity strings carry `code` spans (tool labels
-                    // quote paths and commands), same treatment as
-                    // the cards.
-                    .child(crate::markdown::inline_element(&verb, cx)),
-            )
-            .when_some(riding.as_ref(), |line, (id, text, _)| {
-                line.child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .items_center()
-                        .text_color(theme.muted_foreground)
-                        .child(div().flex_shrink_0().child("· depends on"))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(px(11.))
-                                .text_color(theme.foreground)
-                                .child(SharedString::from(format!("[{id}]"))),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(SharedString::from(format!("\u{201c}{text}\u{201d}"))),
-                        ),
-                )
-            });
-        v_flex()
-            .id("riding-card")
-            .w_full()
-            .mt(px(10.))
-            .gap_1()
-            .px(px(14.))
-            .py_2()
-            .rounded(px(6.))
-            .bg(theme.secondary)
-            .border_l(px(3.))
-            .border_color(edge)
-            .text_size(px(12.5))
-            .child(line)
-            .when_some(flag, |card, flag| {
-                card.child(
-                    div()
-                        .id("riding-flag")
-                        .pl(px(17.))
-                        .text_size(px(12.))
-                        .text_color(theme.danger)
-                        .child(SharedString::from(flag))
-                        .test_support(),
-                )
-            })
-            .test_support()
-            .into_any_element()
     }
 
     /// The riding card's grounding: the newest consulted entry, and,

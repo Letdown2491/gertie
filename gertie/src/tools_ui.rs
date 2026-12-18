@@ -147,6 +147,7 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                 };
                 tense(format!("Reading {what}"), format!("Read {what}"))
             }
+            "generate_image" => tense("Drawing a picture".into(), "Drew a picture".into()),
             "nostr_post" => match field("action").as_str() {
                 "reply" => tense("Replying on nostr".into(), "Replied on nostr".into()),
                 "react" => tense("Reacting on nostr".into(), "Reacted on nostr".into()),

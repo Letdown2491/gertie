@@ -128,7 +128,8 @@ pub fn kind_of(name: &str, arguments: &str, verify: Option<&str>) -> Kind {
         }
         "status" | "load_skill" => Kind::Quiet,
         // A post changes the world outside: a numbered step (#108).
-        "nostr_post" => Kind::Run,
+        // A drawing makes something: a step, never a look.
+        "nostr_post" | "generate_image" => Kind::Run,
         _ => Kind::Explore,
     }
 }

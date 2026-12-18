@@ -9426,3 +9426,82 @@ fn a_think_counts_in_the_live_line_and_keeps_its_clock() {
     assert!(writing.starts_with("Writing a reply… · 0s"), "{writing}");
     assert!(!writing.contains("tokens"), "{writing}");
 }
+
+/// The words say the work goes on after a step ends: while the turn's
+/// latest run is live, its work line carries what is happening now,
+/// beside the counts, and the live part leaves with the turn.
+#[test]
+fn a_live_run_says_what_it_is_doing_after_a_step_ends() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("two.toml"),
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"bash\"\n\
+         arguments = '{\"command\": \"echo one\", \"description\": \"Say one\"}'\n\n\
+         [[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"bash\"\n\
+         arguments = '{\"command\": \"sleep 3; echo two\", \"description\": \"Wait then say two\"}'\n\n\
+         [[steps]]\ntext = 'Done.'\n",
+    )
+    .expect("scenario file");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "two".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: false,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    let view = fixture.view.upgrade().expect("view alive");
+    fixture.cx.update(|cx| {
+        view.update(cx, |chat, cx| {
+            chat.set_mode_for_test(gertie_core::PermissionMode::FullAccess, cx)
+        })
+    });
+    fixture.hold = vec![scenarios, workspace];
+    fixture.act(|window, cx| {
+        window.input("say two things", cx);
+        window.press("enter", cx);
+    });
+    pump_until(
+        &mut fixture,
+        PATIENCE,
+        |fixture| {
+            view_state(fixture, |chat| {
+                chat.step_lines_for_test() == ["Ran 1 command"]
+                    && chat
+                        .work_line_now_for_test()
+                        .is_some_and(|now| now.starts_with("Wait then say two"))
+            })
+        },
+        "the second command running, named beside the first's count",
+    );
+    pump_until_done(&mut fixture);
+    assert_eq!(
+        view_state(&mut fixture, ChatView::work_line_now_for_test),
+        None,
+        "the live part leaves with the turn"
+    );
+    assert!(!view_state(
+        &mut fixture,
+        ChatView::show_activity_row_for_test
+    ));
+}
