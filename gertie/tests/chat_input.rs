@@ -8057,8 +8057,9 @@ fn an_image_read_file_opens_survives_a_reload() {
     });
     pump(&mut fixture, 60);
     let live_turns = turn_count_of(&mut fixture);
-    // The picture the model opened shows in the chat, from its saved
-    // copy.
+    // The picture the model opened shows in the chat as the workspace
+    // file itself, so a reply that embeds it draws it once; the saved
+    // copy is the model's.
     let shown = fixture.cx.update(|cx| {
         fixture
             .view
@@ -8067,8 +8068,7 @@ fn an_image_read_file_opens_survives_a_reload() {
             .read(cx)
             .media_for_test()
     });
-    assert_eq!(shown.len(), 1, "{shown:?}");
-    assert!(shown[0].starts_with(attachments.path()));
+    assert_eq!(shown, [workspace.path().join("logo.png")]);
 
     let session = fixture.store.list_sessions().unwrap()[0].id;
     let rows = fixture.store.load_messages(session).unwrap();

@@ -296,14 +296,29 @@ fn generate(
     let fitted = crate::images::fit(&bytes)
         .map_err(|error| format!("generate_image: the picture didn't decode ({error})"))?;
     let mut text = format!(
-        "Generated an image ({}), saved to {}.",
+        "Generated an image ({}).\n{SAVED}{}\n",
         fitted.describe(),
         path.display()
     );
     if let Some(revised) = datum.revised_prompt.filter(|p| !p.trim().is_empty()) {
-        text.push_str(&format!(" The model drew: {revised}"));
+        text.push_str(&format!("The model drew: {revised}"));
     }
     Ok((text, vec![fitted.data_url]))
+}
+
+/// The line of a result that names the saved picture: the chat reads
+/// the path after it, to the end of the line, and draws that file in
+/// the call's card rather than the copy made for the model.
+pub const SAVED: &str = "Saved to: ";
+
+/// The saved picture a `generate_image` result names, when it has one.
+pub fn saved_path(result: &str) -> Option<PathBuf> {
+    result
+        .lines()
+        .find_map(|line| line.strip_prefix(SAVED))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 /// A failed answer, said plainly. A 404 almost always means the base

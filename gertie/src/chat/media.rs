@@ -150,6 +150,27 @@ pub(crate) fn tool_media(
                 }
             }
         }
+        // A picture that is a workspace file draws as that file, not
+        // the copy made for the model: a reply that then embeds the
+        // file is the same picture, drawn once (the double image after
+        // generate_image).
+        "generate_image" => {
+            if let Some(path) = gertie_tools::imagegen::saved_path(result)
+                && !saved.is_empty()
+                && path.is_file()
+            {
+                media = vec![path];
+            }
+        }
+        "read_file" => {
+            if let Some(path) = written_path(arguments, root)
+                && !saved.is_empty()
+                && gertie_tools::images::is_image_path(&path)
+                && path.is_file()
+            {
+                media = vec![path];
+            }
+        }
         "write_file" | "edit_file" => {
             if let Some(path) = written_path(arguments, root) {
                 if gertie_tools::show::is_page(&path) {
@@ -957,6 +978,56 @@ mod tests {
             ]
         );
         assert_eq!(clean.trim(), "");
+    }
+
+    /// A generated picture and a picture read_file opened draw as the
+    /// workspace file, so the reply's embed of it is the same path and
+    /// draws once. Without a file (a failed call, a deleted one), the
+    /// call's own copy stays.
+    #[test]
+    fn a_workspace_picture_draws_as_its_file_so_an_embed_is_the_same_picture() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".gertie/images")).unwrap();
+        let drawn = root.path().join(".gertie/images/image-1.png");
+        std::fs::write(&drawn, b"png").unwrap();
+        let copy = PathBuf::from("/data/tool-9.png");
+        let media = |name: &str, arguments: &str, result: &str| {
+            tool_media(
+                name,
+                arguments,
+                result,
+                std::slice::from_ref(&copy),
+                root.path(),
+                None,
+            )
+            .0
+        };
+        let (_, embedded) = reply_images(
+            "Here it is:\n\n![a cypherpunk](.gertie/images/image-1.png)",
+            root.path(),
+        );
+
+        let generated = format!(
+            "Generated an image (1024x1024).\n{}{}\nThe model drew: a goat",
+            gertie_tools::imagegen::SAVED,
+            drawn.display()
+        );
+        assert_eq!(media("generate_image", "{}", &generated), embedded);
+
+        let read = media(
+            "read_file",
+            r#"{"path": ".gertie/images/image-1.png"}"#,
+            "image",
+        );
+        assert_eq!(read, embedded);
+
+        // No file to draw: the call's copy is all there is.
+        let gone = generated.replace("image-1.png", "image-2.png");
+        assert_eq!(media("generate_image", "{}", &gone), vec![copy.clone()]);
+        assert_eq!(
+            media("read_file", r#"{"path": "notes.md"}"#, "text"),
+            vec![copy.clone()]
+        );
     }
 
     #[test]
