@@ -266,6 +266,9 @@ struct EndpointForm {
     api_key: Entity<InputState>,
     context_window: Entity<InputState>,
     reasoning_effort: Entity<InputState>,
+    /// The "image model" switch: form-local, written on Save. On means
+    /// the endpoint carries `output = "image"`.
+    output_image: bool,
 }
 
 /// The MCP form's text fields, created when the form opens (#166).
@@ -691,6 +694,7 @@ impl SettingsPanelView {
                 "low | medium | high | xhigh | max, blank: the model's default",
                 false,
             ),
+            output_image: marks_image(draft.output.as_deref()),
         });
         cx.notify();
     }
@@ -918,10 +922,7 @@ impl SettingsPanelView {
                 .editing
                 .and_then(|index| self.endpoints.get(index))
                 .and_then(|endpoint| endpoint.workspace_state),
-            output: form
-                .editing
-                .and_then(|index| self.endpoints.get(index))
-                .and_then(|endpoint| endpoint.output.clone()),
+            output: form.output_image.then(|| "image".to_string()),
         };
         match form.editing {
             Some(index) => self.endpoints[index] = draft,
@@ -1608,6 +1609,13 @@ fn lined(rows: Vec<AnyElement>, cx: &App) -> gpui_kit::Div {
     column
 }
 
+/// Whether an endpoint's `output` marks it an image model. Matches
+/// `EndpointConfig::is_image_output`: "image", any case, and nothing
+/// else.
+fn marks_image(output: Option<&str>) -> bool {
+    output.is_some_and(|output| output.eq_ignore_ascii_case("image"))
+}
+
 /// A field for something typed exactly: a path, a name, a number.
 pub(crate) fn well(input: &Entity<InputState>, cx: &App) -> gpui_kit::Div {
     let pal = crate::ink::palette(cx);
@@ -1685,6 +1693,36 @@ impl SettingsPanelView {
                     panel.update(cx, |panel, cx| {
                         set(panel, *checked);
                         panel.autosave(cx);
+                    });
+                }
+            }),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    /// A switch row inside the endpoint form: form-local state, written
+    /// by the form's own Save, never saved on flip.
+    fn form_switch_row(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        note: Option<String>,
+        on: bool,
+        set: fn(&mut EndpointForm, bool),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let panel = cx.entity().downgrade();
+        setting_row(
+            title,
+            note,
+            blue_switch(id, on, cx).on_click(move |checked, _, cx| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        if let Some(form) = panel.form.as_mut() {
+                            set(form, *checked);
+                        }
+                        cx.notify();
                     });
                 }
             }),
@@ -2003,6 +2041,20 @@ impl SettingsPanelView {
                 field_row("key env var", &form.api_key_env, cx),
                 field_row("context window", &form.context_window, cx),
             ];
+            rows.push(
+                self.form_switch_row(
+                    "endpoint-image-switch",
+                    "image model",
+                    Some(
+                        "generate_image draws through this endpoint; it never answers a turn, \
+                     so it stays out of chat."
+                            .into(),
+                    ),
+                    form.output_image,
+                    |form, on| form.output_image = on,
+                    cx,
+                ),
+            );
             if more {
                 rows.push(field_row("wire", &form.wire, cx));
                 rows.push(field_row(
@@ -2782,5 +2834,53 @@ mod mcp_form_tests {
         assert!(parse_timeout("0").is_err());
         assert!(parse_timeout("4000").is_err());
         assert!(parse_timeout("ten").is_err());
+    }
+}
+
+#[cfg(test)]
+mod endpoint_form_tests {
+    use super::*;
+
+    /// The switch reads "image" the way the config does, any case, and
+    /// nothing else.
+    #[test]
+    fn the_image_switch_reads_only_image() {
+        assert!(marks_image(Some("image")));
+        assert!(marks_image(Some("IMAGE")));
+        assert!(!marks_image(Some("text")));
+        assert!(!marks_image(Some("")));
+        assert!(!marks_image(None));
+    }
+
+    /// A save keeps the output field: an image endpoint stays one, and a
+    /// text one stays text, through the draft round-trip.
+    #[test]
+    fn a_save_keeps_an_image_endpoint_an_image_endpoint() {
+        let image = EndpointConfig {
+            name: "images".into(),
+            base_url: "https://api.example/v1".into(),
+            model: "flux".into(),
+            output: Some("image".into()),
+            wire: Some("openai".into()),
+            api_key: None,
+            api_key_env: Some("PPQ_API_KEY".into()),
+            context_window: None,
+            memory_writes: None,
+            tool_guidance: None,
+            vision: None,
+            workspace_state: None,
+            stall_timeout_secs: None,
+            reasoning_effort: None,
+        };
+        assert_eq!(
+            EndpointDraft::from_config(&image).to_config().output,
+            Some("image".into())
+        );
+
+        let text = EndpointConfig {
+            output: None,
+            ..image.clone()
+        };
+        assert_eq!(EndpointDraft::from_config(&text).to_config().output, None);
     }
 }
