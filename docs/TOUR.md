@@ -157,8 +157,8 @@ Settings opens as a modal over the whole window, from the gear on the rail, `/se
 in the composer, or the palette (`ctrl-k`, `>settings`): five sections in a left nav
 (Chat, Endpoints, Memory, Tools & agents, Nostr), and every open lands on Chat. Every change
 saves the moment you make it, into your `config.toml` with its comments kept; MCP servers'
-`args` and `env` pass through untouched. Endpoint changes apply right away, the rest says
-when it needs a restart. Escape closes it, so does the ✕ in its corner.
+`args` and `env` pass through untouched. Every change applies right away, to a turn that is
+already running too, and no restart is needed. Escape closes it, so does the ✕ in its corner.
 
 ## MCP: your tools, its hands
 

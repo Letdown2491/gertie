@@ -265,6 +265,20 @@ pub type LiveElsewhere =
 /// nor update it (a re-entrant access is the gpui crash). These
 /// facts are everything the routing rules need to know about the
 /// view a click came from.
+/// The settings a chat reads from the config, apart from its folder's
+/// tools: what a settings save hands every open chat.
+pub struct ChatSettings {
+    pub memory_enabled: bool,
+    pub max_tool_rounds: Option<usize>,
+    pub grace_rounds: Option<usize>,
+    pub tool_guidance: gertie_core::ToolGuidance,
+    pub workspace_state: bool,
+    pub compact_at: Option<u64>,
+    pub repo_map_budget: Option<usize>,
+    pub settle_command: Option<String>,
+    pub default_mode: PermissionMode,
+}
+
 pub struct ClickOrigin {
     /// The clicked view's workspace root.
     pub root: std::path::PathBuf,
@@ -273,6 +287,9 @@ pub struct ClickOrigin {
     /// A turn is running in the clicked view: it keeps running, so
     /// the click lands in another view.
     pub streaming: bool,
+    /// The clicked view's own records: a folder it adopts is built
+    /// with them.
+    pub scopes: crate::bootstrap::ChatScopes,
 }
 
 /// What a chat asks of the window shell, the views it cannot make
@@ -349,8 +366,13 @@ pub type SessionRouter = Arc<
     ) -> SessionRouting,
 >;
 
-pub type SwitchWorkspace =
-    Arc<dyn Fn(&std::path::Path) -> Result<crate::bootstrap::Switched, String> + 'static>;
+pub type SwitchWorkspace = Arc<
+    dyn Fn(
+            &std::path::Path,
+            &crate::bootstrap::ChatScopes,
+        ) -> Result<crate::bootstrap::Switched, String>
+        + 'static,
+>;
 
 /// Binds the keymap's default rules directly, the test-fixture
 /// path. The app binds through `keymap::load_and_bind` (the same
@@ -697,9 +719,18 @@ pub struct ChatView {
     /// The front's current session, read by subagent dispatch to link
     /// worker runs to the chat that dispatched them.
     session_scope: gertie_core::SessionScope,
-    /// Worker dispatch reads the turn's posture here; the chat sets it
-    /// at every turn start, never mid-turn.
+    /// This chat's mode as it is now, its own: the running turn reads
+    /// it before every call and its workers inherit it, so a switch
+    /// applies at once.
     mode_scope: gertie_core::ModeScope,
+    /// This chat's settings as they are now, shared with its running
+    /// turn, which reads them at every round: a settings save reaches
+    /// the work in flight.
+    live: gertie_core::LiveSettings,
+    /// The folder the running turn works in: settings for another
+    /// folder (a switch waiting for the turn to end) are not published
+    /// to it.
+    turn_root: Option<std::path::PathBuf>,
     /// Whether bash runs inside the Landlock sandbox (config), the
     /// auto mode's bash approval keys off it.
     sandbox_bash: bool,
@@ -1273,7 +1304,22 @@ impl ChatView {
             compact_at,
         );
 
+        let live = gertie_core::LiveSettings::new(gertie_core::LiveState {
+            provider: provider
+                .clone()
+                .map(|provider| provider as Arc<dyn gertie_core::Provider>),
+            tools: tools.clone(),
+            sandbox_bash,
+            max_tool_rounds,
+            grace_rounds,
+            verify: verify.clone(),
+            tool_guidance,
+            memory: memory_store.clone().filter(|_| memory_enabled),
+        });
+        mode_scope.set(mode);
         let mut view = Self {
+            live,
+            turn_root: None,
             session_router,
             shell_ask: None,
             session_marks: Default::default(),
@@ -1556,7 +1602,7 @@ impl ChatView {
     /// The footer's switch, portal-free: the closure runs and the
     /// answer lands, exactly as the picker path would.
     pub fn switch_workspace_for_test(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
-        let switched = (self.switch)(root).expect("test switch should succeed");
+        let switched = (self.switch)(root, &self.scopes()).expect("test switch should succeed");
         self.apply_switch(switched, cx)
     }
 
@@ -1808,6 +1854,17 @@ impl ChatView {
             .as_ref()
             .map(|store| store.scan().len())
             .unwrap_or(0)
+    }
+
+    /// Picks a mode as the chip's menu does, for tests.
+    pub fn set_mode_for_test(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        self.set_mode(mode, cx);
+    }
+
+    /// The mode a new conversation in this chat opens in, and whether
+    /// bash runs sandboxed: what a settings save changes, for tests.
+    pub fn settings_for_test(&self) -> (PermissionMode, bool, Option<usize>) {
+        (self.default_mode, self.sandbox_bash, self.max_tool_rounds)
     }
 
     /// The transcript index of the oldest pending card whose call name
@@ -2444,13 +2501,128 @@ impl ChatView {
     fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.mode_menu = false;
+        // At once: the running turn and its workers read this before
+        // their next call.
+        self.mode_scope.set(mode);
         if let Some(session_id) = self.session_id {
             let _ = self.store.set_session_mode(session_id, mode);
             self.reload_lists();
         }
-        if self.streaming {
-            self.push_notice("Permission mode applies when this turn ends.", cx);
+        self.settle_cards_the_mode_covers(cx);
+        cx.notify();
+    }
+
+    /// A looser mode answers the approvals it now covers: the calls
+    /// waiting on you that it would have run unasked. Questions, memory
+    /// proposals and posts still wait for you.
+    fn settle_cards_the_mode_covers(&mut self, cx: &mut Context<Self>) {
+        let root = self
+            .turn_root
+            .clone()
+            .unwrap_or_else(|| self.workspace_root.clone());
+        let covered: Vec<usize> = self
+            .turns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, turn)| match turn {
+                Turn::Tool {
+                    call,
+                    status: ToolStatus::Pending(_),
+                    ..
+                } if !matches!(
+                    self.kind_of_call(call),
+                    crate::chat::shape::Kind::Ask | crate::chat::shape::Kind::Memory
+                ) =>
+                {
+                    let tool = self.tools.get(&call.name)?;
+                    let wire = gertie_core::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    };
+                    gertie_core::mode_allows(
+                        self.mode,
+                        tool.as_ref(),
+                        &wire,
+                        Some(&root),
+                        self.sandbox_bash,
+                    )
+                    .then_some(index)
+                }
+                _ => None,
+            })
+            .collect();
+        for index in covered {
+            self.decide_tool(index, PermissionDecision::Approve, cx);
         }
+    }
+
+    /// The chat's records, for the tools built for it.
+    pub fn scopes(&self) -> crate::bootstrap::ChatScopes {
+        crate::bootstrap::ChatScopes {
+            session: self.session_scope.clone(),
+            mode: self.mode_scope.clone(),
+        }
+    }
+
+    /// Hands the running turn this chat's settings as they are now. A
+    /// turn working in another folder (a switch waiting for it to end)
+    /// keeps its own until it does.
+    pub(crate) fn publish_live(&self) {
+        if self.streaming && self.turn_root.as_deref() != Some(self.workspace_root.as_path()) {
+            return;
+        }
+        self.live.set(gertie_core::LiveState {
+            provider: self
+                .provider
+                .clone()
+                .map(|provider| provider as Arc<dyn gertie_core::Provider>),
+            tools: self.tools.clone(),
+            sandbox_bash: self.sandbox_bash,
+            max_tool_rounds: self.max_tool_rounds,
+            grace_rounds: self.grace_rounds,
+            verify: self.verify.clone(),
+            tool_guidance: self.tool_guidance,
+            memory: self.memory_store.clone().filter(|_| self.memory_enabled),
+        });
+    }
+
+    /// A settings save, applied at once: this folder's tools as
+    /// the config now builds them, and the settings this chat reads.
+    /// The running turn picks them up at its next round. The frozen
+    /// framing (memory index, repo map) stays for the session's cache,
+    /// except that turning memory off takes its index away.
+    pub fn apply_settings(
+        &mut self,
+        switched: crate::bootstrap::Switched,
+        settings: ChatSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.tools = switched.tools;
+        self.system_prompt = switched.system_prompt;
+        self.instructions = switched.instructions;
+        self.templates = switched.templates;
+        self.sandbox_bash = switched.sandbox_bash;
+        self.verify = switched.verify;
+        self.memory_store = switched.memory;
+        self.memory_extract_provider = switched.memory_extract_provider;
+        if settings.memory_enabled && !self.memory_enabled {
+            self.memory_index = switched.memory_index;
+        } else if !settings.memory_enabled {
+            self.memory_index = None;
+        }
+        self.memory_enabled = settings.memory_enabled;
+        self.max_tool_rounds = settings.max_tool_rounds;
+        self.grace_rounds = settings.grace_rounds;
+        self.tool_guidance = settings.tool_guidance;
+        self.workspace_state = settings.workspace_state;
+        self.compact_at = settings.compact_at;
+        self.repo_map_budget = settings.repo_map_budget;
+        self.settle_command = settings.settle_command;
+        self.default_mode = settings.default_mode;
+        self.publish_live();
+        // Turning the sandbox on can make Auto cover a card waiting now.
+        self.settle_cards_the_mode_covers(cx);
         cx.notify();
     }
 
@@ -2594,7 +2766,7 @@ impl ChatView {
             let stored_path = std::path::PathBuf::from(&stored);
             let moveable = !self.is_streaming() && self.branch_naming.is_none();
             if moveable {
-                match (self.switch)(&stored_path) {
+                match (self.switch)(&stored_path, &self.scopes()) {
                     Ok(switched) => {
                         self.apply_switch(switched, cx);
                         self.push_notice(
@@ -4521,7 +4693,7 @@ impl ChatView {
             let Some(root) = paths.first().cloned() else {
                 return;
             };
-            let switched = match this.update(cx, |this, _| (this.switch)(&root)) {
+            let switched = match this.update(cx, |this, _| (this.switch)(&root, &this.scopes())) {
                 Ok(Ok(switched)) => switched,
                 Ok(Err(error)) => {
                     let _ = this.update(cx, |this, cx| {
@@ -4739,6 +4911,7 @@ impl ChatView {
         // (the index above already does).
         self.verify = switched.verify;
         self.memory_store = switched.memory;
+        self.publish_live();
         for warning in switched.warnings {
             self.push_notice(warning, cx);
         }
@@ -6813,6 +6986,7 @@ impl ChatView {
     /// send (a running turn keeps the provider it started with).
     pub fn apply_provider(&mut self, update: Reloaded, cx: &mut Context<Self>) {
         self.provider = update.provider;
+        self.publish_live();
         self.endpoint_label = update.model_label;
         self.refresh_window(cx);
         self.templates = update.templates;
@@ -6892,6 +7066,7 @@ impl ChatView {
                     root: self.workspace_root.clone(),
                     session: self.session_id,
                     streaming: self.streaming,
+                    scopes: self.scopes(),
                 };
                 let routing = router(session_id, stored_root, origin, window, cx);
                 self.apply_routing(session_id, routing, window, cx);

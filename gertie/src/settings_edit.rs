@@ -5,10 +5,10 @@
 //!
 //! The file stays the single source of truth: Save runs the edits
 //! through `toml_edit`, which preserves the user's comments and any
-//! sections the panel doesn't own. Endpoint changes apply live (the
-//! workspace reloads the bootstrap and fans the new provider out to
-//! every open chat); MCP, sandbox, and agents are load-time setup and
-//! say "restart to apply" instead of pretending.
+//! sections the panel doesn't own. Every change applies live: the
+//! workspace reloads the bootstrap and rebuilds each open chat's tools
+//! and settings, a running turn taking them at its next round, and MCP
+//! servers reconnect in the background when they changed.
 
 mod nostr;
 use crate::config::{
@@ -1286,8 +1286,7 @@ impl SettingsPanelView {
         match edits.save(&path) {
             Ok(()) => {
                 self.status = Some((
-                    "Saved. Endpoints apply now; sandbox, memory, MCP servers and agents on restart."
-                        .into(),
+                    "Saved. Applies now, a running turn from its next step.".into(),
                     false,
                 ));
                 cx.emit(SettingsEvent::Saved);
@@ -1472,7 +1471,7 @@ fn mcp_row(index: usize, draft: &McpDraft, cx: &Context<SettingsPanelView>) -> i
         (None, None) => String::new(),
     };
     listed_row(format!("mcp-{index}"), cx)
-        .tooltip(|window, cx| Tooltip::new("Edit, restart to apply").build(window, cx))
+        .tooltip(|window, cx| Tooltip::new("Edit").build(window, cx))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.open_mcp_form(Some(index), window, cx);
         }))

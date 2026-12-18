@@ -33,9 +33,9 @@ pub use agent::{
     sanitize_untrusted, scout_note, uncontracted_agent_types, worker_registry,
 };
 pub use agent_loop::{
-    DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LoopEvent, PermissionDecision, SharedHistory,
-    ToolRegistry, TurnSpec, WorkspaceStateSource, close_unanswered_calls, run_turn,
-    target_fingerprint, workspace_state_block,
+    DEFAULT_GRACE_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS, LiveSettings, LiveState, LoopEvent,
+    PermissionDecision, SharedHistory, ToolRegistry, TurnSpec, WorkspaceStateSource,
+    close_unanswered_calls, mode_allows, run_turn, target_fingerprint, workspace_state_block,
 };
 pub use directory_instructions::INSTRUCTIONS_CAP;
 pub use memory::{

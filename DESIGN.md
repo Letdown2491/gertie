@@ -130,9 +130,15 @@ The original "Deferred" row, every item shipped or decided:
   for zero capability the file doesn't already provide better).
   *Superseded:* TOML editing is in, the panel edits endpoints (with keys), the default
   endpoint, sandbox, MCP servers, and agent types, written through `toml_edit` so comments and
-  unknown keys survive the round trip (`ConfigEdits`). Endpoint changes apply live (the
-  bootstrap's live state reloads and every tab re-reads it); MCP, sandbox, and
-  already-built worker agents are load-time setup and honestly say "restart to apply".
+  unknown keys survive the round trip (`ConfigEdits`). *Superseded again:* every
+  setting applies live. A save reloads the bootstrap, rebuilds each open chat's tools for its
+  folder (sandbox, agents, search, memory tools) and hands it the new budgets, check, guidance
+  and default mode; a running turn rereads them at its next round through a shared
+  `LiveSettings`. Changed MCP servers reconnect off the UI thread and every chat takes their
+  tools when they are up. The permission mode is live too: each chat owns its `ModeScope`, the
+  loop rereads it before every call, workers inherit it call by call, and a looser mode settles
+  the approvals waiting now that it covers (`mode_allows`, the loop's own rule). Questions,
+  memory proposals and posts still wait for you.
   Changes save as they are made (no Save button): switches on click, the endpoint,
   server, and agent forms on their own Save or Add, removals at once, the turn budgets
   on Enter or leaving the field. Where a value comes from (your config or the project
@@ -236,9 +242,11 @@ directories beyond the optional `gertie.toml`.
   (exactly what the checkpoint hook snapshots runs unasked, reversible by construction;
   bash still asks), *auto* (edits as accept-edits, plus bash that runs inside the Landlock
   sandbox, with the sandbox off it asks like accept-edits, never pretending a kernel that
-  isn't enforcing is enforcing), *full_access* (nothing asks). The mode rides the `TurnSpec`,
-  fixed for the turn's life, a flip mid-turn applies next turn, and workers inherit it at
-  dispatch. Pre-approval converges on the same checkpoint-and-run path a human's approval
+  isn't enforcing is enforcing), *full_access* (nothing asks). The mode rides the `TurnSpec`
+  as the chat's own `ModeScope`, reread before every call, so a flip mid-turn applies to the
+  next call; workers read the same scope, and each chat has its own, so one chat's
+  workers never run in another's mode. Switching to a looser mode also approves the waiting
+  cards it covers. Pre-approval converges on the same checkpoint-and-run path a human's approval
   takes: the ledger is not optional. The tools' policy vet stays below every mode; persisted
   per session (`sessions.mode`), default from `[permissions] default_mode`.
 - Subagents **inherit** the leader's broker and can never escalate it: worker asks surface in

@@ -178,7 +178,7 @@ fn fixture_full(
                         resume: true,
                         branch_naming: naming,
                         live_elsewhere: guard.clone(),
-                        switch: Arc::new(move |root: &Path| {
+                        switch: Arc::new(move |root: &Path, _scopes| {
                             Ok(gertie::bootstrap::Switched {
                                 tools: merge_tools(extra_tools.clone(), root),
                                 system_prompt: None,
@@ -2023,6 +2023,87 @@ fn accept_edits_runs_the_checkpointed_edit_without_asking() {
     );
 }
 
+/// Real-time modes: a supervised turn waits on its first write; opening
+/// the chat up to accept edits runs that waiting write and the next one
+/// with no card, while the turn is still going.
+#[test]
+fn a_looser_mode_mid_turn_runs_the_waiting_write_and_the_next() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("edits.toml"),
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"write_file\"\n\
+         arguments = '{\"path\": \"one.txt\", \"content\": \"1\"}'\n\n\
+         [[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"write_file\"\n\
+         arguments = '{\"path\": \"two.txt\", \"content\": \"2\"}'\n\n\
+         [[steps]]\ntext = ''\n",
+    )
+    .expect("scenario file");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    let snapshots_dir = tempfile::tempdir().expect("snapshots dir");
+    let snapshots =
+        Arc::new(gertie_core::SnapshotStore::open(snapshots_dir.path()).expect("snapshot store"));
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "edits".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let workspace_path = workspace.path().to_path_buf();
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        Some(snapshots),
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios, workspace, snapshots_dir];
+
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+    pump(&mut fixture, 30);
+    let view = fixture.view.upgrade().expect("view alive");
+    let waiting = fixture
+        .cx
+        .update(|cx| view.read(cx).pending_card_index_for_test("write_file"));
+    assert!(waiting.is_some(), "supervised: the first write waits");
+    assert!(!workspace_path.join("one.txt").exists());
+
+    fixture.cx.update(|cx| {
+        view.update(cx, |chat, cx| {
+            chat.set_mode_for_test(gertie_core::PermissionMode::AcceptEdits, cx)
+        })
+    });
+    pump(&mut fixture, 30);
+    assert_eq!(
+        std::fs::read(workspace_path.join("one.txt")).expect("first write ran"),
+        b"1"
+    );
+    assert_eq!(
+        std::fs::read(workspace_path.join("two.txt")).expect("second write ran unasked"),
+        b"2"
+    );
+    let still = fixture
+        .cx
+        .update(|cx| view.read(cx).pending_card_index_for_test("write_file"));
+    assert!(still.is_none(), "no card left waiting");
+}
+
 #[test]
 fn the_sidebar_shows_only_real_conversations() {
     let mut fixture = fixture();
@@ -2150,7 +2231,7 @@ fn markdown_and_tool_rows_draw_clean() {
                         resume: true,
                         branch_naming: None,
                         live_elsewhere: guard.clone(),
-                        switch: Arc::new(|root: &Path| {
+                        switch: Arc::new(|root: &Path, _scopes| {
                             Ok(gertie::bootstrap::Switched {
                                 tools: gertie_tools::builtin_tools(root),
                                 system_prompt: None,
@@ -4324,7 +4405,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                         resume: true,
                         branch_naming: None,
                         live_elsewhere: guard.clone(),
-                        switch: Arc::new(|root: &Path| {
+                        switch: Arc::new(|root: &Path, _scopes| {
                             Ok(gertie::bootstrap::Switched {
                                 tools: gertie_tools::builtin_tools(root),
                                 system_prompt: None,
@@ -6617,7 +6698,8 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
     std::fs::write(&config_path, "").expect("empty config");
     let boot = Arc::new(gertie::bootstrap::Bootstrap::load(
         Some(&config_path),
-        false,
+        // In-memory sessions: tests running at once share no database.
+        true,
     ));
 
     // The roots must EXIST: workspace_for_root canonicalizes, and a
@@ -6701,6 +6783,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
                         root: boot.workspace_root.clone(),
                         session: None,
                         streaming: false,
+                        scopes: Default::default(),
                     },
                     window,
                     cx,
@@ -6748,6 +6831,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
                         root: Path::new("/tmp/routing-kuma").to_path_buf(),
                         session: Some(s_kuma),
                         streaming: true,
+                        scopes: Default::default(),
                     },
                     window,
                     cx,
@@ -6773,6 +6857,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
                         root: Path::new("/tmp/routing-gertie").to_path_buf(),
                         session: Some(s_gertie),
                         streaming: false,
+                        scopes: Default::default(),
                     },
                     window,
                     cx,
@@ -6818,7 +6903,8 @@ fn a_real_sidebar_click_loads_a_same_root_session() {
     std::fs::write(&config_path, "").expect("empty config");
     let boot = Arc::new(gertie::bootstrap::Bootstrap::load(
         Some(&config_path),
-        false,
+        // In-memory sessions: tests running at once share no database.
+        true,
     ));
 
     boot.store
@@ -8223,7 +8309,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                             resume: true,
                             branch_naming: None,
                             live_elsewhere: Arc::new(|_, _, _| Ok(())),
-                            switch: Arc::new(|root: &Path| {
+                            switch: Arc::new(|root: &Path, _scopes| {
                                 Ok(gertie::bootstrap::Switched {
                                     tools: gertie_tools::builtin_tools(root),
                                     system_prompt: None,
@@ -8837,6 +8923,81 @@ fn first_run_asks_for_a_key_only_where_one_is_needed() {
 /// on you posts one notification for its chat, a second card in the
 /// same wait posts none, and focus coming back withdraws it. (Nothing
 /// posting while focused is the rules' own test, in `notices`.)
+/// Each chat keeps its own mode (a worker of one chat never runs in
+/// another's), and a settings save reaches every open chat at once.
+#[test]
+fn chats_keep_their_own_modes_and_a_save_reaches_them_all() {
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(&config_path, "").expect("empty config");
+    let boot = Arc::new(gertie::bootstrap::Bootstrap::load(
+        Some(&config_path),
+        // In-memory sessions: tests running at once share no database.
+        true,
+    ));
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::Assets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gertie::chat::bind_chat_keys(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    let shell: std::sync::Mutex<Option<gpui_kit::Entity<gertie::tabs::WorkspaceView>>> =
+        std::sync::Mutex::new(None);
+    let window = cx
+        .open_window(size(px(1200.), px(800.)), |window, cx| {
+            let view = cx.new(|cx| gertie::tabs::WorkspaceView::new(boot.clone(), window, cx));
+            *shell.lock().unwrap() = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .expect("window");
+    let shell = shell.lock().unwrap().clone().expect("shell");
+    boot.workspace_for_root(&boot.workspace_root, &Default::default())
+        .map(|_| ())
+        .expect("the boot's folder builds a chat");
+    // One update: the shell lets an idle chat that is out of sight go
+    // once the frame settles, and this test needs both open.
+    cx.update_window(window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| shell.add_tab_for_test(window, cx));
+        let views = shell.read(cx).views_for_test();
+        assert_eq!(views.len(), 2);
+
+        // Full access in the second chat leaves the first supervised,
+        // in the very record its workers read.
+        views[1].update(cx, |chat, cx| {
+            chat.set_mode_for_test(gertie_core::PermissionMode::FullAccess, cx)
+        });
+        let modes: Vec<_> = views
+            .iter()
+            .map(|view| view.read(cx).scopes().mode.get())
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                gertie_core::PermissionMode::Supervised,
+                gertie_core::PermissionMode::FullAccess
+            ]
+        );
+
+        // A save: every chat reads the new default mode and round
+        // budget now, no restart.
+        std::fs::write(
+            &config_path,
+            "[turn]\nmax_tool_rounds = 7\n\n[permissions]\ndefault_mode = \"accept_edits\"\n",
+        )
+        .expect("saved config");
+        shell.update(cx, |shell, cx| shell.apply_saved_settings_for_test(cx));
+        for view in &views {
+            let (mode, _, rounds) = view.read(cx).settings_for_test();
+            assert_eq!(mode, gertie_core::PermissionMode::AcceptEdits);
+            assert_eq!(rounds, Some(7));
+        }
+    })
+    .expect("window");
+}
+
 #[test]
 fn a_card_waiting_while_unfocused_notifies_once_and_focus_withdraws_it() {
     use gertie::notices::{Desk, Notice};
@@ -8853,7 +9014,8 @@ fn a_card_waiting_while_unfocused_notifies_once_and_focus_withdraws_it() {
     std::fs::write(&config_path, "").expect("empty config");
     let boot = Arc::new(gertie::bootstrap::Bootstrap::load(
         Some(&config_path),
-        false,
+        // In-memory sessions: tests running at once share no database.
+        true,
     ));
     let root = tempfile::tempdir().expect("root");
     let session = boot.store.create_session("notice work").expect("session");

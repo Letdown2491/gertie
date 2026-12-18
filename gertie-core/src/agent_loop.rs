@@ -251,6 +251,14 @@ pub struct TurnSpec {
     /// config, mirrored here so the Auto mode never guesses about
     /// enforcement it can't see.
     pub sandbox_bash: bool,
+    /// The chat's mode as it is now: when set, every call's ask reads
+    /// it, so a change from the chip applies to the next call, not the
+    /// next turn. `permission_mode` is then only the starting value.
+    pub mode_live: Option<crate::ModeScope>,
+    /// The chat's settings as they are now (tools, sandbox, round
+    /// budgets, the check, guidance, memory): when set, read again at
+    /// every round, so a settings save reaches a running turn.
+    pub live: Option<LiveSettings>,
     /// Whose ask this loop's prompts are: the leader's surface as loop
     /// events, a worker's through the broker subscription.
     pub prompt_source: crate::PromptSource,
@@ -322,6 +330,77 @@ pub struct TurnSpec {
     pub workspace_state: Option<WorkspaceStateSource>,
 }
 
+/// A chat's settings as they are now, shared between the chat and its
+/// running turn: a settings save writes them, the loop reads them at
+/// every round.
+#[derive(Clone)]
+pub struct LiveSettings(Arc<std::sync::RwLock<LiveState>>);
+
+/// What [`LiveSettings`] holds.
+#[derive(Clone)]
+pub struct LiveState {
+    /// The model now: an endpoint switch reaches the next request.
+    /// None keeps the turn's own.
+    pub provider: Option<Arc<dyn crate::provider::Provider>>,
+    pub tools: ToolRegistry,
+    pub sandbox_bash: bool,
+    pub max_tool_rounds: Option<usize>,
+    pub grace_rounds: Option<usize>,
+    pub verify: Option<String>,
+    pub tool_guidance: crate::tool::ToolGuidance,
+    pub memory: Option<Arc<crate::MemoryStore>>,
+}
+
+impl LiveSettings {
+    pub fn new(state: LiveState) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(state)))
+    }
+
+    /// The settings now, a copy: cheap, every part is shared.
+    pub fn snapshot(&self) -> LiveState {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces the settings; a running turn picks them up at its next
+    /// round.
+    pub fn set(&self, state: LiveState) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+    }
+}
+
+/// Whether `mode` lets this call run with no card: the loop's own rule,
+/// shared so a mode switch can settle the cards it now covers. A tool
+/// that speaks for the user asks in every mode (#108); a write to a
+/// file that runs later asks short of full access (#146); the sandbox
+/// contains bash and nothing else, and a tool may vouch for one call of
+/// its own.
+pub fn mode_allows(
+    mode: PermissionMode,
+    tool: &dyn crate::Tool,
+    call: &ToolCall,
+    workspace_root: Option<&std::path::Path>,
+    sandbox_bash: bool,
+) -> bool {
+    if tool.always_asks() {
+        return false;
+    }
+    let target = checkpoint_path(&call.arguments, workspace_root);
+    let contained = (sandbox_bash && call.name == "bash")
+        || (!tool.third_party() && tool.contained(&call.arguments));
+    let runs_later = target
+        .as_deref()
+        .zip(workspace_root)
+        .is_some_and(|(target, root)| crate::permissions::runs_later(root, target));
+    (!runs_later || mode == PermissionMode::FullAccess)
+        && mode.auto_allows(target.is_some(), contained, tool.third_party())
+}
+
 /// Gathers the workspace state's body (branch, dirty files, the last
 /// check...), or None when there is nothing to say.
 pub type WorkspaceStateSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -362,6 +441,8 @@ impl TurnSpec {
             permission_broker: None,
             permission_mode: PermissionMode::Supervised,
             sandbox_bash: false,
+            mode_live: None,
+            live: None,
             prompt_source: crate::PromptSource::Leader,
             turn_token: None,
             system_prompt: None,
@@ -509,7 +590,7 @@ fn memory_use_of(call: &ToolCall) -> Option<crate::RecallSource> {
 
 pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     let TurnSpec {
-        provider,
+        mut provider,
         tools,
         history,
         user_message,
@@ -519,28 +600,31 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         workspace_root,
         context_window,
         permission_broker,
-        permission_mode,
-        sandbox_bash,
+        mut permission_mode,
+        mut sandbox_bash,
+        mode_live,
+        live,
         prompt_source,
         turn_token,
         system_prompt,
         instructions,
         memory_index,
         repo_map,
-        memory,
+        mut memory,
         steer,
         user_attachments,
         max_tool_rounds,
         grace_rounds,
         worker_progress,
-        verify,
-        tool_guidance,
+        mut verify,
+        mut tool_guidance,
         workspace_state,
     } = spec;
-    let max_tool_rounds = max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
-    let grace_rounds = grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
+    let mut tools = tools;
+    let mut max_tool_rounds = max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+    let mut grace_rounds = grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
     let mut steer = steer;
-    let specs = tool_specs(&tools, tool_guidance);
+    let mut specs = tool_specs(&tools, tool_guidance);
     Box::pin(async_stream::stream! {
         let _clock = TurnClock::start(prompt_source);
         // The recall log (#127): the frozen index is in front of the
@@ -647,7 +731,32 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             resumed = Some(resume_calls);
         }
 
-        for round in 1..=(max_tool_rounds + grace_rounds) {
+        let mut round = 0;
+        loop {
+            // Settings saved while the turn runs apply from this round.
+            if let Some(live) = &live {
+                let now = live.snapshot();
+                if let Some(now) = now.provider.clone() {
+                    provider = now;
+                }
+                if !Arc::ptr_eq(&now.tools, &tools) || now.tool_guidance != tool_guidance {
+                    specs = tool_specs(&now.tools, now.tool_guidance);
+                }
+                tools = now.tools;
+                tool_guidance = now.tool_guidance;
+                sandbox_bash = now.sandbox_bash;
+                max_tool_rounds = now.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+                grace_rounds = now.grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
+                verify = now.verify;
+                memory = now.memory;
+            }
+            if let Some(mode) = &mode_live {
+                permission_mode = mode.get();
+            }
+            round += 1;
+            if round > max_tool_rounds + grace_rounds {
+                break;
+            }
             // A resumed round (#58): its calls were chosen before the
             // app closed and are already in history, so the model is
             // not asked again; they run, then the turn goes on.
@@ -1044,7 +1153,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             // reads, or a reading worker, and nothing that owes a card.
             // A call the human must answer runs alone, as before, so a
             // card never waits behind work it might have stopped.
-            let runs_alongside = |call: &ToolCall| -> bool {
+            let runs_alongside = |call: &ToolCall, mode: PermissionMode| -> bool {
                 let Some(tool) = tools.get(&call.name) else {
                     return false;
                 };
@@ -1059,12 +1168,13 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                 // `pre_approved` below, for a call that checkpoints
                 // nothing.
                 !resumed_ids.contains(&call.id)
-                    && !tool.always_asks()
                     && checkpoint_path(&call.arguments, workspace_root.as_deref()).is_none()
-                    && permission_mode.auto_allows(
-                        false,
-                        !tool.third_party() && tool.contained(&call.arguments),
-                        tool.third_party(),
+                    && mode_allows(
+                        mode,
+                        tool.as_ref(),
+                        call,
+                        workspace_root.as_deref(),
+                        sandbox_bash,
                     )
             };
             let mut ran_ahead: std::collections::HashMap<
@@ -1074,13 +1184,18 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 
             for at in 0..calls.len() {
                 let call = calls[at].clone();
+                // The mode as it is now: a change from the chip applies
+                // to the next call.
+                if let Some(mode) = &mode_live {
+                    permission_mode = mode.get();
+                }
                 // The first of a run of calls that may share the wait
                 // starts them all; their results still land in the
                 // order the model asked, below.
-                if !ran_ahead.contains_key(&call.id) && runs_alongside(&call) {
+                if !ran_ahead.contains_key(&call.id) && runs_alongside(&call, permission_mode) {
                     let run: Vec<ToolCall> = calls[at..]
                         .iter()
-                        .take_while(|call| runs_alongside(call))
+                        .take_while(|call| runs_alongside(call, permission_mode))
                         .cloned()
                         .collect();
                     if run.len() > 1 {
@@ -1197,38 +1312,19 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 &call.arguments,
                                 workspace_root.as_deref(),
                             );
-                            // Containment is a fact about this
-                            // call, not the turn: the sandbox
-                            // contains bash, and nothing else. A
-                            // turn-wide flag here would wave a
-                            // gated fetch or an MCP tool through
-                            // every sandboxed auto turn. A tool
-                            // may vouch for one call of its own
-                            // (a screenshot of a workspace page).
-                            let contained = (sandbox_bash && call.name == "bash")
-                                || (!tool.third_party() && tool.contained(&call.arguments));
-                            // A resumed call asks whatever the mode: it
-                            // was waiting on a person when the app
-                            // closed, and reopening a chat is no yes.
-                            // A tool that speaks for the user (a post)
-                            // asks in every mode (#108).
-                            // A write to a file that runs later
-                            // (git hooks, AGENTS.md, .envrc) always
-                            // asks short of full access (#146).
-                            let runs_later = checkpoint_target
-                                .as_deref()
-                                .zip(workspace_root.as_deref())
-                                .is_some_and(|(target, root)| {
-                                    crate::permissions::runs_later(root, target)
-                                });
+                            // The mode's rule (`mode_allows`): what the
+                            // sandbox contains, what speaks for the user,
+                            // what runs later. A resumed call asks
+                            // whatever the mode: it was waiting on a
+                            // person when the app closed, and reopening
+                            // a chat is no yes.
                             let pre_approved = !resumed_ids.contains(&call.id)
-                                && !tool.always_asks()
-                                && (!runs_later
-                                    || permission_mode == PermissionMode::FullAccess)
-                                && permission_mode.auto_allows(
-                                    checkpoint_target.is_some(),
-                                    contained,
-                                    tool.third_party(),
+                                && mode_allows(
+                                    permission_mode,
+                                    tool.as_ref(),
+                                    &call,
+                                    workspace_root.as_deref(),
+                                    sandbox_bash,
                                 );
                             let decision = match (&permission_broker, pre_approved) {
                                 // The mode settled it before any ask.
@@ -2679,6 +2775,137 @@ mod tests {
                 "done later",
             ],
             "the write waits for the reads, and the read after it for the write"
+        );
+    }
+
+    /// Real-time modes: switching to full access while a turn runs
+    /// lets the next call through with no card; the turn need not end.
+    #[test]
+    fn a_mode_switch_mid_turn_reaches_the_next_call() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    call_event("w1", "write_file"),
+                    call_event("w2", "write_file"),
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let write: Arc<dyn Tool> = Arc::new(StubTool::new("write_file", true, "written"));
+        let (mut spec, broker) = turn(
+            provider,
+            registry(&[write]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        let mode = crate::ModeScope::new();
+        mode.set(PermissionMode::Supervised);
+        spec.mode_live = Some(mode.clone());
+        let asked = std::sync::Mutex::new(Vec::new());
+        drain(run_turn(spec), &broker, |call| {
+            asked.lock().unwrap().push(call.id.clone());
+            // The human answers the first card and, while at it, opens
+            // the chat up.
+            mode.set(PermissionMode::FullAccess);
+            PermissionDecision::Approve
+        });
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["w1"],
+            "the second call ran unasked"
+        );
+    }
+
+    /// A tool that swaps the chat's live settings when it runs: a
+    /// settings save landing mid-turn.
+    struct SettingsSave {
+        live: LiveSettings,
+        next: std::sync::Mutex<Option<LiveState>>,
+    }
+
+    impl Tool for SettingsSave {
+        fn name(&self) -> &'static str {
+            "save_settings"
+        }
+
+        fn description(&self) -> String {
+            "stub".into()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn run<'a>(
+            &'a self,
+            _arguments: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            if let Some(next) = self.next.lock().unwrap().take() {
+                self.live.set(next);
+            }
+            Box::pin(async { Ok("saved".to_string()) })
+        }
+    }
+
+    /// Real-time settings: a tool added by a save mid-turn is there for
+    /// the next round, its definition sent and its call run.
+    #[test]
+    fn a_settings_save_mid_turn_reaches_the_next_round() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![call_event("s1", "save_settings"), Event::Done],
+                vec![call_event("n1", "fresh_read"), Event::Done],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let fresh: Arc<dyn Tool> = Arc::new(StubTool::new("fresh_read", false, "fresh"));
+        let state = |tools: ToolRegistry| LiveState {
+            provider: None,
+            tools,
+            sandbox_bash: false,
+            max_tool_rounds: None,
+            grace_rounds: None,
+            verify: None,
+            tool_guidance: Default::default(),
+            memory: None,
+        };
+        let live = LiveSettings::new(state(registry(&[])));
+        let save = Arc::new(SettingsSave {
+            live: live.clone(),
+            next: std::sync::Mutex::new(None),
+        });
+        let as_tool: Arc<dyn Tool> = save.clone();
+        let before = registry(std::slice::from_ref(&as_tool));
+        live.set(state(before.clone()));
+        save.next
+            .lock()
+            .unwrap()
+            .replace(state(registry(&[as_tool, fresh])));
+        let (mut spec, broker) = turn(
+            provider.clone(),
+            before,
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        spec.live = Some(live);
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        assert_eq!(tool_result(&events, "fresh_read"), "fresh");
+        let seen = provider.seen.lock().unwrap();
+        let names = |at: usize| -> Vec<String> {
+            seen[at]
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect()
+        };
+        assert!(!names(0).contains(&"fresh_read".to_string()));
+        assert!(
+            names(1).contains(&"fresh_read".to_string()),
+            "{:?}",
+            names(1)
         );
     }
 

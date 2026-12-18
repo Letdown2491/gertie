@@ -2,9 +2,8 @@
 //! The config file stays the single source of truth: the panel edits
 //! it in place through `toml_edit` (comments and unknown keys
 //! preserved, see `config::ConfigEdits`), then the workspace reloads
-//! the bootstrap so endpoint changes apply to open chats. MCP and
-//! sandbox are load-time setup: the panel says "restart to apply"
-//! rather than pretending. The theme choice is UI state, not
+//! the bootstrap and every open chat takes the new config at once,
+//! a running turn at its next round. The theme choice is UI state, not
 //! configuration: it lives in its own file under the data dir, never
 //! in the user's config.toml.
 

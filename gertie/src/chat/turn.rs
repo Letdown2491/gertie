@@ -40,9 +40,11 @@ impl ChatView {
         // view's subscription filter (this view receives only its own
         // worker's asks).
         let turn_token = self.broker.next_turn_token();
-        // Worker dispatch reads the posture the same way: set once per
-        // turn, read at their spawn, never mutated mid-turn.
+        // The mode and settings as they are now: the turn reads both
+        // live, so the chip and a settings save reach it mid-turn.
         self.mode_scope.set(self.mode);
+        self.turn_root = Some(self.workspace_root.clone());
+        self.publish_live();
         // Steering: the channel lives exactly as long as the turn,
         // Enter while streaming lands here; at the turn's end the
         // sender drops and Enter queues instead.
@@ -67,6 +69,8 @@ impl ChatView {
             permission_broker: Some(self.broker.clone()),
             permission_mode: self.mode,
             sandbox_bash: self.sandbox_bash,
+            mode_live: Some(self.mode_scope.clone()),
+            live: Some(self.live.clone()),
             worker_progress: self.worker_progress.clone(),
             prompt_source: gertie_core::PromptSource::Leader,
             turn_token: Some(turn_token),

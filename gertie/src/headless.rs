@@ -199,6 +199,8 @@ pub(crate) fn drive_turn(
         permission_broker: Some(boot.broker.clone()),
         permission_mode: boot.default_mode,
         sandbox_bash: boot.sandbox_bash,
+        mode_live: None,
+        live: None,
         prompt_source: gertie_core::PromptSource::Leader,
         // One turn at a time, one subscriber: the asks route by the
         // EveryWorkerAsk filter below, no token needed.

@@ -163,9 +163,17 @@ fn live_elsewhere(cx: &Context<WorkspaceView>) -> crate::chat::LiveElsewhere {
 /// The switch every chat shares: a bootstrap question, asked by the
 /// footer's word, answered with a full re-root. The closure shape
 /// keeps the chat free of the bootstrap.
+/// The first chat's records: the boot built its own tools with them.
+fn boot_scopes(boot: &Bootstrap) -> crate::bootstrap::ChatScopes {
+    crate::bootstrap::ChatScopes {
+        session: boot.session_scope.clone(),
+        mode: boot.mode_scope.clone(),
+    }
+}
+
 fn switch_to_root(boot: &Arc<Bootstrap>) -> crate::chat::SwitchWorkspace {
     let boot = boot.clone();
-    Arc::new(move |root| boot.workspace_for_root(root))
+    Arc::new(move |root, scopes| boot.workspace_for_root(root, scopes))
 }
 
 impl WorkspaceView {
@@ -216,8 +224,9 @@ impl WorkspaceView {
                 // matches. A refusal (gone folder, bad overlay) falls
                 // through to the plain boot-rooted view.
                 trace_stage("workspace_for_root", &mut trace_start);
-                match boot.workspace_for_root(&root) {
+                match boot.workspace_for_root(&root, &boot_scopes(&boot)) {
                     Ok(switched) => this.make_view(
+                        boot_scopes(&boot),
                         switched.tools,
                         switched.system_prompt,
                         switched.instructions,
@@ -462,19 +471,73 @@ impl WorkspaceView {
     }
 
     fn reload_and_apply(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = self.boot.reload() {
-            // The written config doesn't parse, leave the live state
-            // alone and say so.
-            self.tell_active(format!("The saved config does not load: {error}"), cx);
-            return;
-        }
-        let update = self.boot.snapshot();
-        for tab in &self.tabs {
-            let update = update.clone();
-            tab.view
-                .update(cx, |chat, cx| chat.apply_provider(update, cx));
+        let servers_changed = match self.boot.reload() {
+            Ok(changed) => changed,
+            Err(error) => {
+                // The written config doesn't parse, leave the live state
+                // alone and say so.
+                self.tell_active(format!("The saved config does not load: {error}"), cx);
+                return;
+            }
+        };
+        self.apply_settings_to_chats(cx);
+        if servers_changed {
+            // MCP servers can take tens of seconds to start: they
+            // connect off the UI thread, and every chat takes their
+            // tools when they are up.
+            self.tell_active("Connecting the MCP servers...".to_string(), cx);
+            let boot = self.boot.clone();
+            cx.spawn(async move |this, cx| {
+                let warnings = cx
+                    .background_executor()
+                    .spawn(async move { boot.reconnect_mcp() })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_settings_to_chats(cx);
+                    let said = if warnings.is_empty() {
+                        "MCP servers connected.".to_string()
+                    } else {
+                        format!("MCP servers: {}", warnings.join("; "))
+                    };
+                    this.tell_active(said, cx);
+                });
+            })
+            .detach();
         }
         cx.notify();
+    }
+
+    /// Every open chat takes the config as it is now: the model,
+    /// its folder's tools rebuilt with its own records, and the settings
+    /// it reads. A running turn picks them up at its next round.
+    fn apply_settings_to_chats(&mut self, cx: &mut Context<Self>) {
+        let update = self.boot.snapshot();
+        for tab in &self.tabs {
+            let (root, scopes) = {
+                let view = tab.view.read(cx);
+                (view.workspace_root().to_path_buf(), view.scopes())
+            };
+            let switched = self.boot.workspace_for_root(&root, &scopes);
+            let settings = crate::chat::ChatSettings {
+                memory_enabled: self.boot.memory_enabled(),
+                max_tool_rounds: self.boot.max_tool_rounds(),
+                grace_rounds: self.boot.grace_rounds(),
+                tool_guidance: self.boot.tool_guidance(),
+                workspace_state: self.boot.workspace_state(),
+                compact_at: self.boot.live_config().resolve_compact_at(),
+                repo_map_budget: self.boot.repo_map_budget(),
+                settle_command: self.boot.settle_command(),
+                default_mode: self.boot.default_mode(),
+            };
+            let update = update.clone();
+            tab.view.update(cx, |chat, cx| {
+                chat.apply_provider(update, cx);
+                match switched {
+                    Ok(switched) => chat.apply_settings(switched, settings, cx),
+                    Err(error) => chat.warn(&format!("Settings not applied here: {error}"), cx),
+                }
+            });
+        }
     }
 
     /// The folder the first tab opens in: None keeps the boot's own
@@ -504,6 +567,7 @@ impl WorkspaceView {
     fn make_boot_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ChatView> {
         let boot = &self.boot;
         self.make_view(
+            boot_scopes(boot),
             boot.tools.clone(),
             boot.system_prompt.clone(),
             boot.instructions.clone(),
@@ -523,6 +587,8 @@ impl WorkspaceView {
     #[allow(clippy::too_many_arguments)]
     fn make_view(
         &self,
+        // The chat's own records, the ones its tools were built with.
+        scopes: crate::bootstrap::ChatScopes,
         tools: gertie_core::ToolRegistry,
         system_prompt: Option<String>,
         instructions: Option<String>,
@@ -568,10 +634,10 @@ impl WorkspaceView {
                     compact_at: self.boot.live_config().resolve_compact_at(),
                     repo_map_budget: self.boot.repo_map_budget(),
                     broker: self.boot.broker.clone(),
-                    session_scope: self.boot.session_scope.clone(),
-                    mode_scope: self.boot.mode_scope.clone(),
-                    sandbox_bash: self.boot.sandbox_bash,
-                    default_mode: self.boot.default_mode,
+                    session_scope: scopes.session,
+                    mode_scope: scopes.mode,
+                    sandbox_bash: self.boot.sandbox_on(),
+                    default_mode: self.boot.default_mode(),
                     settings_panel: panel,
                     resume: first,
                     branch_naming: naming,
@@ -617,21 +683,36 @@ impl WorkspaceView {
     /// A new view: a parallel chat in the shared workspace (New chat
     /// while a turn runs).
     fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Its own records and its own tools over them: the boot's
+        // registry belongs to the first chat.
+        let scopes = crate::bootstrap::ChatScopes::new();
+        let root = self.boot.workspace_root.clone();
+        let switched = match self.boot.workspace_for_root(&root, &scopes) {
+            Ok(switched) => switched,
+            Err(error) => {
+                self.tell_active(format!("No new chat: {error}"), cx);
+                return;
+            }
+        };
         let view = self.make_view(
-            self.boot.tools.clone(),
-            self.boot.system_prompt.clone(),
-            self.boot.instructions.clone(),
-            self.boot.memory_index.clone(),
+            scopes,
+            switched.tools,
+            switched.system_prompt,
+            switched.instructions,
+            switched.memory_index,
             self.boot.memory_enabled(),
-            self.boot.memory.clone(),
-            self.boot.memory_extract_provider(),
-            self.boot.workspace_root.clone(),
-            self.boot.verify_command(),
+            switched.memory,
+            switched.memory_extract_provider,
+            switched.workspace_root,
+            switched.verify,
             None,
             false,
             window,
             cx,
         );
+        for warning in &switched.warnings {
+            view.update(cx, |view, cx| view.warn(warning, cx));
+        }
         self.push_view(view, window, cx);
     }
 
@@ -658,15 +739,17 @@ impl WorkspaceView {
                 let _ = this.update_in(cx, |this, window, cx| {
                     // The same per-root build a workspace switch uses:
                     // one place decides what a root's registry holds.
+                    let scopes = crate::bootstrap::ChatScopes::new();
                     let switched = created.and_then(|root| {
                         this.boot
-                            .workspace_for_root(&root)
+                            .workspace_for_root(&root, &scopes)
                             .map(|switched| (root, switched))
                     });
                     match switched {
                         Ok((root, switched)) => {
                             let naming = crate::worktree::BranchNaming { root, prefix };
                             let view = this.make_view(
+                                scopes,
                                 switched.tools,
                                 switched.system_prompt,
                                 switched.instructions,
@@ -702,6 +785,22 @@ impl WorkspaceView {
 impl WorkspaceView {
     /// Tests: the active tab's chat handle, the tab count, and the
     /// active tab's root. The routing assertions read these.
+    /// A second chat in the shared workspace, as New chat opens one.
+    pub fn add_tab_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_tab(window, cx);
+    }
+
+    /// Every open chat, in tab order.
+    pub fn views_for_test(&self) -> Vec<Entity<ChatView>> {
+        self.tabs.iter().map(|tab| tab.view.clone()).collect()
+    }
+
+    /// A settings save landing, as the panel's Save does after writing
+    /// the config.
+    pub fn apply_saved_settings_for_test(&mut self, cx: &mut Context<Self>) {
+        self.reload_and_apply(cx);
+    }
+
     pub fn tab_probe(&self, cx: &gpui_kit::App) -> (usize, Entity<ChatView>, std::path::PathBuf) {
         (
             self.tabs.len(),
@@ -797,7 +896,7 @@ impl WorkspaceView {
         // adoption is the clicked view's work: the Switched rides back
         // to it.
         if !origin.streaming {
-            return match self.boot.workspace_for_root(&session_root) {
+            return match self.boot.workspace_for_root(&session_root, &origin.scopes) {
                 Ok(switched) => crate::chat::SessionRouting::Adopt(switched),
                 Err(error) => crate::chat::SessionRouting::Refused(format!(
                     "This conversation started in a folder that refuses the switch ({error})."
@@ -805,7 +904,8 @@ impl WorkspaceView {
             };
         }
         // Rule 4: open a new view at the session's root and load there.
-        let switched = match self.boot.workspace_for_root(&session_root) {
+        let scopes = crate::bootstrap::ChatScopes::new();
+        let switched = match self.boot.workspace_for_root(&session_root, &scopes) {
             Ok(switched) => switched,
             Err(error) => {
                 // The refusal rides back to the clicked view, which
@@ -816,6 +916,7 @@ impl WorkspaceView {
             }
         };
         let view = self.make_view(
+            scopes,
             switched.tools.clone(),
             switched.system_prompt.clone(),
             switched.instructions.clone(),

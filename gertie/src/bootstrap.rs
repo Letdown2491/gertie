@@ -34,6 +34,23 @@ pub struct Reloaded {
     pub settings: Arc<crate::settings::SettingsSummary>,
 }
 
+/// One chat's own records, read by the tools built for it: which
+/// session it has open (worker lineage, `read_session`) and its mode as
+/// it is now (workers inherit it, call by call). Each chat has its own:
+/// shared, a second chat's turn overwrote the first's, and a worker of a
+/// supervised chat could run in another chat's full access.
+#[derive(Clone, Default)]
+pub struct ChatScopes {
+    pub session: gertie_core::SessionScope,
+    pub mode: gertie_core::ModeScope,
+}
+
+impl ChatScopes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 pub struct Bootstrap {
     pub config: crate::config::Config,
     /// The `--config` override, if any, reload reads the same file
@@ -52,6 +69,14 @@ pub struct Bootstrap {
     /// settings), swapped after a settings save.
     pub(crate) reloaded: std::sync::RwLock<Reloaded>,
     pub tools: gertie_core::ToolRegistry,
+    /// The tools every chat's registry carries whatever its folder
+    /// (web search, history, MCP servers, nostr...), as of the last
+    /// settings save: a reload replaces what the config changed.
+    pub(crate) shared:
+        std::sync::RwLock<std::collections::HashMap<String, Arc<dyn gertie_core::Tool>>>,
+    /// The MCP tools among `shared`, and the servers they came from,
+    /// so a save that changes the servers can swap them.
+    pub(crate) mcp: std::sync::RwLock<(Vec<crate::config::McpServerConfig>, Vec<String>)>,
     pub broker: Arc<gertie_core::PermissionBroker>,
     /// The front's current session, subagent dispatch reads it to link
     /// worker runs to the chat that dispatched them.
@@ -92,10 +117,6 @@ pub struct Bootstrap {
     /// The global memory tier every root's store shares (the boot's
     /// override in evals, else the user's).
     pub(crate) memory_global: PathBuf,
-    /// Tool names that don't capture the workspace root (web, history,
-    /// MCP, skills), a re-rooted registry carries these over as-is
-    /// instead of rebuilding or reconnecting them.
-    pub(crate) root_independent: Vec<String>,
     /// Discovered prompt templates, `/name` expansion in the
     /// composer. Load-time setup; reload carries the same set.
     pub templates: Vec<gertie_tools::templates::Template>,
@@ -225,6 +246,18 @@ impl Bootstrap {
     /// default off. Read per use (config can reload).
     /// The turn's round budgets, resolved from config (None = the
     /// loop's built-in defaults).
+    /// Whether bash runs in the sandbox, as the config says now.
+    pub fn sandbox_on(&self) -> bool {
+        self.live_config().sandbox_on(self.overlay.as_ref())
+    }
+
+    /// The mode new chats open in, as the config says now.
+    pub fn default_mode(&self) -> gertie_core::PermissionMode {
+        self.live_config()
+            .resolve_default_mode(self.overlay.as_ref())
+            .value
+    }
+
     pub fn max_tool_rounds(&self) -> Option<usize> {
         self.live_config().resolve_max_tool_rounds()
     }
@@ -306,7 +339,10 @@ impl Bootstrap {
     /// save calls to make endpoint changes apply to open chats without
     /// a restart. MCP servers, sandbox, and existing worker agents are
     /// load-time setup; the label keeps saying what's live.
-    pub fn reload(&self) -> Result<(), String> {
+    /// True when the save changed the MCP servers: the caller then
+    /// reconnects them ([`Self::reconnect_mcp`]) off the UI thread,
+    /// since a server can take tens of seconds to start.
+    pub fn reload(&self) -> Result<bool, String> {
         let config = match &self.config_path {
             Some(path) => crate::config::Config::load_from(path)?,
             None => crate::config::Config::load()?,
@@ -344,7 +380,52 @@ impl Bootstrap {
             templates: self.templates.clone(),
             settings: Arc::new(settings),
         };
-        Ok(())
+        // The shared tools the config decides: the search backend now;
+        // the MCP servers when they changed, by the caller.
+        let config = self.live_config();
+        let search = match &config.search {
+            Some(search) => search
+                .to_backend()
+                .unwrap_or_else(|_| gertie_tools::web::WebSearch::unconfigured()),
+            None => gertie_tools::web::WebSearch::unconfigured(),
+        };
+        self.shared
+            .write()
+            .unwrap()
+            .insert("web_search".into(), Arc::new(search));
+        let servers_now = format!("{:?}", config.mcp_servers);
+        let servers_before = format!("{:?}", self.mcp.read().unwrap().0);
+        Ok(servers_now != servers_before)
+    }
+
+    /// Connects the MCP servers the config names now and swaps their
+    /// tools in for the old ones. Blocking: run it off the UI thread,
+    /// then rebuild the chats' registries. Returns what failed.
+    pub fn reconnect_mcp(&self) -> Vec<String> {
+        let servers = self.live_config().mcp_servers.clone();
+        let results = connect_mcp_servers(&servers);
+        let mut warnings = Vec::new();
+        let mut added: Vec<(String, Arc<dyn gertie_core::Tool>)> = Vec::new();
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Some(Ok(tools)) => {
+                    for tool in tools {
+                        added.push((tool.name().to_string(), Arc::new(tool)));
+                    }
+                }
+                Some(Err(error)) => warnings.push(error),
+                None => warnings.push(format!("mcp {}: no answer", servers[index].name)),
+            }
+        }
+        let mut mcp = self.mcp.write().unwrap();
+        let mut shared = self.shared.write().unwrap();
+        for name in &mcp.1 {
+            shared.remove(name);
+        }
+        mcp.1 = added.iter().map(|(name, _)| name.clone()).collect();
+        mcp.0 = servers;
+        shared.extend(added);
+        warnings
     }
     /// Builds everything both fronts share. Never exits on its own
     /// except for the one non-negotiable (no session store): callers
@@ -666,6 +747,7 @@ impl Bootstrap {
         // MCP servers connect at startup; a server that won't start is a
         // status-line warning, never a failed launch, gertie's local
         // tools carry the session alone if needed.
+        let mut mcp_tool_names: Vec<String> = Vec::new();
         if !config.mcp_servers.is_empty() {
             // MCP servers connect in parallel: startup costs the
             // slowest server's own connect time, not the sum. npm-based
@@ -675,57 +757,7 @@ impl Bootstrap {
             // through a channel and apply in config order, so the
             // status label reads the same as a serial connect.
             let servers = &config.mcp_servers;
-            let mut results: Vec<Option<Result<Vec<gertie_tools::mcp::McpTool>, String>>> =
-                (0..servers.len()).map(|_| None).collect();
-            {
-                let (tx, rx) = channel();
-                for (index, server) in servers.iter().enumerate() {
-                    let name = server.name.clone();
-                    let url = server.url.clone();
-                    let command = server.command.clone();
-                    let args = server.args.clone();
-                    let timeout = server.timeout();
-                    let env: Vec<(String, String)> = server
-                        .env
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect();
-                    let tx = tx.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name(format!("mcp-{name}-connect"))
-                        .spawn(move || {
-                            // The error text is label-ready: connect
-                            // failures already name the server; the
-                            // others are given its name here.
-                            let connected = match (&url, &command) {
-                                (Some(url), _) => {
-                                    gertie_tools::mcp::McpClient::connect_url(&name, url, timeout)
-                                }
-                                (None, Some(command)) => gertie_tools::mcp::McpClient::connect(
-                                    &name, command, &args, &env, timeout,
-                                ),
-                                (None, None) => {
-                                    Err(format!("mcp {name}: needs a url or a command"))
-                                }
-                            };
-                            let result = match connected {
-                                Ok(client) => match Arc::new(client).list_tools() {
-                                    Ok(mcp_tools) => Ok(mcp_tools),
-                                    Err(error) => Err(format!("mcp {name}: {error}")),
-                                },
-                                Err(error) => Err(error),
-                            };
-                            let _ = tx.send((index, result));
-                        });
-                    if let Err(error) = spawned {
-                        results[index] = Some(Err(format!("mcp {}: {error}", server.name)));
-                    }
-                }
-                drop(tx); // the iteration ends when every thread has answered
-                for (index, result) in rx {
-                    results[index] = Some(result);
-                }
-            }
+            let results = connect_mcp_servers(servers);
             let map = Arc::get_mut(&mut tools).expect("registry not yet shared");
             for (index, result) in results.into_iter().enumerate() {
                 let server = &servers[index];
@@ -733,6 +765,7 @@ impl Bootstrap {
                     Ok(mcp_tools) => {
                         let count = mcp_tools.len();
                         for tool in mcp_tools {
+                            mcp_tool_names.push(tool.name().to_string());
                             root_independent.push(tool.name().to_string());
                             map.insert(tool.name().to_string(), Arc::new(tool));
                         }
@@ -839,6 +872,21 @@ impl Bootstrap {
         let mut settings = crate::settings::SettingsSummary::from_config(&config);
         settings.skills = skills.len();
         let live_config = Arc::new(config.clone());
+        // What every chat carries: the root-independent tools, minus
+        // the one that reads a chat's own session (each chat builds
+        // its own).
+        let shared: std::collections::HashMap<String, Arc<dyn gertie_core::Tool>> =
+            root_independent
+                .iter()
+                .filter(|name| name.as_str() != "read_session")
+                .filter_map(|name| tools.get(name).map(|tool| (name.clone(), tool.clone())))
+                .collect();
+        let mcp_names: Vec<String> = shared
+            .keys()
+            .filter(|name| mcp_tool_names.contains(*name))
+            .cloned()
+            .collect();
+        let mcp_servers = config.mcp_servers.clone();
 
         let boot = Self {
             config,
@@ -858,6 +906,8 @@ impl Bootstrap {
                 settings: Arc::new(settings),
             }),
             tools,
+            shared: std::sync::RwLock::new(shared),
+            mcp: std::sync::RwLock::new((mcp_servers, mcp_names)),
             broker,
             session_scope,
             mode_scope,
@@ -873,7 +923,6 @@ impl Bootstrap {
             memory_extract_provider,
             workspace_root,
             memory_global,
-            root_independent,
         };
         mark("memory-index+tools");
         boot
@@ -881,7 +930,7 @@ impl Bootstrap {
     /// Everything a chat needs to move itself to another workspace:
     /// the re-rooted registry, the prompt that names it, and the
     /// per-root config answers. Built by [`Bootstrap::workspace_for_root`].
-    pub fn workspace_for_root(&self, root: &Path) -> Result<Switched, String> {
+    pub fn workspace_for_root(&self, root: &Path, scopes: &ChatScopes) -> Result<Switched, String> {
         let root = root
             .canonicalize()
             .map_err(|error| format!("{}: {error}", root.display()))?;
@@ -898,11 +947,17 @@ impl Bootstrap {
         without_repo_map(&mut tools, &self.live_config());
         {
             let map = Arc::get_mut(&mut tools).expect("registry not yet shared");
-            for name in &self.root_independent {
-                if let Some(tool) = self.tools.get(name) {
-                    map.insert(name.clone(), tool.clone());
-                }
+            for (name, tool) in self.shared.read().unwrap().iter() {
+                map.insert(name.clone(), tool.clone());
             }
+            // This chat's own window back into its record.
+            map.insert(
+                "read_session".into(),
+                Arc::new(gertie_tools::web::ReadSession::new(
+                    self.store.clone(),
+                    scopes.session.clone(),
+                )),
+            );
         }
         // Memory's project tier follows the (possibly new) root; the
         // global tier and the sidecar are the boot's shared state.
@@ -954,7 +1009,7 @@ impl Bootstrap {
         // worktree tab's do, a worker dispatched from this chat
         // works in the tree the chat works in.
         if let (Some(endpoint), Some(leader_provider)) = (self.agent_endpoint(), self.provider()) {
-            let (types, type_warnings) = agent_types(&self.config, &endpoint);
+            let (types, type_warnings) = agent_types(&config, &endpoint);
             warnings.extend(type_warnings);
             let mut additions: Vec<(String, Arc<dyn gertie_core::Tool>)> = Vec::new();
             for target in &types {
@@ -975,8 +1030,8 @@ impl Bootstrap {
                     context_window,
                     root.clone(),
                     Some(self.store.clone()),
-                    self.session_scope.clone(),
-                    self.mode_scope.clone(),
+                    scopes.session.clone(),
+                    scopes.mode.clone(),
                     sandbox_bash,
                 )
                 .with_memory(config.memory_enabled().then(|| Arc::clone(&memory)))
@@ -1012,6 +1067,65 @@ impl Bootstrap {
             warnings,
         })
     }
+}
+
+/// Connects every configured MCP server in parallel: the wait is the
+/// slowest server's own connect time, not the sum (npm-based servers
+/// take tens of seconds to boot). Each thread owns its server's config;
+/// answers come back in config order. The error text is label-ready.
+fn connect_mcp_servers(
+    servers: &[crate::config::McpServerConfig],
+) -> Vec<Option<Result<Vec<gertie_tools::mcp::McpTool>, String>>> {
+    let mut results: Vec<Option<Result<Vec<gertie_tools::mcp::McpTool>, String>>> =
+        (0..servers.len()).map(|_| None).collect();
+    {
+        let (tx, rx) = channel();
+        for (index, server) in servers.iter().enumerate() {
+            let name = server.name.clone();
+            let url = server.url.clone();
+            let command = server.command.clone();
+            let args = server.args.clone();
+            let timeout = server.timeout();
+            let env: Vec<(String, String)> = server
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let tx = tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("mcp-{name}-connect"))
+                .spawn(move || {
+                    // The error text is label-ready: connect
+                    // failures already name the server; the
+                    // others are given its name here.
+                    let connected = match (&url, &command) {
+                        (Some(url), _) => {
+                            gertie_tools::mcp::McpClient::connect_url(&name, url, timeout)
+                        }
+                        (None, Some(command)) => gertie_tools::mcp::McpClient::connect(
+                            &name, command, &args, &env, timeout,
+                        ),
+                        (None, None) => Err(format!("mcp {name}: needs a url or a command")),
+                    };
+                    let result = match connected {
+                        Ok(client) => match Arc::new(client).list_tools() {
+                            Ok(mcp_tools) => Ok(mcp_tools),
+                            Err(error) => Err(format!("mcp {name}: {error}")),
+                        },
+                        Err(error) => Err(error),
+                    };
+                    let _ = tx.send((index, result));
+                });
+            if let Err(error) = spawned {
+                results[index] = Some(Err(format!("mcp {}: {error}", server.name)));
+            }
+        }
+        drop(tx); // the iteration ends when every thread has answered
+        for (index, result) in rx {
+            results[index] = Some(result);
+        }
+    }
+    results
 }
 
 /// One tier pair's store: the project tier under `root`, the shared

@@ -801,6 +801,9 @@ impl AgentTool {
                 // The worker runs under the posture its leader's turn
                 // was built with, read once at dispatch, never again.
                 permission_mode: self.mode_scope.get(),
+                // The leader's chip reaches the worker's next call too.
+                mode_live: Some(self.mode_scope.clone()),
+                live: None,
                 sandbox_bash: self.sandbox_bash,
                 prompt_source: PromptSource::Worker,
                 // The worker's asks route to the surface whose turn
