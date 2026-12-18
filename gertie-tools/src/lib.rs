@@ -207,17 +207,38 @@ fn blocking<F>(run: F) -> Pin<Box<dyn Future<Output = ToolResult> + Send>>
 where
     F: FnOnce() -> ToolResult + Send + 'static,
 {
-    Box::pin(async move {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(run());
-        });
-        match receiver.await {
-            Ok(result) => result,
-            // The sender only disappears if the thread panicked.
-            Err(_) => Err("tool thread panicked".into()),
-        }
-    })
+    Box::pin(async move { off_thread(run).await.unwrap_or_else(Err) })
+}
+
+/// Runs `run` on a thread of its own and waits for it without blocking
+/// the runtime. The error is the message for a thread that panicked
+/// (the only way the answer goes missing).
+pub(crate) async fn off_thread<T, F>(run: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run());
+    });
+    receiver
+        .await
+        .map_err(|_| "tool thread panicked".to_string())
+}
+
+/// A number no earlier call in this process returned, for naming a
+/// file or folder of the moment: the clock's nanoseconds, nudged past
+/// the last one when the clock hasn't moved.
+pub fn unique_stamp() -> u128 {
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *last = now.max(*last + 1);
+    *last
 }
 
 /// `blocking` for a tool that can stop early: the closure gets a flag
@@ -769,14 +790,12 @@ impl Tool for ReadFile {
             });
         };
         Box::pin(async move {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = sender.send(read_image(&path, &label));
-            });
-            match receiver.await {
-                Ok(Ok((text, image))) => (Ok(text), vec![image]),
-                Ok(Err(error)) => (Err(error), Vec::new()),
-                Err(_) => (Err("tool thread panicked".into()), Vec::new()),
+            match off_thread(move || read_image(&path, &label))
+                .await
+                .and_then(|read| read)
+            {
+                Ok((text, image)) => (Ok(text), vec![image]),
+                Err(error) => (Err(error), Vec::new()),
             }
         })
     }

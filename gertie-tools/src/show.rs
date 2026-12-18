@@ -1,7 +1,8 @@
 //! `show`: puts a picture in front of the user, in the conversation.
 //! The model made a chart, a diagram or a mockup and wants it seen:
-//! the call names the file, the chat draws it inline. The picture is
-//! not sent back to the model (it made the file; `read_file` hands it a
+//! the call names the file, the chat draws it inline. An SVG or a
+//! page also comes back to the model as a picture, so it can check its
+//! drawing; a raster picture is only named (`read_file` hands it the
 //! picture when it needs to look).
 
 use crate::{blocking, parse, resolve};
@@ -11,16 +12,20 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-/// What the chat can draw: the raster formats and SVG.
-pub fn is_showable(path: &Path) -> bool {
+/// Whether the path ends in one of `extensions` (lowercase), in any case.
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
-            )
+            extensions
+                .iter()
+                .any(|wanted| extension.eq_ignore_ascii_case(wanted))
         })
+}
+
+/// What the chat can draw: the raster formats and SVG.
+pub fn is_showable(path: &Path) -> bool {
+    has_extension(path, &["png", "jpg", "jpeg", "gif", "webp", "svg"])
 }
 
 /// A picture's size in pixels from its header, without decoding it:
@@ -35,9 +40,7 @@ pub fn image_size(path: &Path) -> Option<(u32, u32)> {
 /// An HTML page: shown as a mockup, rendered at desktop and phone
 /// width.
 pub fn is_page(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "html" | "htm"))
+    has_extension(path, &["html", "htm"])
 }
 
 /// The result's first words: the chat reads the path after them, to
@@ -122,8 +125,9 @@ impl Tool for Show {
         })
     }
 
-    /// A page renders as a mockup, and the model gets the renders to
-    /// check its work; a picture is only named (the model made it).
+    /// An SVG comes back to the model rasterized and a page as its
+    /// mockup renders, so it can check its work; a raster picture is
+    /// only named.
     fn run_with_images<'a>(
         &'a self,
         call: &'a gertie_core::ToolCall,
@@ -136,11 +140,7 @@ impl Tool for Show {
             .filter(|path| path.is_file());
         if let Some(svg) = target.clone().filter(|path| is_svg(path)) {
             return Box::pin(async move {
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                std::thread::spawn(move || {
-                    let _ = sender.send(svg_for_model(&svg));
-                });
-                match receiver.await {
+                match crate::off_thread(move || svg_for_model(&svg)).await {
                     Ok(Ok((text, image))) => (Ok(text), vec![image]),
                     // A drawing that won't rasterize is still shown;
                     // the model hears why it can't see it.
@@ -150,7 +150,7 @@ impl Tool for Show {
                             .map(|text| format!("{text}\n({error})")),
                         Vec::new(),
                     ),
-                    Err(_) => (Err("tool thread panicked".into()), Vec::new()),
+                    Err(error) => (Err(error), Vec::new()),
                 }
             });
         }
@@ -164,31 +164,39 @@ impl Tool for Show {
             });
         };
         let root = self.root.clone();
-        let key = format!(
-            "show-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
-        );
+        let key = format!("show-{}", crate::unique_stamp());
         Box::pin(async move {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            std::thread::spawn(move || {
-                let _ = sender.send(render_page(&root, &page, &key));
-            });
-            match receiver.await {
-                Ok(Ok((text, images))) => (Ok(text), images),
-                Ok(Err(error)) => (Err(error), Vec::new()),
-                Err(_) => (Err("tool thread panicked".into()), Vec::new()),
+            match crate::off_thread(move || render_page(&root, &page, &key))
+                .await
+                .and_then(|rendered| rendered)
+            {
+                Ok((text, images)) => (Ok(text), images),
+                Err(error) => (Err(error), Vec::new()),
             }
         })
     }
 }
 
 fn is_svg(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+    has_extension(path, &["svg"])
+}
+
+/// The largest SVG rendered for the model: a drawing is kilobytes, and
+/// the whole file is read and parsed.
+const SVG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The system's fonts, loaded once: scanning them costs more than
+/// drawing a typical SVG.
+fn system_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    static FONTS: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut fonts = resvg::usvg::fontdb::Database::new();
+            fonts.load_system_fonts();
+            std::sync::Arc::new(fonts)
+        })
+        .clone()
 }
 
 /// The long edge an SVG renders at for the model: enough to judge a
@@ -197,16 +205,31 @@ const SVG_EDGE: f32 = 1024.;
 
 /// An SVG drawn to pixels: the PNG bytes, its long edge at
 /// [`SVG_EDGE`], on white (a transparent drawing on the model's dark or
-/// light default would read as nothing).
+/// light default would read as nothing). Only what the file itself
+/// holds is drawn: an `<image>` naming another file (usvg reads any
+/// path by default) draws nothing, so a planted SVG can't pull a
+/// private picture into what the model is sent. Embedded data URLs
+/// still draw.
 pub fn rasterize_svg(path: &Path) -> Result<Vec<u8>, String> {
     use resvg::{tiny_skia, usvg};
     let label = path.display();
+    let size = std::fs::metadata(path)
+        .map_err(|error| format!("{label}: {error}"))?
+        .len();
+    if size > SVG_MAX_BYTES {
+        return Err(format!(
+            "{label}: too large to render ({size} bytes, the limit is {SVG_MAX_BYTES})"
+        ));
+    }
     let data = std::fs::read(path).map_err(|error| format!("{label}: {error}"))?;
-    let mut options = usvg::Options {
-        resources_dir: path.parent().map(Path::to_path_buf),
+    let options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        fontdb: system_fonts(),
         ..usvg::Options::default()
     };
-    options.fontdb_mut().load_system_fonts();
     let tree = usvg::Tree::from_data(&data, &options)
         .map_err(|error| format!("{label}: not a drawing that renders ({error})"))?;
     let size = tree.size();
@@ -291,6 +314,35 @@ mod tests {
         assert_eq!(picture.dimensions(), (1024, 512));
         assert_eq!(picture.get_pixel(256, 256).0, [255, 0, 0]);
         assert_eq!(picture.get_pixel(900, 256).0, [255, 255, 255]);
+        // A file past the limit isn't read.
+        let big = root.path().join("big.svg");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(SVG_MAX_BYTES + 1)
+            .unwrap();
+        assert!(rasterize_svg(&big).unwrap_err().contains("too large"));
+        // A drawing that names another file draws nothing of it.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("private.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="blue"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("peek.svg"),
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{}"/></svg>"#,
+                outside.path().join("private.svg").display()
+            ),
+        )
+        .unwrap();
+        let peek = rasterize_svg(&root.path().join("peek.svg")).unwrap();
+        let peek = image::load_from_memory(&peek).unwrap().to_rgb8();
+        assert_eq!(
+            peek.get_pixel(512, 512).0,
+            [255, 255, 255],
+            "the outside file stays out"
+        );
         let call = gertie_core::ToolCall {
             id: "c".into(),
             name: "show".into(),

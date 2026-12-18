@@ -2205,6 +2205,42 @@ fn pictures_the_model_makes_show_in_the_chat_and_open_full_size() {
     );
     fixture.act(|window, cx| window.press("escape", cx));
     assert_eq!(viewer(&mut fixture), None);
+
+    // The pictures decode into the chat's own cache. One whose file
+    // changes (a script redrew the chart) is dropped, to decode again;
+    // reopening the conversation frees them all.
+    pump(&mut fixture, 20);
+    let decoded = |fixture: &mut Fixture| {
+        fixture
+            .cx
+            .update(|cx| view.read(cx).decoded_pictures_for_test(cx))
+    };
+    let before = decoded(&mut fixture);
+    assert!(before >= 2, "both pictures decoded ({before})");
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("chart.png"))
+        .expect("chart")
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .expect("touch");
+    let after = fixture.cx.update(|cx| {
+        view.update(cx, |chat, cx| {
+            chat.refresh_pictures_for_test(cx);
+            chat.decoded_pictures_for_test(cx)
+        })
+    });
+    assert_eq!(
+        after,
+        before - 1,
+        "the changed chart is dropped, the logo kept"
+    );
+    let reopened = fixture.cx.update(|cx| {
+        view.update(cx, |chat, cx| {
+            chat.reload_for_test(cx);
+            chat.decoded_pictures_for_test(cx)
+        })
+    });
+    assert_eq!(reopened, 0, "reopening frees every picture");
 }
 
 /// A page the model creates shows as a mockup: rendered in the

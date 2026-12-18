@@ -17,12 +17,102 @@
 
 use super::*;
 use gpui_kit::StyledImage as _;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The thumbnail's largest box: wide enough to read a screenshot's
 /// shape, short enough that a run of them doesn't bury the words.
 const THUMB_WIDTH: f32 = 420.;
 const THUMB_HEIGHT: f32 = 280.;
+
+/// The chat's decoded pictures. gpui's own cache keeps every picture
+/// for the life of the app, keyed by path: a drawing the model edits
+/// would keep its first version, and every mockup (8 to 10 MB decoded)
+/// would stay in memory. This one belongs to the chat: a picture whose
+/// file changed is dropped and decodes again, and switching
+/// conversation frees them all.
+pub(crate) struct ChatImages {
+    loaded: HashMap<gpui_kit::Resource, (gpui_kit::ImageCacheItem, Option<std::time::SystemTime>)>,
+}
+
+impl ChatImages {
+    pub(crate) fn new(cx: &mut App) -> Entity<Self> {
+        let images = cx.new(|_| Self {
+            loaded: HashMap::new(),
+        });
+        cx.observe_release(&images, |images, cx| {
+            for (item, _) in std::mem::take(&mut images.loaded).into_values() {
+                if let Some(Ok(image)) = item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        })
+        .detach();
+        images
+    }
+
+    /// Drops the pictures whose files changed since they decoded (or
+    /// are gone), and returns their paths. A drop waits for the
+    /// current update to end, so every window's atlas lets go of it.
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        self.loaded.retain(|resource, (item, modified)| {
+            let gpui_kit::Resource::Path(path) = resource else {
+                return true;
+            };
+            if file_modified(path) == *modified {
+                return true;
+            }
+            changed.push(path.to_path_buf());
+            if let Some(Ok(image)) = item.get() {
+                cx.defer(move |cx| cx.drop_image(image, None));
+            }
+            false
+        });
+        changed
+    }
+
+    /// Drops every picture.
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
+        for (item, _) in std::mem::take(&mut self.loaded).into_values() {
+            if let Some(Ok(image)) = item.get() {
+                cx.defer(move |cx| cx.drop_image(image, None));
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.loaded.len()
+    }
+}
+
+impl gpui_kit::ImageCache for ChatImages {
+    fn load(
+        &mut self,
+        resource: &gpui_kit::Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<std::sync::Arc<gpui_kit::RenderImage>, gpui_kit::ImageCacheError>> {
+        self.loaded
+            .entry(resource.clone())
+            .or_insert_with(|| {
+                let modified = match resource {
+                    gpui_kit::Resource::Path(path) => file_modified(path),
+                    _ => None,
+                };
+                (gpui_kit::ImageCacheItem::new(resource, cx), modified)
+            })
+            .0
+            .use_image(window)
+    }
+}
+
+/// When a file last changed, if it reads.
+fn file_modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+}
 
 /// Whose pictures: a tool call's, or a stored message's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -91,10 +181,24 @@ pub(crate) fn written_path(arguments: &str, root: &Path) -> Option<PathBuf> {
         .and_then(|args| args.get("path")?.as_str().map(|path| root.join(path)))
 }
 
-/// Where a written page's renders are kept: by session and row, so a
-/// reopened conversation finds them.
-pub(crate) fn render_key(session: Option<SessionId>, row: MessageId) -> Option<String> {
-    session.map(|session| format!("s{}-m{}", session.0, row.0))
+/// Where a written page's renders are kept: by session, row and call,
+/// so a reopened conversation finds them. The call's id is part of it
+/// because row and session ids come back after a rewind or a delete
+/// (the store reuses the highest), and a later write at a reused row
+/// must not find an older page's renders.
+pub(crate) fn render_key(
+    session: Option<SessionId>,
+    row: MessageId,
+    call_id: &str,
+) -> Option<String> {
+    // FNV-1a: stable across Rust releases, unlike the std hasher, so a
+    // conversation finds its renders after an upgrade.
+    let call = call_id
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    session.map(|session| format!("s{}-m{}-c{call:016x}", session.0, row.0))
 }
 
 /// The images a stored message carries: its `{{image:…}}` markers.
@@ -152,21 +256,32 @@ pub(crate) fn reply_images(text: &str, root: &Path) -> (String, Vec<PathBuf>) {
 }
 
 /// The file a link target names, when it is a local image that exists.
+/// A link's spaces may come escaped (`my%20chart.png`).
 fn local_image(target: &str, root: &Path) -> Option<PathBuf> {
     let target = target.trim_start_matches('<').trim_end_matches('>');
     // A title after the path (`path "title"`) is not part of it.
     let target = target.split(" \"").next().unwrap_or(target);
+    let path = local_path(target, root)?;
+    let path = if path.is_file() {
+        path
+    } else {
+        local_path(&gertie_tools::screenshot::percent_decode(target), root)?
+    };
+    (gertie_tools::show::is_showable(&path) && path.is_file()).then_some(path)
+}
+
+/// The local file a link or address names, under `root` when relative;
+/// None for a web address.
+fn local_path(target: &str, root: &Path) -> Option<PathBuf> {
     if target.contains("://") && !target.starts_with("file://") {
         return None;
     }
-    let target = target.strip_prefix("file://").unwrap_or(target);
-    let path = PathBuf::from(target);
-    let path = if path.is_absolute() {
-        path
+    let path = Path::new(target.strip_prefix("file://").unwrap_or(target));
+    Some(if path.is_absolute() {
+        path.to_path_buf()
     } else {
         root.join(path)
-    };
-    (gertie_tools::show::is_showable(&path) && path.is_file()).then_some(path)
+    })
 }
 
 /// What a screenshot pictures: the page it rendered (a workspace file,
@@ -181,15 +296,7 @@ pub(crate) fn screenshot_subject(name: &str, arguments: &str, root: &Path) -> Op
         .get("url")?
         .as_str()?
         .to_string();
-    if url.contains("://") && !url.starts_with("file://") {
-        return Some(PathBuf::from(url));
-    }
-    let path = PathBuf::from(url.strip_prefix("file://").unwrap_or(&url));
-    Some(if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    })
+    Some(local_path(&url, root).unwrap_or_else(|| PathBuf::from(url)))
 }
 
 /// One picture as a turn shows it: the file, and when newer pictures of
@@ -341,6 +448,22 @@ impl ChatView {
         self.note_media(MediaKey::Call(call_id.to_string()), media, page);
     }
 
+    /// After a step that may have changed files (any tool can: a write,
+    /// a script that redraws a chart): pictures whose files changed
+    /// decode again, at their new size.
+    pub(crate) fn refresh_pictures(&mut self, cx: &mut Context<Self>) {
+        let changed = self.images.update(cx, |images, cx| images.refresh(cx));
+        if changed.is_empty() {
+            return;
+        }
+        let mut sizes = self.media_sizes.borrow_mut();
+        for path in changed {
+            sizes.remove(&path);
+        }
+        drop(sizes);
+        cx.notify();
+    }
+
     /// Files `media` under `key`, each picture remembering the page it
     /// renders, if any.
     fn note_media(&mut self, key: MediaKey, media: Vec<PathBuf>, page: Option<PathBuf>) {
@@ -389,16 +512,8 @@ impl ChatView {
             return;
         }
         let key = row
-            .and_then(|row| render_key(self.session_id, row))
-            .unwrap_or_else(|| {
-                format!(
-                    "t{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_nanos())
-                        .unwrap_or_default()
-                )
-            });
+            .and_then(|row| render_key(self.session_id, row, call_id))
+            .unwrap_or_else(|| format!("t{}", gertie_tools::unique_stamp()));
         let root = self.workspace_root.clone();
         let call_id = call_id.to_string();
         let rendering = page.clone();
@@ -448,7 +563,11 @@ impl ChatView {
             match row.role {
                 Role::Tool => {
                     let saved: Vec<PathBuf> = row.images.iter().map(PathBuf::from).collect();
-                    let key = render_key(self.session_id, row.id);
+                    let key = render_key(
+                        self.session_id,
+                        row.id,
+                        row.tool_call_id.as_deref().unwrap_or_default(),
+                    );
                     self.note_tool_media(
                         row.tool_call_id.as_deref().unwrap_or_default(),
                         row.tool_name.as_deref().unwrap_or_default(),
@@ -482,14 +601,16 @@ impl ChatView {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let muted = cx.theme().muted_foreground;
-        let image = gpui_kit::img(path.to_path_buf()).with_fallback(move || {
-            div()
-                .p_3()
-                .text_size(px(12.))
-                .text_color(muted)
-                .child(format!("{name} (not found)"))
-                .into_any_element()
-        });
+        let image = gpui_kit::img(path.to_path_buf())
+            .image_cache(&self.images)
+            .with_fallback(move || {
+                div()
+                    .p_3()
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(format!("{name} (not found)"))
+                    .into_any_element()
+            });
         match self.media_size(path) {
             Some(size) => {
                 let (width, height) = fitted(size, max_width, max_height);
@@ -627,6 +748,18 @@ impl ChatView {
     }
 
     /// Which picture the viewer shows, for tests.
+    pub fn decoded_pictures_for_test(&self, cx: &App) -> usize {
+        self.images.read(cx).len()
+    }
+
+    pub fn refresh_pictures_for_test(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pictures(cx);
+    }
+
+    pub fn reload_for_test(&mut self, cx: &mut Context<Self>) {
+        self.reload_session(cx);
+    }
+
     pub fn viewer_for_test(&self) -> Option<PathBuf> {
         self.viewer.clone()
     }
@@ -811,6 +944,19 @@ mod tests {
         assert!(!clean.contains("chart.png"));
         assert!(clean.contains("![web](https://example.com/a.png)"));
         assert!(clean.contains("![gone](missing.png)"));
+        // A link's escaped spaces, and a file:// address.
+        std::fs::write(root.path().join("out/my chart.png"), b"png").unwrap();
+        let file_url = format!("file://{}", root.path().join("out/chart.png").display());
+        let text = format!("![a](out/my%20chart.png) ![b]({file_url})");
+        let (clean, images) = reply_images(&text, root.path());
+        assert_eq!(
+            images,
+            [
+                root.path().join("out/my chart.png"),
+                root.path().join("out/chart.png")
+            ]
+        );
+        assert_eq!(clean.trim(), "");
     }
 
     #[test]
@@ -883,6 +1029,25 @@ mod tests {
             screenshot_subject("read_file", r#"{"url": "x"}"#, root),
             None
         );
+    }
+
+    #[test]
+    fn a_render_key_tells_a_reused_row_apart() {
+        let session = Some(SessionId(72));
+        let key = |call: &str| render_key(session, MessageId(14593), call);
+        assert_eq!(
+            key("call_a"),
+            key("call_a"),
+            "the same call finds its renders"
+        );
+        assert_ne!(
+            key("call_a"),
+            key("call_b"),
+            "a reused row id with a new call does not"
+        );
+        assert_eq!(render_key(None, MessageId(1), "call_a"), None);
+        // Fixed across releases: renders cached today are found later.
+        assert_eq!(key("call_a").unwrap(), "s72-m14593-c970654995ec03239");
     }
 
     #[test]

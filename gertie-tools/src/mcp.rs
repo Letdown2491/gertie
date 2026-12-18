@@ -589,9 +589,16 @@ impl McpClient {
     }
 }
 impl Drop for McpClient {
+    /// Stops the server and reaps it: since settings apply at once, a
+    /// running app reconnects its servers on every MCP change, and an
+    /// unreaped server stays a zombie until Gertie exits.
     fn drop(&mut self) {
         if let Some(child) = &self.child {
-            let _ = child.lock().unwrap().kill();
+            let mut child = child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -804,6 +811,25 @@ mod tests {
             )
             .expect("handshake"),
         )
+    }
+
+    #[test]
+    fn a_dropped_client_stops_and_reaps_its_server() {
+        let client = connect_fake();
+        let pid = client
+            .child
+            .as_ref()
+            .map(|child| child.lock().unwrap().id())
+            .expect("a child");
+        let tools = client.list_tools().expect("tools/list");
+        drop(client);
+        // A tool still holds the client: the server keeps running.
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        drop(tools);
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the server is gone, not a zombie"
+        );
     }
 
     #[test]

@@ -726,6 +726,8 @@ pub struct ChatView {
     mode_scope: gertie_core::ModeScope,
     /// The pictures each turn shows (see `media`), by call or message.
     media: std::collections::HashMap<media::MediaKey, Vec<std::path::PathBuf>>,
+    /// The chat's decoded pictures (see [`media::ChatImages`]).
+    images: Entity<media::ChatImages>,
     /// Pictures' pixel sizes, read once from their headers.
     media_sizes:
         std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
@@ -1337,6 +1339,7 @@ impl ChatView {
         mode_scope.set(mode);
         let mut view = Self {
             media: Default::default(),
+            images: media::ChatImages::new(cx),
             media_sizes: Default::default(),
             media_pages: Default::default(),
             media_subjects: Default::default(),
@@ -2219,6 +2222,8 @@ impl ChatView {
         self.media.clear();
         self.media_pages.clear();
         self.media_subjects.clear();
+        self.media_sizes.borrow_mut().clear();
+        self.images.update(cx, |images, cx| images.clear(cx));
         self.viewer = None;
         self.note_rows_media(&rows);
         // The turn indexes name different turns now, no cached parse

@@ -726,6 +726,7 @@ impl ChatView {
         // What the conversation shows of it: those images, a `show`
         // call's file, an SVG it wrote.
         self.note_tool_media(call_id, name, arguments, result, &saved, None);
+        self.refresh_pictures(cx);
         let mut row = None;
         if let Some(session_id) = self.session_id
             && let Ok(db_id) = self.store.append_tool_result_with_images(

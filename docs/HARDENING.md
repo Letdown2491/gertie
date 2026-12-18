@@ -263,6 +263,21 @@ Checked and left as they are: automatic writes only touch current entries, never
 
 Still open from 2.1.0: the virtualized work log (#113), now planned for 2.3.
 
+## Code audit for 2.4.0 (2026-12-17)
+
+A read-through of everything since 2.3.1 (16 commits, about 11,000 lines) for correctness, security, performance, resource use, leaks and repetition, focused on what is new in kind: pictures and mockups in the chat, settings and modes that apply at once, desktop notifications, and parallel tool calls. Fixed in the audit itself:
+
+- `serde_json` 1.0.154, which reads every provider reply, tool call and MCP message, had three advisories, one of them a stack overflow on deeply nested input (RUSTSEC-2026-0650). Updated to 1.0.157, with the yanked `serde` and `pin-project-lite` releases. `cargo audit` now reports no vulnerabilities.
+- `show` rasterizes an SVG for the model, and the SVG library reads any file an `<image>` names by default, so a planted SVG could carry another drawing from anywhere on disk to the provider. Only what the file itself holds draws now. The SVG is also capped at 8 MB, and the system fonts load once instead of on every call.
+- An HTML page can embed any local file the browser can read (an image, a text file in a frame), and both a mockup and a screenshot of a workspace page go to the model. A Flatpak browser only sees the workspace, but a native one sees all of the home folder. Every request the page makes now passes a gate: a file inside the workspace (after symlinks) goes through, nothing else does, and the web only for screenshots. Tested live with a browser that can see the whole home folder.
+- A desktop notification's body is read as markup, and its words can come from the model (a file name, a command). It is escaped now.
+- Pictures were decoded into gpui's global cache, keyed by path and kept for the life of the app, so an SVG the model edited kept showing its first version, and every mockup (8 to 10 MB decoded) stayed in memory. Each chat now has its own cache: a picture whose file changed decodes again after the next tool result, and switching conversation frees them all.
+- Mockup renders were cached by session and row, which the store reuses after a rewind or a delete, so a later edit could show an older page's renders. The key now includes the tool call.
+- MCP servers were killed but never reaped when their client went away. Settings now reconnect servers on every MCP change, so each save left zombie processes until exit. They are reaped now.
+- The new picture code repeated five small helpers (running on a thread, unique names, file extensions, local link paths); each lives in one place now.
+
+Checked and left as they are: notification listener threads end when Gertie gets focus back, since every notification it posted is then withdrawn; the per-frame cost of choosing which pictures to draw is well under a millisecond on a long reply; parallel calls take the mode as it is when the batch starts, and the next call rereads it; sandboxed git reads only the user's own git config, and can't write it; a reply may show any local image to the user, which goes nowhere else. The config file stays private (0600). 18 `cargo audit` warnings remain, all unmaintained or unsound crates deep in the UI stack, unchanged in kind since 2.1.0.
+
 ## Taken over for 2.2.1 (2026-12-04)
 
 Four audit pull requests from an outside contributor, mptfire (#3, #4, #7, #13), had waited since before 2.0. They were rebuilt on the current code, with the changes their reviews asked for, and credited in each commit:

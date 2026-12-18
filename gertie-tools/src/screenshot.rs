@@ -147,11 +147,7 @@ impl Screenshot {
     async fn shoot(&self, arguments: &str) -> Shot {
         let root = self.root.clone();
         let arguments = arguments.to_string();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(capture(&root, &arguments));
-        });
-        receiver
+        crate::off_thread(move || capture(&root, &arguments))
             .await
             .unwrap_or_else(|_| Err("screenshot thread panicked".into()))
     }
@@ -282,6 +278,37 @@ fn page_url(root: &Path, url: &str) -> Result<(String, Option<PathBuf>), String>
     ))
 }
 
+/// Whether `url` is a file under `folder`, after symlinks: what an
+/// offline page may load. `folder` is canonical.
+fn file_under(url: &str, folder: &Path) -> bool {
+    let Some(path) = url.strip_prefix("file://") else {
+        return false;
+    };
+    let path = percent_decode(path.split(['?', '#']).next().unwrap_or(""));
+    std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(folder))
+}
+
+/// A URL path's percent escapes decoded; a broken escape stays as it is.
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let Some(byte) = text
+                .get(at + 1..at + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            at += 3;
+            continue;
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The path as a file URL's path component: percent-encoded per RFC
 /// 3986. Unreserved bytes and `/` pass (the separator keeps the path's
 /// structure); anything else, space and `#` and `?` and quotes and
@@ -395,6 +422,12 @@ fn capture_url(url: &str, folder: Option<&Path>, args: &ShotArgs, base: &Path) -
         command.insert(2, format!("--filesystem={}:ro", folder.display()));
     }
     let mut browser = Browser::start(&command)?;
+    // A workspace page may use the web, but no file outside the
+    // workspace: its screenshot goes to the model.
+    if let Some(folder) = folder {
+        browser.gate = folder.canonicalize().ok();
+        browser.web = true;
+    }
     let tiles = browser.render(url, width, height, scheme, args)?;
     browser.close();
 
@@ -491,6 +524,7 @@ pub fn render_mockup(root: &Path, page: &Path, key: &str) -> Result<Vec<PathBuf>
     }
     let dir = shots_dir()?;
     let mut browser = Browser::start(&command)?;
+    browser.gate = root.canonicalize().ok();
     let mut saved = Vec::new();
     for (view, viewport) in MOCKUP_VIEWS {
         let png = browser.render_whole(&url, viewport, viewport.height * 2)?;
@@ -535,6 +569,12 @@ struct Browser {
     /// any read blocked on its pipe.
     watchdog: Option<std::sync::mpsc::Sender<()>>,
     profile: Option<PathBuf>,
+    /// An offline page's workspace: every request the page makes is
+    /// paused, and only files under this folder go on (none, unset).
+    gate: Option<PathBuf>,
+    /// Whether the gate lets web requests through (a workspace page's
+    /// screenshot may use the web; a mockup may not).
+    web: bool,
 }
 
 impl Browser {
@@ -560,10 +600,7 @@ impl Browser {
             std::env::temp_dir().join(format!(
                 "gertie-browser-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_nanos())
-                    .unwrap_or_default()
+                crate::unique_stamp()
             ))
         });
         let mut process = Command::new(&command[0]);
@@ -648,11 +685,55 @@ impl Browser {
             events: Vec::new(),
             watchdog: Some(stop),
             profile,
+            gate: None,
+            web: false,
         })
     }
 
-    /// One message off the pipe.
+    /// One message off the pipe. A request the gate paused is answered
+    /// here, before anything else sees it.
     fn read_message(&mut self) -> Result<serde_json::Value, String> {
+        loop {
+            let message = self.read_raw()?;
+            if message["method"] != "Fetch.requestPaused" {
+                return Ok(message);
+            }
+            let params = &message["params"];
+            let url = params["request"]["url"].as_str().unwrap_or("");
+            let allowed = match url.strip_prefix("file://") {
+                Some(_) => self
+                    .gate
+                    .as_deref()
+                    .is_some_and(|folder| file_under(url, folder)),
+                None => self.web,
+            };
+            let (method, extra) = if allowed {
+                ("Fetch.continueRequest", serde_json::json!({}))
+            } else {
+                (
+                    "Fetch.failRequest",
+                    serde_json::json!({ "errorReason": "AccessDenied" }),
+                )
+            };
+            let mut answer = extra;
+            answer["requestId"] = params["requestId"].clone();
+            self.next_id += 1;
+            let mut command = serde_json::json!({
+                "id": self.next_id, "method": method, "params": answer,
+            });
+            if let Some(session) = message["sessionId"].as_str() {
+                command["sessionId"] = serde_json::json!(session);
+            }
+            let mut bytes = serde_json::to_vec(&command).map_err(|error| error.to_string())?;
+            bytes.push(0);
+            self.commands
+                .write_all(&bytes)
+                .map_err(|error| format!("screenshot: the browser pipe failed ({error})"))?;
+        }
+    }
+
+    /// One message off the pipe, as it came.
+    fn read_raw(&mut self) -> Result<serde_json::Value, String> {
         let mut buffer = Vec::new();
         let read = self
             .answers
@@ -857,7 +938,19 @@ impl Browser {
             .to_string();
         let session = session.as_str();
         self.call("Page.enable", serde_json::json!({}), Some(session))?;
+        if self.gate.is_some() {
+            // Every request pauses at the gate (`read_message`): files
+            // in the workspace go on, a file anywhere else never does,
+            // and the web only for a page that may use it. A page that
+            // names a file elsewhere draws without it.
+            self.call(
+                "Fetch.enable",
+                serde_json::json!({ "patterns": [{ "urlPattern": "*" }] }),
+                Some(session),
+            )?;
+        }
         if offline {
+            self.web = false;
             self.call("Network.enable", serde_json::json!({}), Some(session))?;
             self.call(
                 "Network.setBlockedURLs",
@@ -1292,6 +1385,102 @@ mod tests {
         for render in renders {
             let _ = std::fs::remove_file(render);
         }
+    }
+
+    /// Live: a mockup draws only from its own folder. A page that
+    /// embeds a file from elsewhere (an image, an iframe of a text
+    /// file) renders without it, whatever the browser could read. Run
+    /// by hand with a browser that can see all of HOME, e.g. a wrapper
+    /// running `flatpak run --filesystem=home org.chromium.Chromium`
+    /// as GERTIE_BROWSER.
+    #[test]
+    fn only_workspace_files_pass_the_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("my site")).unwrap();
+        std::fs::write(root.join("my site/a.css"), "").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.png"), "").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.png"), root.join("link.png"))
+            .unwrap();
+        let url = |path: &Path| format!("file://{}", file_url_path(path));
+        assert!(file_under(&url(&root.join("my site/a.css")), &root));
+        assert!(file_under(
+            &format!("{}?v=2", url(&root.join("my site/a.css"))),
+            &root
+        ));
+        assert!(!file_under(&url(&outside.path().join("secret.png")), &root));
+        assert!(
+            !file_under(&url(&root.join("link.png")), &root),
+            "a symlink out is out"
+        );
+        assert!(!file_under(
+            &url(&root.join("my site/../../etc/passwd")),
+            &root
+        ));
+        assert!(!file_under("https://example.com/a.css", &root));
+        assert!(!file_under("data:text/plain,hi", &root));
+        assert_eq!(percent_decode("my%20site/%E2%9C%93%zz"), "my site/✓%zz");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_mockup_draws_nothing_from_outside_its_folder() {
+        let home = std::env::var("HOME").unwrap();
+        let outside = tempfile::tempdir_in(&home).unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 255]))
+            .save(outside.path().join("private.png"))
+            .unwrap();
+        let workspace = tempfile::tempdir_in(&home).unwrap();
+        let private = outside.path().canonicalize().unwrap().join("private.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([255, 0, 0]))
+            .save(workspace.path().join("own.png"))
+            .unwrap();
+        std::fs::write(
+            workspace.path().join("mock.html"),
+            format!(
+                "<style>body{{margin:0;background:#fff}}img{{width:1280px;height:400px;\
+                 display:block}}</style><img src=\"own.png\"><img src=\"file://{}\">",
+                private.display()
+            ),
+        )
+        .unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let key = format!("test-outside-{}", std::process::id());
+        let renders = render_mockup(&root, &root.join("mock.html"), &key).unwrap();
+        let desktop = image::open(&renders[0]).unwrap().to_rgb8();
+        let own = desktop.get_pixel(640, 200).0;
+        let pixel = desktop.get_pixel(640, 600).0;
+        for render in renders {
+            let _ = std::fs::remove_file(render);
+        }
+        assert_eq!(own, [255, 0, 0], "the workspace's own picture draws");
+        assert_ne!(pixel, [0, 0, 255], "a file outside the workspace drew");
+        // The screenshot tool on the same page: the web allowed, the
+        // outside file still not.
+        let (text, _) = capture(
+            &root,
+            r#"{"url": "mock.html", "width": 1280, "height": 800}"#,
+        )
+        .unwrap();
+        let saved = text
+            .split("saved to ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches('.');
+        let shot = image::open(saved).unwrap().to_rgb8();
+        let (own, pixel) = (shot.get_pixel(640, 200).0, shot.get_pixel(640, 600).0);
+        let _ = std::fs::remove_file(saved);
+        assert_eq!(
+            own,
+            [255, 0, 0],
+            "the screenshot draws the workspace's picture"
+        );
+        assert_ne!(
+            pixel,
+            [0, 0, 255],
+            "the screenshot drew a file outside the workspace"
+        );
     }
 
     /// Live: renders a local page light and dark, full page, and grabs

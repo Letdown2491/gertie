@@ -207,6 +207,16 @@ fn ended(verb: &str) -> &'static str {
     }
 }
 
+/// The body as plain text for the notification server, which reads a
+/// body as markup (links, and `<img>` that loads a local file): the
+/// waiting step's words come from the model (a file name, a command).
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn markup_escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// The desktop's notification server (freedesktop notifications over
 /// D-Bus). Posting and withdrawing talk to the session bus, so both
 /// run on one thread of their own; a click comes back as the chat's
@@ -235,7 +245,7 @@ impl SystemDesk {
                             let mut note = notify_rust::Notification::new();
                             note.appname("Gertie")
                                 .summary(&title)
-                                .body(&body)
+                                .body(&markup_escaped(&body))
                                 .icon("io.github.Letdown2491.gertie")
                                 .action("default", "Open");
                             if let Some(id) = replaces {
@@ -296,6 +306,14 @@ impl Desk for SystemDesk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_reaches_the_desktop_as_plain_text() {
+        assert_eq!(
+            markup_escaped("Running cat <a> & <img src=\"/x.png\">"),
+            "Running cat &lt;a&gt; &amp; &lt;img src=\"/x.png\"&gt;"
+        );
+    }
 
     fn chat(streaming: bool, waiting: Option<&str>) -> ChatSignal {
         ChatSignal {
