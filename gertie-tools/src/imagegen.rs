@@ -96,10 +96,24 @@ impl Tool for GenerateImage {
     }
 
     fn description(&self) -> String {
-        "Generate an image from a text prompt and save it to the workspace. \
-         Use when the user asks for a picture, icon, illustration or logo. \
-         Returns the saved file's path."
-            .into()
+        // The model is named so the prompt can be written for it: a
+        // model knows what flux or gpt-image is good at better than a
+        // fixed note here would.
+        let model = self
+            .endpoint
+            .as_ref()
+            .map(|endpoint| format!(" The image model is `{}`.", endpoint.model))
+            .unwrap_or_default();
+        format!(
+            "Generate an image from a text prompt and save it to the workspace. \
+             Use when the user asks for a picture, icon, illustration or logo, or \
+             when a picture is what the work needs (an icon for a site you are \
+             building).{model} One call draws one picture; for variants, call it \
+             once per variant, as many as the user asked for. Write the prompt \
+             for this model: subject, style, composition, and any text the \
+             picture must contain. The picture shows in the chat under the call; \
+             returns the saved file's path."
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -463,6 +477,18 @@ mod tests {
             }),
             Path::new("/tmp"),
         )
+    }
+
+    /// The description names the model, so the prompt is written for
+    /// it, and says a variant is a call of its own.
+    #[test]
+    fn the_description_names_the_model() {
+        let description = tool().description();
+        assert!(
+            description.contains("The image model is `m`."),
+            "{description}"
+        );
+        assert!(description.contains("once per variant"), "{description}");
     }
 
     /// Unconfigured: out of the list, and its run says how to fix it
