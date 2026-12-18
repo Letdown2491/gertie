@@ -318,6 +318,7 @@ pub fn uncontracted_agent_types() -> Vec<AgentType> {
             tools: Some(
                 [
                     "bash",
+                    "job",
                     "read_file",
                     "glob",
                     "grep",
@@ -357,6 +358,7 @@ pub fn uncontracted_agent_types() -> Vec<AgentType> {
             tools: Some(
                 [
                     "bash",
+                    "job",
                     "read_file",
                     "glob",
                     "grep",

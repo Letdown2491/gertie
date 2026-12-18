@@ -7,6 +7,7 @@
 
 pub mod imagegen;
 pub mod images;
+pub mod jobs;
 pub mod mcp;
 pub mod memory;
 pub mod nostr;
@@ -271,15 +272,36 @@ where
     })
 }
 
-/// Kills a command and everything it started: the child leads its own
+/// How long a stopped command gets to wind down after SIGTERM before
+/// SIGKILL (#178). Long enough for `podman run` to pass the signal into
+/// its container, which a SIGKILL'd client never does.
+const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Stops a command and everything it started: the child leads its own
 /// process group, so a `cargo build` under `sh -c` dies with the shell.
-/// One syscall (#147, from #3 by mptfire): no `kill` program to find on
-/// PATH, which a flatpak or a doctored PATH could lack or replace.
-fn kill_group(child: &mut std::process::Child) {
+/// SIGTERM first, so what can clean up does (a container stops, a lock
+/// is let go), then SIGKILL for whatever is left (#178). One syscall
+/// each (#147, from #3 by mptfire): no `kill` program to find on PATH,
+/// which a flatpak or a doctored PATH could lack or replace.
+pub(crate) fn kill_group(child: &mut std::process::Child) {
+    let group = child.id() as libc::pid_t;
     // SAFETY: killpg only sends a signal; the id is our own child's,
     // which leads its group (process_group(0) at spawn).
     unsafe {
-        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        libc::killpg(group, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + KILL_GRACE;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The leader may be gone while something it started still holds
+    // on: the group gets SIGKILL either way.
+    // SAFETY: as above.
+    unsafe {
+        libc::killpg(group, libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -608,6 +630,10 @@ struct BashArgs {
     /// Seconds; 30 by default. Killed (and reported) when exceeded.
     #[serde(default)]
     timeout: Option<u64>,
+    /// Start it as a background job (#177): the call returns at once
+    /// with a job id, and the `job` tool reports on it.
+    #[serde(default)]
+    background: bool,
     /// Set by the agent loop, never the schema (#155): the call runs
     /// with no card, so its sandbox keeps it off the files that run
     /// later. A model that sends it only makes its own call stricter.
@@ -666,6 +692,7 @@ pub fn builtin_tools_with(
             root: root.into(),
             sandbox,
         }),
+        Arc::new(jobs::JobTool::new(root)),
         Arc::new(Glob { root: root.into() }),
         Arc::new(Grep { root: root.into() }),
         Arc::new(repo_map::RepoMapTool::new(root)),
@@ -938,6 +965,10 @@ impl Tool for EditFile {
     }
 }
 
+/// The longest a foreground command runs before it is stopped. Longer
+/// work runs as a background job (#177).
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 300;
+
 /// How long a finished command's pipes may stay open (a backgrounded
 /// child holding them) before bash returns what it has.
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
@@ -985,13 +1016,13 @@ impl Captured {
 
 /// One pipe read to EOF on its own thread, into a shared buffer the
 /// caller can take from at any time, finished or not.
-struct Drain {
+pub(crate) struct Drain {
     buffer: Arc<std::sync::Mutex<Captured>>,
     done: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drain {
-    fn start(pipe: Option<impl std::io::Read + Send + 'static>) -> Self {
+    pub(crate) fn start(pipe: Option<impl std::io::Read + Send + 'static>) -> Self {
         let buffer = Arc::new(std::sync::Mutex::new(Captured::default()));
         let done = Arc::new(std::sync::atomic::AtomicBool::new(pipe.is_none()));
         if let Some(mut pipe) = pipe {
@@ -1012,11 +1043,11 @@ impl Drain {
         Self { buffer, done }
     }
 
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.done.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.buffer.lock().unwrap().text()
     }
 }
@@ -1028,10 +1059,14 @@ impl Tool for Bash {
 
     fn description(&self) -> String {
         "Run a shell command in the workspace via `sh -c`. Output \
-         (stdout and stderr) is captured and truncated; long-running \
-         commands are killed at the timeout. Requires approval. Give a \
-         `description`: a few plain words saying what the command does, \
-         shown to the person watching."
+         (stdout and stderr) is captured and truncated; a command is \
+         stopped at its timeout, 30s by default and 300s at most. For \
+         anything that may run longer (a cold build, a full test suite), \
+         set `background: true`: the call returns a job id at once, and \
+         the `job` tool waits for it and reports its exit status and \
+         output. Don't use `&`, nohup or pgrep for this. Requires \
+         approval. Give a `description`: a few plain words saying what \
+         the command does, shown to the person watching."
             .into()
     }
 
@@ -1041,7 +1076,8 @@ impl Tool for Bash {
             "properties": {
                 "command": {"type": "string", "description": "the shell command"},
                 "description": {"type": "string", "description": "what the command does, in a few plain words for the person watching, e.g. \"Read the config loader\" or \"Run the tests\""},
-                "timeout": {"type": "integer", "description": "seconds before the command is killed (default 30)"}
+                "timeout": {"type": "integer", "description": "seconds before the command is stopped (default 30, at most 300)"},
+                "background": {"type": "boolean", "description": "run as a background job with no timeout; check it with the job tool"}
             },
             "required": ["command"]
         })
@@ -1078,6 +1114,17 @@ impl Tool for Bash {
         let arguments = arguments.to_string();
         blocking_cancellable(move |cancelled| {
             let args: BashArgs = parse(&arguments, "bash")?;
+            if args.background {
+                // A job outlives the call, so it would outlive the
+                // run-later guard too (#155): only a call you approved
+                // may leave something running.
+                if args.unasked && sandbox.is_some() {
+                    return Err("bash: background jobs need an approved call; this one ran \
+                                without a card, so run it in the foreground"
+                        .into());
+                }
+                return jobs::start(&root, sandbox.as_deref(), &args.command);
+            }
             // Unasked and sandboxed: the run-later files are guarded
             // (#155), bound read-only where the kernel allows and put
             // back after the run either way.
@@ -1097,6 +1144,33 @@ impl Tool for Bash {
     }
 }
 
+/// `sh -c command` in the workspace, its output piped, without your
+/// keys, leading its own process group so a stop reaches all it starts.
+pub(crate) fn spawn_shell(
+    root: &Path,
+    sandbox: Option<&crate::sandbox::Sandbox>,
+    script: &str,
+    guard_run_later: bool,
+) -> Result<std::process::Child, String> {
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // Without your keys (#147).
+        .env_clear()
+        .envs(child_env());
+    // Its own process group, so a kill reaches what it starts.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    if let Some(sandbox) = sandbox {
+        sandbox.apply_guarded(&mut command, guard_run_later)?;
+    }
+    command.spawn().map_err(|error| format!("bash: {error}"))
+}
+
 /// One bash run: spawn, drain, wait, kill on timeout or stop.
 fn run_bash(
     root: &Path,
@@ -1105,27 +1179,18 @@ fn run_bash(
     guard_run_later: bool,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> ToolResult {
-    let timeout = std::time::Duration::from_secs(args.timeout.unwrap_or(30).clamp(1, 300));
+    let asked = args.timeout.unwrap_or(30);
+    let timeout = std::time::Duration::from_secs(asked.clamp(1, MAX_TIMEOUT_SECS));
+    // A cut-down timeout is said, not silent (#176): the model asked for
+    // longer for a reason, and the way to get it is a background job.
+    let capped = (asked > MAX_TIMEOUT_SECS).then(|| {
+        format!(
+            "(asked for {asked}s; {MAX_TIMEOUT_SECS}s is the most a foreground command gets. \
+             For longer, run it with background: true and check it with the job tool.)"
+        )
+    });
 
-    let mut child = {
-        let mut command = std::process::Command::new("sh");
-        command
-            .arg("-c")
-            .arg(&args.command)
-            .current_dir(root)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            // Without your keys (#147).
-            .env_clear()
-            .envs(child_env());
-        // Its own process group, so a kill reaches what it
-        // starts.
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        if let Some(sandbox) = sandbox {
-            sandbox.apply_guarded(&mut command, guard_run_later)?;
-        }
-        command.spawn().map_err(|error| format!("bash: {error}"))?
-    };
+    let mut child = spawn_shell(root, sandbox, &args.command, guard_run_later)?;
 
     // Drain both pipes while the command runs: a child that
     // writes more than the pipe buffer (64 KB) blocks until
@@ -1152,13 +1217,16 @@ fn run_bash(
                 // Shape once, here: the model-visible string and
                 // the persisted string are the same string.
                 let summary = limit(shape::shape(&args.command, output.trim_end()));
-                if !status.success() {
-                    return Ok(format!("exit {status}:\n{summary}"));
-                }
-                return Ok(if summary.is_empty() {
+                let text = if !status.success() {
+                    format!("exit {status}:\n{summary}")
+                } else if summary.is_empty() {
                     "(no output)".into()
                 } else {
                     summary
+                };
+                return Ok(match &capped {
+                    Some(note) => format!("{text}\n{note}"),
+                    None => text,
                 });
             }
             Ok(None) if cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
@@ -1172,14 +1240,20 @@ fn run_bash(
                 kill_group(&mut child);
                 let output = collect(&stdout, &stderr);
                 let partial = limit(output.trim_end().to_string());
-                return Err(if partial.is_empty() {
-                    format!("bash: timed out after {}s", timeout.as_secs())
+                let mut message = format!("bash: timed out after {}s", timeout.as_secs());
+                if let Some(note) = &capped {
+                    message.push(' ');
+                    message.push_str(note);
                 } else {
-                    format!(
-                        "bash: timed out after {}s, output so far:\n{partial}",
-                        timeout.as_secs()
-                    )
-                });
+                    message.push_str(
+                        ". For a long command, run it with background: true and check it \
+                         with the job tool.",
+                    );
+                }
+                if !partial.is_empty() {
+                    message.push_str(&format!("\noutput so far:\n{partial}"));
+                }
+                return Err(message);
             }
             Err(error) => return Err(format!("bash: {error}")),
         }
@@ -1730,6 +1804,39 @@ mod tests {
                 .expect("the shell exits at once");
         assert!(output.contains("started"), "{output}");
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    /// #176: a timeout past the cap is cut down out loud, with the way
+    /// to run longer.
+    #[test]
+    fn a_capped_timeout_says_so() {
+        let dir = workspace();
+        let tool = Bash::new(dir.path().into());
+        let output =
+            await_sync(tool.run(r#"{"command": "echo hi", "timeout": 3000}"#)).expect("echo runs");
+        assert!(output.contains("hi"), "{output}");
+        assert!(
+            output.contains("asked for 3000s; 300s is the most"),
+            "{output}"
+        );
+        assert!(output.contains("background: true"), "{output}");
+
+        let plain = await_sync(tool.run(r#"{"command": "echo hi", "timeout": 60}"#)).unwrap();
+        assert_eq!(plain, "hi");
+    }
+
+    /// #178: a stop sends SIGTERM first, so a command can clean up (a
+    /// build stops its container) before anything is SIGKILLed.
+    #[test]
+    fn a_timeout_lets_the_command_clean_up_first() {
+        let dir = workspace();
+        let tool = Bash::new(dir.path().into());
+        let error =
+            await_sync(tool.run(
+                r#"{"command": "trap 'echo cleaned-up; exit 0' TERM; sleep 30", "timeout": 1}"#,
+            ))
+            .expect_err("the timeout fires");
+        assert!(error.contains("cleaned-up"), "{error}");
     }
 
     #[test]

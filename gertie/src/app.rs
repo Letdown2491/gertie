@@ -49,6 +49,9 @@ pub fn run_with(config_path: Option<std::path::PathBuf>) {
         let theme = crate::settings::load_theme().unwrap_or(gpui_kit::component::ThemeMode::Dark);
         crate::ink::install(theme, cx);
         crate::notices::set_choice(crate::settings::load_notify());
+        // Background jobs (#177) end with the app that reports on them.
+        cx.on_app_quit(|_| async { gertie_tools::jobs::stop_all() })
+            .detach();
         open_chat_window(boot.clone(), cx);
         cx.activate(true);
     });

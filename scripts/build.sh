@@ -38,7 +38,15 @@ if ! podman image exists "$IMAGE"; then
   podman build -t "$IMAGE" -f containers/gertie-dev.containerfile containers/
 fi
 
-podman run --rm \
+# Named, with an init, and stopped on TERM or INT (#178): a stopped
+# `podman run` client does not stop its container, which then kept the
+# build lock and the shared cargo volume busy for the next run. --init
+# puts catatonit at PID 1 so the signal reaches cargo (a bare bash at
+# PID 1 ignores SIGTERM).
+container="gertie-build-$$"
+trap 'podman stop --time 2 "$container" >/dev/null 2>&1; exit 143' TERM
+trap 'podman stop --time 2 "$container" >/dev/null 2>&1; exit 130' INT
+podman run --rm --init --name "$container" \
   -v "$PWD":/work:Z \
   -v gertie-cargo-home:/root/.cargo:Z \
   -v gertie-rustup-home:/root/.rustup:Z \
@@ -52,7 +60,10 @@ podman run --rm \
     fi
     export PATH=/root/.cargo/bin:$PATH
     cargo "$@"
-  ' _ "$@"
+  ' _ "$@" &
+# In the background and waited on, so a trap runs while the build
+# does, not after it.
+wait $! || exit $?
 
 # The binary runs on the host, where the Wayland session, Vulkan driver,
 # and font stack live. The container's library set is a superset of the

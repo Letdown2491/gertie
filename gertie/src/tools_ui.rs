@@ -67,6 +67,24 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                 }
                 tense(format!("Running `{command}`"), format!("Ran `{command}`"))
             }
+            "job" => {
+                let id = args
+                    .get("id")
+                    .and_then(|value| value.as_u64())
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                let stop = args.get("stop").and_then(|value| value.as_bool()) == Some(true);
+                if id.is_empty() {
+                    tense("Listing jobs".into(), "Listed jobs".into())
+                } else if stop {
+                    tense(format!("Stopping job {id}"), format!("Stopped job {id}"))
+                } else {
+                    tense(
+                        format!("Checking on job {id}"),
+                        format!("Checked on job {id}"),
+                    )
+                }
+            }
             "glob" => {
                 let pattern = short(&field("pattern"), 72);
                 tense(
