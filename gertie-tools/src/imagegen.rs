@@ -256,10 +256,7 @@ fn generate(
         if status.is_success() {
             format!("generate_image: the answer did not parse ({error})")
         } else {
-            format!(
-                "generate_image: HTTP {status} ({}) [{context}]",
-                first_line(&text)
-            )
+            http_error(status.as_u16(), &text, &endpoint.base_url, &context)
         }
     })?;
     if let Some(error) = &parsed.error {
@@ -269,9 +266,11 @@ fn generate(
         ));
     }
     if !status.is_success() {
-        return Err(format!(
-            "generate_image: HTTP {status} ({}) [{context}]",
-            first_line(&text)
+        return Err(http_error(
+            status.as_u16(),
+            &text,
+            &endpoint.base_url,
+            &context,
         ));
     }
     let datum = parsed
@@ -305,6 +304,25 @@ fn generate(
         text.push_str(&format!(" The model drew: {revised}"));
     }
     Ok((text, vec![fitted.data_url]))
+}
+
+/// A failed answer, said plainly. A 404 almost always means the base
+/// URL is missing its version segment: some servers (ppq) answer chat at
+/// both `/chat/completions` and `/v1/chat/completions` but draw only under
+/// `/v1`, so a base URL that works for chat can still miss here.
+fn http_error(status: u16, text: &str, base_url: &str, context: &str) -> String {
+    let mut message = format!(
+        "generate_image: HTTP {status} ({}) [{context}]",
+        first_line(text)
+    );
+    let base = base_url.trim_end_matches('/');
+    if status == 404 && !base.ends_with("/v1") {
+        message.push_str(&format!(
+            " This server has no {base}/images/generations. Most put it under /v1: \
+             try base_url = \"{base}/v1\" on this endpoint."
+        ));
+    }
+    message
 }
 
 /// WIDTHxHEIGHT, both plain integers, neither zero. Anything else is a
@@ -405,6 +423,20 @@ fn first_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ppq answers chat without /v1 but draws only under it: the 404
+    /// says which base_url to try, and only when /v1 is missing.
+    #[test]
+    fn a_404_without_v1_names_the_base_url_to_try() {
+        let message = http_error(404, "<!DOCTYPE html>", "https://api.ppq.ai/", "ctx");
+        assert!(message.contains("try base_url = \"https://api.ppq.ai/v1\""));
+
+        let with_v1 = http_error(404, "not found", "https://api.ppq.ai/v1", "ctx");
+        assert!(!with_v1.contains("try base_url"));
+
+        let other = http_error(500, "boom", "https://api.ppq.ai", "ctx");
+        assert!(!other.contains("try base_url"));
+    }
 
     fn tool() -> GenerateImage {
         GenerateImage::new(
