@@ -63,14 +63,31 @@ pub struct Sandbox {
     /// live here.
     root: PathBuf,
     network: Network,
+    /// The user's git config, readable and never writable (#165): git
+    /// treats an unreadable config file as fatal, so without these
+    /// every sandboxed git command failed on a machine that has one.
+    git_config: Vec<PathBuf>,
 }
 
 impl Sandbox {
     pub fn new(root: PathBuf) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         Self {
             root,
             network: Network::Open,
+            git_config: home
+                .map(|home| git_config_paths(&home, xdg.as_deref()))
+                .unwrap_or_default(),
         }
+    }
+
+    /// The same sandbox reading the git config of `home` instead of
+    /// the process's own: for tests, which must not depend on the
+    /// machine's.
+    pub fn with_home(mut self, home: &Path) -> Self {
+        self.git_config = git_config_paths(home, None);
+        self
     }
 
     /// The same sandbox with the network closed as far as `network`
@@ -103,6 +120,7 @@ impl Sandbox {
     ) -> Result<(), String> {
         let root = self.root.clone();
         let network = self.network;
+        let git_config = self.git_config.clone();
         // Built before fork: nothing after it may allocate.
         let binds: Vec<(std::ffi::CString, libc::c_ulong)> = if guard_run_later && guard_available()
         {
@@ -137,7 +155,8 @@ impl Sandbox {
                 {
                     return Err(std::io::Error::from_raw_os_error(errno));
                 }
-                enforce(root.as_path(), network == Network::Tcp).map_err(std::io::Error::other)
+                enforce(root.as_path(), &git_config, network == Network::Tcp)
+                    .map_err(std::io::Error::other)
             });
         }
         Ok(())
@@ -536,7 +555,73 @@ fn write_proc_map(path: &[u8], payload: &[u8]) -> Result<(), i32> {
 /// Builds and enforces the ruleset on the calling (child) process;
 /// `close_tcp` also handles the network half (ABI v4, kernel 6.7+):
 /// handled with no rules, so every TCP connect and bind is refused.
-fn enforce(root: &Path, close_tcp: bool) -> Result<(), String> {
+/// The files git reads as the user's own config (#165), those that
+/// exist: `~/.gitconfig`, the XDG git folder (`config`, `ignore`,
+/// `attributes`), and the files their `core.excludesFile`,
+/// `core.attributesFile` and `include.path` / `includeIf` entries
+/// name, followed a few includes deep. Read only: a sandboxed command
+/// that could write them could set a global hooksPath.
+pub fn git_config_paths(home: &Path, xdg_config_home: Option<&Path>) -> Vec<PathBuf> {
+    let xdg = xdg_config_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"));
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut queue = vec![home.join(".gitconfig"), xdg.join("git")];
+    let mut depth = 0;
+    while !queue.is_empty() && depth < 4 {
+        let mut next = Vec::new();
+        for path in queue.drain(..) {
+            if !path.exists() || found.contains(&path) {
+                continue;
+            }
+            let config = if path.is_dir() {
+                path.join("config")
+            } else {
+                path.clone()
+            };
+            found.push(path);
+            let Ok(text) = std::fs::read_to_string(&config) else {
+                continue;
+            };
+            let base = config.parent().unwrap_or(home).to_path_buf();
+            next.extend(named_files(&text).into_iter().map(|named| {
+                let named = match named.strip_prefix("~/") {
+                    Some(rest) => home.join(rest),
+                    None => PathBuf::from(named),
+                };
+                // An include path is relative to the file naming it.
+                if named.is_relative() {
+                    base.join(named)
+                } else {
+                    named
+                }
+            }));
+        }
+        queue = next;
+        depth += 1;
+    }
+    found
+}
+
+/// The file paths a git config names that git will read: the values
+/// of `excludesFile`, `attributesFile` and `path` keys, quotes off.
+fn named_files(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with(['#', ';', '[']) {
+                return None;
+            }
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim().to_ascii_lowercase();
+            matches!(key.as_str(), "excludesfile" | "attributesfile" | "path")
+                .then(|| value.trim().trim_matches('"').to_string())
+        })
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn enforce(root: &Path, git_config: &[PathBuf], close_tcp: bool) -> Result<(), String> {
     let existing_readonly: Vec<&str> = READONLY_PATHS
         .iter()
         .copied()
@@ -565,6 +650,17 @@ fn enforce(root: &Path, close_tcp: bool) -> Result<(), String> {
                 AccessFs::from_write(ABI::V1),
             ))?
             .add_rules(path_beneath_rules(write_paths, AccessFs::from_all(ABI::V1)))?
+            // The user's git config, read only (#165). A file takes
+            // file rights only: the folder-only ones are refused on a
+            // file under HardRequirement.
+            .add_rules(path_beneath_rules(
+                git_config.iter().filter(|path| path.is_dir()),
+                AccessFs::from_read(ABI::V1),
+            ))?
+            .add_rules(path_beneath_rules(
+                git_config.iter().filter(|path| !path.is_dir()),
+                AccessFs::from_read(ABI::V1) & AccessFs::from_file(ABI::V1),
+            ))?
             .restrict_self()
     };
     let status = build().map_err(|error| format!("landlock: {error}"))?;
@@ -622,6 +718,86 @@ mod tests {
                 + &String::from_utf8_lossy(&output.stderr),
             undone,
         ))
+    }
+
+    /// #165: a HOME with a git config and an XDG ignore file, outside
+    /// /tmp (which the sandbox may write) and outside the workspace.
+    fn git_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[user]\n\tname = Test\n\temail = t@example.com\n[include]\n\tpath = ~/extra.gitconfig\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("extra.gitconfig"),
+            "[core]\n\tquotePath = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.path().join(".config/git")).unwrap();
+        std::fs::write(home.path().join(".config/git/ignore"), "*.log\n").unwrap();
+        home
+    }
+
+    #[test]
+    fn the_git_config_paths_follow_includes() {
+        let home = git_home();
+        let home = home.path();
+        let paths = git_config_paths(home, None);
+        assert_eq!(
+            paths,
+            [
+                home.join(".gitconfig"),
+                home.join(".config/git"),
+                home.join("extra.gitconfig"),
+            ]
+        );
+        assert!(git_config_paths(&home.join("nowhere"), None).is_empty());
+    }
+
+    /// #165: with the user's git config present, a sandboxed git status
+    /// and commit work, and the config stays unwritable.
+    #[test]
+    fn sandboxed_git_reads_the_users_config_and_cannot_write_it() {
+        let home = git_home();
+        let home = home.path().canonicalize().unwrap();
+        let repo = git_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c")
+            .arg(
+                "git status --short && echo x > a.log && echo y > b.txt && git add -A \
+                 && git commit -qm work && git log --format='%an <%ae>' && git ls-files; \
+                 echo '[core]' >> \"$HOME/.gitconfig\" && echo WROTE; \
+                 echo x >> \"$HOME/.config/git/ignore\" && echo WROTE_IGNORE",
+            )
+            .current_dir(&root)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("GIT_CONFIG_GLOBAL");
+        if Sandbox::new(root.clone())
+            .with_home(&home)
+            .apply(&mut cmd)
+            .is_err()
+        {
+            eprintln!("skipped: sandbox unavailable");
+            return;
+        }
+        let Ok(output) = cmd.output() else {
+            eprintln!("skipped: sandbox unavailable");
+            return;
+        };
+        let out = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(
+            out.contains("Test <t@example.com>"),
+            "the commit used the config: {out}"
+        );
+        assert!(
+            out.contains("b.txt") && !out.contains("a.log"),
+            "the XDG ignore applied: {out}"
+        );
+        assert!(!out.contains("WROTE"), "the config stays unwritable: {out}");
     }
 
     fn git_repo() -> tempfile::TempDir {
