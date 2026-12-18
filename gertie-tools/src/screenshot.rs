@@ -441,6 +441,80 @@ fn capture_url(url: &str, folder: Option<&Path>, args: &ShotArgs, base: &Path) -
     Ok((text, images))
 }
 
+/// A page's window: CSS size, phone or desktop, and pixel density.
+#[derive(Clone, Copy)]
+struct Viewport {
+    width: u32,
+    height: u32,
+    mobile: bool,
+    scale: u32,
+}
+
+/// The two widths a mockup renders at: a desktop window and a phone.
+/// Each render runs as tall as the page, up to two screens.
+const MOCKUP_VIEWS: [(&str, Viewport); 2] = [
+    (
+        "desktop",
+        Viewport {
+            width: 1280,
+            height: 800,
+            mobile: false,
+            scale: 1,
+        },
+    ),
+    (
+        "phone",
+        Viewport {
+            width: 390,
+            height: 844,
+            mobile: true,
+            scale: 2,
+        },
+    ),
+];
+
+/// Renders a workspace HTML file the way the chat shows a mockup: at
+/// desktop and phone width, with the network blocked (it draws from
+/// its own files and fetches nothing). The PNGs are saved under the
+/// cache dir as `mockup-{key}-{view}.png`, so [`mockup_renders`] finds
+/// them again when the conversation reopens.
+pub fn render_mockup(root: &Path, page: &Path, key: &str) -> Result<Vec<PathBuf>, String> {
+    let (url, folder) = page_url(root, &page.to_string_lossy())?;
+    let mut command = browser().ok_or(
+        "no Chromium-family browser found to render the mockup. Install chromium (or Chrome, \
+         Brave, Edge), natively or as a Flatpak, or set GERTIE_BROWSER to its path",
+    )?;
+    if command[0] == "flatpak"
+        && let Some(folder) = &folder
+    {
+        command.insert(2, format!("--filesystem={}:ro", folder.display()));
+    }
+    let dir = shots_dir()?;
+    let mut browser = Browser::start(&command)?;
+    let mut saved = Vec::new();
+    for (view, viewport) in MOCKUP_VIEWS {
+        let png = browser.render_whole(&url, viewport, viewport.height * 2)?;
+        let path = dir.join(format!("mockup-{key}-{view}.png"));
+        std::fs::write(&path, png)
+            .map_err(|error| format!("can't save {} ({error})", path.display()))?;
+        saved.push(path);
+    }
+    browser.close();
+    Ok(saved)
+}
+
+/// The saved renders for `key`, when they are still in the cache.
+pub fn mockup_renders(key: &str) -> Vec<PathBuf> {
+    let Ok(dir) = shots_dir() else {
+        return Vec::new();
+    };
+    MOCKUP_VIEWS
+        .iter()
+        .map(|(view, _)| dir.join(format!("mockup-{key}-{view}.png")))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 /// What a render produced: one PNG, or the tiles of a full page.
 struct Tiles {
     pages: Vec<Vec<u8>>,
@@ -657,6 +731,112 @@ impl Browser {
         scheme: Option<&str>,
         args: &ShotArgs,
     ) -> Result<Tiles, String> {
+        let session = self.open_page(
+            url,
+            Viewport {
+                width,
+                height,
+                mobile: false,
+                scale: 1,
+            },
+            scheme,
+            false,
+        )?;
+        let session = session.as_str();
+        if let Some(wait) = args.wait_ms.filter(|wait| *wait > 0) {
+            std::thread::sleep(Duration::from_millis(wait.min(10_000)));
+        }
+        let shoot =
+            |browser: &mut Self, clip: Option<(u32, u32)>| browser.shoot(session, width, clip);
+        if args.full_page != Some(true) {
+            return Ok(Tiles {
+                pages: vec![shoot(self, None)?],
+                page_height: height,
+                truncated: false,
+            });
+        }
+        let page_height = self.page_height(session, height)?;
+        let shown = page_height.min(height * MAX_TILES);
+        let mut pages = Vec::new();
+        let mut top = 0;
+        while top < shown {
+            let tall = height.min(shown - top);
+            pages.push(shoot(self, Some((top, tall)))?);
+            top += tall;
+        }
+        Ok(Tiles {
+            pages,
+            page_height,
+            truncated: page_height > shown,
+        })
+    }
+
+    /// A mockup's render: the page at `viewport`, as tall as its
+    /// content up to `max_height`, in one picture.
+    fn render_whole(
+        &mut self,
+        url: &str,
+        viewport: Viewport,
+        max_height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let width = viewport.width;
+        let session = self.open_page(url, viewport, None, true)?;
+        let tall = self.page_height(&session, viewport.height)?.min(max_height);
+        self.shoot(&session, width, Some((0, tall)))
+    }
+
+    /// The page's content height in CSS pixels, `fallback` when the
+    /// browser doesn't say.
+    fn page_height(&mut self, session: &str, fallback: u32) -> Result<u32, String> {
+        let metrics = self.call(
+            "Page.getLayoutMetrics",
+            serde_json::json!({}),
+            Some(session),
+        )?;
+        Ok(metrics["cssContentSize"]["height"]
+            .as_f64()
+            .or_else(|| metrics["contentSize"]["height"].as_f64())
+            .map(|tall| tall.ceil() as u32)
+            .unwrap_or(fallback)
+            .max(1))
+    }
+
+    /// One PNG of the page: the viewport, or the `(top, height)` band
+    /// of the whole page.
+    fn shoot(
+        &mut self,
+        session: &str,
+        width: u32,
+        clip: Option<(u32, u32)>,
+    ) -> Result<Vec<u8>, String> {
+        let mut params = serde_json::json!({ "format": "png" });
+        if let Some((top, tall)) = clip {
+            params["clip"] = serde_json::json!({
+                "x": 0, "y": top, "width": width, "height": tall, "scale": 1,
+            });
+            params["captureBeyondViewport"] = serde_json::json!(true);
+        }
+        let shot = self.call("Page.captureScreenshot", params, Some(session))?;
+        let data = shot["data"]
+            .as_str()
+            .ok_or("screenshot: the browser returned no image")?;
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|error| format!("screenshot: the image didn't decode ({error})"))
+    }
+
+    /// Opens `url` in a new page sized to `viewport`, waits for it to
+    /// load and its fonts to settle, and returns the page's session.
+    /// `offline` blocks every network request: a mockup renders from
+    /// its own files, fetching nothing.
+    fn open_page(
+        &mut self,
+        url: &str,
+        viewport: Viewport,
+        scheme: Option<&str>,
+        offline: bool,
+    ) -> Result<String, String> {
         let target = self.call(
             "Target.createTarget",
             serde_json::json!({ "url": "about:blank" }),
@@ -677,10 +857,23 @@ impl Browser {
             .to_string();
         let session = session.as_str();
         self.call("Page.enable", serde_json::json!({}), Some(session))?;
+        if offline {
+            self.call("Network.enable", serde_json::json!({}), Some(session))?;
+            self.call(
+                "Network.setBlockedURLs",
+                serde_json::json!({
+                    "urls": ["http://*", "https://*", "ws://*", "wss://*", "ftp://*"],
+                }),
+                Some(session),
+            )?;
+        }
         self.call(
             "Emulation.setDeviceMetricsOverride",
             serde_json::json!({
-                "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false,
+                "width": viewport.width,
+                "height": viewport.height,
+                "deviceScaleFactor": viewport.scale,
+                "mobile": viewport.mobile,
             }),
             Some(session),
         )?;
@@ -716,57 +909,7 @@ impl Browser {
             }),
             Some(session),
         )?;
-        if let Some(wait) = args.wait_ms.filter(|wait| *wait > 0) {
-            std::thread::sleep(Duration::from_millis(wait.min(10_000)));
-        }
-        let shoot = |browser: &mut Self, clip: Option<(u32, u32)>| -> Result<Vec<u8>, String> {
-            let mut params = serde_json::json!({ "format": "png" });
-            if let Some((top, tall)) = clip {
-                params["clip"] = serde_json::json!({
-                    "x": 0, "y": top, "width": width, "height": tall, "scale": 1,
-                });
-                params["captureBeyondViewport"] = serde_json::json!(true);
-            }
-            let shot = browser.call("Page.captureScreenshot", params, Some(session))?;
-            let data = shot["data"]
-                .as_str()
-                .ok_or("screenshot: the browser returned no image")?;
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|error| format!("screenshot: the image didn't decode ({error})"))
-        };
-        if args.full_page != Some(true) {
-            return Ok(Tiles {
-                pages: vec![shoot(self, None)?],
-                page_height: height,
-                truncated: false,
-            });
-        }
-        let metrics = self.call(
-            "Page.getLayoutMetrics",
-            serde_json::json!({}),
-            Some(session),
-        )?;
-        let page_height = metrics["cssContentSize"]["height"]
-            .as_f64()
-            .or_else(|| metrics["contentSize"]["height"].as_f64())
-            .map(|tall| tall.ceil() as u32)
-            .unwrap_or(height)
-            .max(1);
-        let shown = page_height.min(height * MAX_TILES);
-        let mut pages = Vec::new();
-        let mut top = 0;
-        while top < shown {
-            let tall = height.min(shown - top);
-            pages.push(shoot(self, Some((top, tall)))?);
-            top += tall;
-        }
-        Ok(Tiles {
-            pages,
-            page_height,
-            truncated: page_height > shown,
-        })
+        Ok(session.to_string())
     }
 
     /// Asks the browser to quit, then makes sure it did.
@@ -1110,6 +1253,45 @@ mod tests {
             refused.contains("Gertie / dev.gertie; Notes / notes"),
             "{refused}"
         );
+    }
+
+    /// Live: a mockup renders at desktop and phone width, as tall as
+    /// its content allows, with the network blocked: the page turns
+    /// red only if a fetch gets through. Needs a Chromium, so it runs
+    /// by hand: `cargo test -p gertie-tools mockup -- --ignored`. The
+    /// page lives under HOME, which a Flatpak browser can be given.
+    #[test]
+    #[ignore]
+    fn live_mockup_renders_both_widths_offline() {
+        let home = std::env::var("HOME").unwrap();
+        let workspace = tempfile::tempdir_in(home).unwrap();
+        std::fs::write(
+            workspace.path().join("mock.html"),
+            "<style>body{margin:0;background:#fff}</style><h1>hi</h1>\
+             <div style=height:3000px></div><script>fetch('https://example.com', \
+             {mode: 'no-cors'}).then(() => document.body.style.background = 'red')\
+             </script>",
+        )
+        .unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let key = format!("test-{}", std::process::id());
+        let renders = render_mockup(&root, &root.join("mock.html"), &key).unwrap();
+        assert_eq!(renders, mockup_renders(&key));
+        let sizes: Vec<(u32, u32)> = renders
+            .iter()
+            .map(|render| image::image_dimensions(render).unwrap())
+            .collect();
+        // Two screens tall at most: desktop at 1x, the phone at 2x.
+        assert_eq!(sizes, [(1280, 1600), (780, 844 * 2 * 2)]);
+        let desktop = image::open(&renders[0]).unwrap().to_rgb8();
+        assert_eq!(
+            desktop.get_pixel(640, 1000).0,
+            [255, 255, 255],
+            "no fetch got through"
+        );
+        for render in renders {
+            let _ = std::fs::remove_file(render);
+        }
     }
 
     /// Live: renders a local page light and dark, full page, and grabs

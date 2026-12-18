@@ -6,6 +6,7 @@ pub mod aux;
 pub mod composer;
 mod first_run;
 pub mod live;
+pub(crate) mod media;
 pub mod memory_panel;
 pub mod panes;
 pub mod pill;
@@ -723,6 +724,23 @@ pub struct ChatView {
     /// it before every call and its workers inherit it, so a switch
     /// applies at once.
     mode_scope: gertie_core::ModeScope,
+    /// The pictures each turn shows (see `media`), by call or message.
+    media: std::collections::HashMap<media::MediaKey, Vec<std::path::PathBuf>>,
+    /// Pictures' pixel sizes, read once from their headers.
+    media_sizes:
+        std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
+    /// Which page each mockup render shows: its "Open live" target.
+    media_pages: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    /// What each screenshot pictures (its page), so versions of one
+    /// page show once per reply.
+    media_subjects: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    /// A mockup failed to render once in this chat (no Chromium, say):
+    /// said once, then quiet.
+    render_warned: bool,
+    /// The picture the full-size viewer shows, when it is open.
+    viewer: Option<std::path::PathBuf>,
+    /// The viewer's keys: Escape and the arrows.
+    viewer_focus: gpui_kit::FocusHandle,
     /// This chat's settings as they are now, shared with its running
     /// turn, which reads them at every round: a settings save reaches
     /// the work in flight.
@@ -1318,6 +1336,13 @@ impl ChatView {
         });
         mode_scope.set(mode);
         let mut view = Self {
+            media: Default::default(),
+            media_sizes: Default::default(),
+            media_pages: Default::default(),
+            media_subjects: Default::default(),
+            render_warned: false,
+            viewer: None,
+            viewer_focus: cx.focus_handle(),
             live,
             turn_root: None,
             session_router,
@@ -2163,7 +2188,7 @@ impl ChatView {
     }
 
     fn reload_session(&mut self, cx: &mut Context<Self>) {
-        let (turns, history, last_db_id, archived_session) = match self.session_id {
+        let (turns, history, last_db_id, archived_session, rows) = match self.session_id {
             Some(session_id) => {
                 // One page of rows renders the transcript, however deep
                 // the archive grows. `limit + 1` detects a truncation
@@ -2185,11 +2210,17 @@ impl ChatView {
                     turns.insert(0, Turn::LoadEarlier);
                 }
                 let last_db_id = rows.last().map(|row| row.id);
-                (turns, seed, last_db_id, Some(session_id))
+                (turns, seed, last_db_id, Some(session_id), rows)
             }
-            None => (Vec::new(), Vec::new(), None, None),
+            None => (Vec::new(), Vec::new(), None, None, Vec::new()),
         };
         self.turns = turns;
+        // The pictures follow the rows: a reload starts them over.
+        self.media.clear();
+        self.media_pages.clear();
+        self.media_subjects.clear();
+        self.viewer = None;
+        self.note_rows_media(&rows);
         // The turn indexes name different turns now, no cached parse
         // or card face may survive the reload. The running clocks go
         // with them: a reloaded transcript has no live cards.
@@ -2335,6 +2366,7 @@ impl ChatView {
         let mut old = std::mem::take(&mut self.turns);
         old.remove(0); // the clicked row retires; a fresh one leads when more remain
         let mut page: Vec<Turn> = rows.iter().filter_map(turn_from_row).collect();
+        self.note_rows_media(&rows);
         if more {
             page.insert(0, Turn::LoadEarlier);
         }
@@ -5567,6 +5599,9 @@ impl ChatView {
             self.last_db_id = db_id;
         }
         self.recall = None;
+        if let Some(id) = db_id {
+            self.note_message_media(id, &stored);
+        }
         self.turns.push(Turn::Message {
             role: Role::User,
             text: display_text(&stored),
@@ -8232,6 +8267,8 @@ impl Render for ChatView {
                         ),
                 )
             })
+            // The full-size picture, over everything.
+            .children(self.render_viewer(window, cx))
     }
 }
 

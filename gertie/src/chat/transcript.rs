@@ -56,9 +56,21 @@ impl ChatView {
                     return words_row(self.render_approval(index, &call, worker, cx));
                 }
                 _ => {
-                    return match self.render_work_line(index, cx) {
-                        Some(line) => words_row(line),
-                        None => div().w_full().into_any_element(),
+                    // A call that made something to see shows it here,
+                    // in the conversation, under its line (or alone
+                    // where the run folds to one).
+                    let media = self.shown_media(index);
+                    let line = self.render_work_line(index, cx);
+                    return match (line, media.is_empty()) {
+                        (Some(line), true) => words_row(line),
+                        (None, true) => div().w_full().into_any_element(),
+                        (line, false) => words_row(
+                            v_flex()
+                                .w_full()
+                                .children(line)
+                                .child(self.render_media_strip(index, &media, false, cx))
+                                .into_any_element(),
+                        ),
                     };
                 }
             }
@@ -104,7 +116,39 @@ impl ChatView {
                 let footnotes = (*role == Role::Assistant)
                     .then(|| self.footnotes_for(index, cx))
                     .flatten();
-                self.render_message(role, text, index as u64, footnotes, cx)
+                // A reply's local image links draw as pictures, out of
+                // the prose; your attachments sit under your bubble.
+                let text = match role {
+                    Role::Assistant => super::media::reply_images(text, &self.workspace_root).0,
+                    _ => text.clone(),
+                };
+                let media = self.shown_media(index);
+                let role = *role;
+                // The pictures say what was attached: the bubble drops
+                // its "[attached: …]" note, and a picture sent alone has
+                // no bubble.
+                let text = if role == Role::User && !media.is_empty() {
+                    match text.rfind("[attached: ") {
+                        Some(at) if text.ends_with(']') => text[..at].trim_end().to_string(),
+                        _ => text,
+                    }
+                } else {
+                    text
+                };
+                let message = if role == Role::User && text.is_empty() {
+                    div().into_any_element()
+                } else {
+                    self.render_message(&role, &text, index as u64, footnotes, cx)
+                };
+                if media.is_empty() {
+                    message
+                } else {
+                    v_flex()
+                        .w_full()
+                        .child(message)
+                        .child(self.render_media_strip(index, &media, role == Role::User, cx))
+                        .into_any_element()
+                }
             }
             Turn::Tool {
                 call,

@@ -710,6 +710,23 @@ impl ChatView {
         self.fold_status_tool(name, arguments, result);
         cx.notify();
 
+        // A tool's images (#50) land beside the user's attachments;
+        // the row keeps their paths. One that can't be written lives
+        // for this turn only.
+        let saved: Vec<std::path::PathBuf> = self
+            .attachments_dir
+            .as_deref()
+            .map(|dir| {
+                images
+                    .iter()
+                    .filter_map(|image| gertie_core::save_data_url(dir, image))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // What the conversation shows of it: those images, a `show`
+        // call's file, an SVG it wrote.
+        self.note_tool_media(call_id, name, arguments, result, &saved, None);
+        let mut row = None;
         if let Some(session_id) = self.session_id
             && let Ok(db_id) = self.store.append_tool_result_with_images(
                 session_id,
@@ -718,22 +735,11 @@ impl ChatView {
                 name,
                 arguments,
                 result,
-                // A tool's images (#50) land beside the user's
-                // attachments; the row keeps their paths. One that
-                // can't be written lives for this turn only.
-                &self
-                    .attachments_dir
-                    .as_deref()
-                    .map(|dir| {
-                        images
-                            .iter()
-                            .filter_map(|image| gertie_core::save_data_url(dir, image))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
+                &saved,
             )
         {
             self.last_db_id = Some(db_id);
+            row = Some(db_id);
             if let Some(index) = done_index
                 && let Turn::Tool {
                     db_id: turn_db_id, ..
@@ -742,6 +748,9 @@ impl ChatView {
                 *turn_db_id = Some(db_id);
             }
         }
+        // A page the model created (or one on screen it changed)
+        // renders as a mockup, in the background.
+        self.render_written_page(call_id, name, arguments, result, row, cx);
         // The thinking row appears here (item count grew by one), so a
         // reset, not just a scroll, keeps the tail pinned.
         self.sync_list(cx);

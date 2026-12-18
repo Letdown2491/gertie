@@ -46,6 +46,7 @@ fronts, nothing shared over the network.
   model and suggest per-model settings (`memory_writes`, `tool_guidance`). The agent
   can look at its work: `screenshot` renders a page or captures a window, and
   `read_file` on an image shows the picture.
+- **Pictures and mockups in the chat**: images show inline in the conversation (your attachments, screenshots, charts and SVGs the agent makes, images its reply links), and a click opens them full size. An HTML page the agent creates renders as a mockup at desktop and phone width, with Open live for the real page in your browser.
 - **Parallel and worktree chats**: a running turn keeps going while you open another
   conversation from the rail or the sidebar, which mark it running or finished. New worktree chat
   starts a chat in its own `git worktree`, so two agents can edit the

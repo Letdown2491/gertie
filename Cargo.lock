@@ -2341,6 +2341,7 @@ dependencies = [
  "nostr-sdk",
  "oo7",
  "regex",
+ "resvg 0.46.0",
  "serde",
  "serde_json",
  "tempfile",

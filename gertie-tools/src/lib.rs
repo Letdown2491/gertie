@@ -13,6 +13,7 @@ pub mod repo_map;
 pub mod sandbox;
 pub mod screenshot;
 pub mod shape;
+pub mod show;
 pub mod skills;
 pub mod templates;
 pub mod walk;
@@ -647,6 +648,7 @@ pub fn builtin_tools_with(
         Arc::new(Grep { root: root.into() }),
         Arc::new(repo_map::RepoMapTool::new(root)),
         Arc::new(screenshot::Screenshot::new(root)),
+        Arc::new(show::Show::new(root)),
     ];
     let map: std::collections::BTreeMap<String, Arc<dyn Tool>> = tools
         .into_iter()

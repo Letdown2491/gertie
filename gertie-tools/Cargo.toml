@@ -31,6 +31,9 @@ landlock = "0.4"
 libc = "0.2"
 # Images a tool hands the model (#50): decode, scale, re-encode. The
 # version gpui already builds, so no second copy.
+# SVG to pixels, so the model can look at a drawing it made; the
+# version gpui already builds.
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 base64 = "0.22"
 # Same reqwest fork the provider uses: one TLS stack in the binary.

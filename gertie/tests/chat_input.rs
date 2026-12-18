@@ -2104,6 +2104,208 @@ fn a_looser_mode_mid_turn_runs_the_waiting_write_and_the_next() {
     assert!(still.is_none(), "no card left waiting");
 }
 
+/// Pictures in the conversation: an SVG the model writes, a file it
+/// shows, and a local image its reply links all draw inline, and a
+/// click opens the viewer, which the arrows walk and Escape closes.
+#[test]
+fn pictures_the_model_makes_show_in_the_chat_and_open_full_size() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("pictures.toml"),
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"write_file\"\n\
+         arguments = '{\"path\": \"logo.svg\", \"content\": \"<svg xmlns=\\\"http://www.w3.org/2000/svg\\\" width=\\\"8\\\" height=\\\"8\\\"/>\"}'\n\n\
+         [[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"show\"\n\
+         arguments = '{\"path\": \"chart.png\"}'\n\n\
+         [[steps]]\ntext = 'Here is the logo: ![logo](logo.svg)'\n",
+    )
+    .expect("scenario file");
+    let workspace = tempfile::tempdir().expect("workspace dir");
+    // A real one-pixel PNG: the show tool checks the file is there.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(workspace.path().join("chart.png"), PNG).expect("png");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "pictures".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let root = workspace.path().to_path_buf();
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        Some(root.clone()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios, workspace];
+    let view = fixture.view.upgrade().expect("view alive");
+    fixture.cx.update(|cx| {
+        view.update(cx, |chat, cx| {
+            chat.set_mode_for_test(gertie_core::PermissionMode::FullAccess, cx)
+        })
+    });
+    fixture.act(|window, cx| {
+        window.input("draw me a logo", cx);
+        window.press("enter", cx);
+    });
+    pump(&mut fixture, 40);
+
+    let media = fixture.cx.update(|cx| view.read(cx).media_for_test());
+    assert_eq!(
+        media,
+        [root.join("logo.svg"), root.join("chart.png")],
+        "the written SVG (linked again in the reply) and the shown PNG"
+    );
+    // Drawn once each: the SVG at the reply that links it (its write
+    // earlier in the reply is the same file), the PNG where it was
+    // shown.
+    let drawn = fixture.cx.update(|cx| view.read(cx).thumbnails_for_test());
+    assert_eq!(
+        drawn,
+        [(root.join("chart.png"), 0), (root.join("logo.svg"), 0)]
+    );
+    let newest = fixture
+        .cx
+        .update(|cx| view.read(cx).last_thumbnail_for_test())
+        .expect("a thumbnail");
+    fixture.act(|window, cx| window.click(gpui_kit::SharedString::from(newest.clone()), cx));
+    let viewer = |fixture: &mut Fixture| fixture.cx.update(|cx| view.read(cx).viewer_for_test());
+    assert_eq!(
+        viewer(&mut fixture),
+        Some(root.join("logo.svg")),
+        "the reply's picture opens"
+    );
+    fixture.act(|window, cx| window.press("right", cx));
+    assert_eq!(viewer(&mut fixture), Some(root.join("chart.png")));
+    fixture.act(|window, cx| window.press("right", cx));
+    assert_eq!(
+        viewer(&mut fixture),
+        Some(root.join("logo.svg")),
+        "the walk wraps"
+    );
+    fixture.act(|window, cx| window.press("escape", cx));
+    assert_eq!(viewer(&mut fixture), None);
+}
+
+/// A page the model creates shows as a mockup: rendered in the
+/// background at desktop and phone width, each render knowing its page
+/// for "Open live". Needs a Chromium, so it runs by hand (`-- --ignored`);
+/// the workspace lives under HOME, which a Flatpak browser can be given.
+#[test]
+#[ignore]
+fn a_page_the_model_creates_renders_as_a_mockup() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("page.toml"),
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"write_file\"\n\
+         arguments = '{\"path\": \"mock.html\", \"content\": \"<h1>Hello</h1>\"}'\n\n\
+         [[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"screenshot\"\n\
+         arguments = '{\"url\": \"mock.html\", \"width\": 600, \"height\": 400}'\n\n\
+         [[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"screenshot\"\n\
+         arguments = '{\"url\": \"mock.html\", \"width\": 500, \"height\": 400}'\n\n\
+         [[steps]]\ntext = 'Made it.'\n",
+    )
+    .expect("scenario file");
+    let workspace =
+        tempfile::tempdir_in(std::env::var("HOME").expect("HOME")).expect("workspace dir");
+    let root = workspace.path().canonicalize().expect("root");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "page".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        Some(root.clone()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    let attachments = tempfile::tempdir().expect("attachments dir");
+    let view = fixture.view.upgrade().expect("view alive");
+    fixture.cx.update(|cx| {
+        view.update(cx, |chat, _| {
+            chat.set_attachments_dir_for_test(attachments.path())
+        })
+    });
+    fixture.hold = vec![scenarios, workspace, attachments];
+    fixture.cx.update(|cx| {
+        view.update(cx, |chat, cx| {
+            chat.set_mode_for_test(gertie_core::PermissionMode::FullAccess, cx)
+        })
+    });
+    fixture.act(|window, cx| {
+        window.input("mock up a page", cx);
+        window.press("enter", cx);
+    });
+    pump_until(
+        &mut fixture,
+        3000,
+        |fixture| {
+            let view = fixture.view.upgrade().expect("view alive");
+            fixture
+                .cx
+                .update(|cx| view.read(cx).media_for_test().len() == 4)
+        },
+        "the page's two renders and two screenshots",
+    );
+    let media = fixture.cx.update(|cx| view.read(cx).media_for_test());
+    // One page, four pictures, drawn once: the newest, naming the rest.
+    let drawn = fixture.cx.update(|cx| view.read(cx).thumbnails_for_test());
+    assert_eq!(drawn, [(media[3].clone(), 3)], "{media:?}");
+    assert!(
+        media[0].to_string_lossy().ends_with("-desktop.png"),
+        "{media:?}"
+    );
+    assert!(
+        media[1].to_string_lossy().ends_with("-phone.png"),
+        "{media:?}"
+    );
+    let pages = fixture
+        .cx
+        .update(|cx| view.read(cx).page_of_for_test(&media[0]));
+    assert_eq!(pages, Some(root.join("mock.html")));
+    for render in &media[..2] {
+        let _ = std::fs::remove_file(render);
+    }
+}
+
 #[test]
 fn the_sidebar_shows_only_real_conversations() {
     let mut fixture = fixture();
@@ -7450,6 +7652,19 @@ fn an_image_sent_mid_turn_queues_and_rides_with_its_message() {
         b"pixels",
         "the bytes on disk are the screenshot's"
     );
+    // And the conversation shows it under the message.
+    let shown = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .media_for_test()
+    });
+    assert!(
+        shown.contains(&std::path::PathBuf::from(&paths[0])),
+        "{shown:?}"
+    );
 }
 
 /// A live turn parked on a write card (`approve-1`), with steps left
@@ -7806,6 +8021,18 @@ fn an_image_read_file_opens_survives_a_reload() {
     });
     pump(&mut fixture, 60);
     let live_turns = turn_count_of(&mut fixture);
+    // The picture the model opened shows in the chat, from its saved
+    // copy.
+    let shown = fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .media_for_test()
+    });
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].starts_with(attachments.path()));
 
     let session = fixture.store.list_sessions().unwrap()[0].id;
     let rows = fixture.store.load_messages(session).unwrap();
@@ -7864,6 +8091,11 @@ fn an_image_read_file_opens_survives_a_reload() {
     });
     pump(&mut fixture, 10);
     assert_eq!(turn_count_of(&mut fixture), live_turns);
+    let reopened = fixture.cx.update(|cx| view.read(cx).media_for_test());
+    assert_eq!(
+        reopened, shown,
+        "the picture comes back with the conversation"
+    );
     fixture.hold = vec![scenarios, workspace, attachments];
 }
 

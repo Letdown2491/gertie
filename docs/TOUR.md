@@ -61,6 +61,8 @@ Whichever model you pick, the harness does the parts weaker models skip:
   captures a window or the screen, and the agent looks at it. `read_file` on an image
   shows the picture. A model that can't read images gets `vision = false` on its
   endpoint and a note in place of each picture.
+- **Pictures in the chat.** Anything there is to see shows inline: the images you attach, screenshots, charts and SVGs the agent makes, and local images its reply links. Click one to see it full size; the arrow keys walk the conversation's pictures and Escape closes. The agent can put a file in front of you with `show`.
+- **Mockups.** An HTML page the agent creates renders as a mockup at desktop and phone width (offline, so a page styled from a CDN shows unstyled), and renders again when it changes. Open live opens the real page in your browser. `show` on a page renders it on request, and the agent sees the renders too.
 
 `gertie eval memory` and `gertie eval nav` measure each configured model (memory use, and how much faster the map finds code) and suggest settings for it. `gertie eval memory` runs each model with memory, with the files alone and with nothing, so you see what memory adds, and `--runs 3` repeats it to show rates instead of one lucky run. `gertie eval agents`, `state`, `handoff` and `nostr` check the built-in agents' reports, answers about the workspace, long hands-off tasks, and posting only when asked.
 
