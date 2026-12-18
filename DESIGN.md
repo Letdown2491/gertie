@@ -187,6 +187,60 @@ The original "Deferred" row, every item shipped or decided:
 - **Reasoning effort** per endpoint (`reasoning_effort`: low to max), sent as `reasoning_effort` on the OpenAI-compatible wire and `output_config.effort` on the Anthropic wire. Unset sends nothing, so a server that rejects the field never sees it. Mid-stream failure: resume if the provider supports it, else retry the request and show the user exactly what was lost. Every retry visible in the UI, never silent.
 - Per-request model routing and cost/token accounting per session are first-class.
 
+### Endpoints and models
+
+An `[[endpoints]]` entry today fuses the connection (`name`, `base_url`, `wire`, the key)
+with one model (`model`, `context_window`, `vision`, `reasoning_effort`). That is right for
+a host serving one model and wrong for an aggregator, where one connection and one key serve
+many. Repeating the URL and the key per model invites drift: change one copy of `api_key_env`
+and the others quietly rot.
+
+Split them. The endpoint is the connection. The models are a list inside it, each carrying
+the model-scoped fields.
+
+```toml
+[[endpoints]]
+name = "ppq"
+base_url = "https://api.ppq.ai/v1"
+api_key_env = "PPQ_API_KEY"
+model = "glm-5.3-flash"          # the connection's default model
+
+[[endpoints.models]]
+model = "flux-1.1-pro"
+output = "image"
+
+[[endpoints.models]]
+model = "gemini-2.5-flash-image"
+output = "image"
+```
+
+A reference to an endpoint stays a bare name and means its default model, so every existing
+config keeps working untouched: `default_endpoint`, `scout_endpoint`, `extract_endpoint` and
+an agent's `endpoint` are bare names today and keep their meaning. A qualified
+`"ppq/flux-1.1-pro"` names one model inside the connection, the same `name/model` the
+provider already prints in its label.
+
+The connection keeps `name`, `base_url`, `wire`, `api_key`, `api_key_env`. The model keeps
+`model`, `context_window`, `vision`, `reasoning_effort`, `stall_timeout_secs`, `memory_writes`,
+`tool_guidance`, `workspace_state`, and the new `output`.
+
+The model-scoped fields keep their per-entry meaning. On a model inside a connection they
+describe that model and override nothing. `discover` already keys the context window on
+`(base_url, model)`, the same seam this makes explicit.
+
+**Fallback stays per connection.** `resolved_endpoints()` walks the list as a fallback chain,
+and a dead connection falls through to the next connection, never to a different model on the
+same connection and never across `output`. A chat turn that loses its endpoint must not be
+answered by an image model. Models are addressed by name, not queued for fallback. The chain
+also dedups and compares by `name`, so a model entry must never join it under a bare name.
+
+`output` is the one new model field, `"text"` (default) or `"image"`. It says which models can
+make a picture, so an image tool is offered only when such a model is configured.
+
+The settings editor is the cost. `EndpointDraft` is flat, one model per entry, so the endpoint
+form grows a nested model list with its own add and remove. The config parsing change is small;
+the editor is the work.
+
 ## Configuration & secrets
 
 - **TOML**, layered: built-in defaults → `~/.config/gertie/config.toml` → the project

@@ -306,7 +306,7 @@ impl Bootstrap {
             let endpoint = config
                 .endpoints
                 .iter()
-                .find(|e| e.name == name)
+                .find(|e| e.name == name && !e.is_image_output())
                 .map(|e| e.resolve())?;
             let provider = gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).ok()?;
             return Some(Arc::new(provider));
@@ -590,6 +590,7 @@ impl Bootstrap {
         let sandbox = config.sandbox_for(&workspace_root, overlay.as_ref());
         let mut tools = gertie_tools::builtin_tools_with(&workspace_root, sandbox);
         without_repo_map(&mut tools, &config);
+        insert_image_tool(&mut tools, &config, &workspace_root);
         let mut root_independent: Vec<String> = Vec::new();
 
         // Skills: user dir + project dir (project overrides by name),
@@ -945,6 +946,7 @@ impl Bootstrap {
         let sandbox = config.sandbox_for(&root, overlay.as_ref());
         let mut tools = gertie_tools::builtin_tools_with(&root, sandbox);
         without_repo_map(&mut tools, &self.live_config());
+        insert_image_tool(&mut tools, &self.live_config(), &root);
         {
             let map = Arc::get_mut(&mut tools).expect("registry not yet shared");
             for (name, tool) in self.shared.read().unwrap().iter() {
@@ -1181,6 +1183,34 @@ fn render_memory_index(memory: &gertie_core::MemoryStore) -> Option<String> {
 /// or view only with remember as the one write path.
 /// The repo map off (`[repo_map] enabled = false`) takes its tool with
 /// it: a comparison without the map must not keep half of it.
+/// Registers `generate_image` when an image endpoint resolves. Root-bound
+/// on purpose: the picture is saved under the workspace it was asked for
+/// in, so the tool rebuilds with every root rather than riding `shared`
+/// like the root-independent web tools. Absent an image endpoint the tool
+/// is still registered but [`offered`](gertie_core::Tool::offered) is
+/// false, so it never enters a turn's tool list, the same
+/// gracefully-disabled shape `web_search` keeps.
+fn insert_image_tool(
+    tools: &mut gertie_core::ToolRegistry,
+    config: &crate::config::Config,
+    root: &Path,
+) {
+    let endpoint =
+        config
+            .resolve_image_endpoint()
+            .map(|endpoint| gertie_tools::imagegen::ImageEndpoint {
+                base_url: endpoint.base_url,
+                model: endpoint.model,
+                api_key: endpoint.api_key,
+                wire: endpoint.wire.as_str().to_string(),
+            });
+    let map = Arc::get_mut(tools).expect("registry not yet shared");
+    map.insert(
+        "generate_image".into(),
+        Arc::new(gertie_tools::imagegen::GenerateImage::new(endpoint, root)),
+    );
+}
+
 fn without_repo_map(tools: &mut gertie_core::ToolRegistry, config: &crate::config::Config) {
     if config.repo_map_budget().is_none()
         && let Some(map) = Arc::get_mut(tools)
@@ -1336,7 +1366,11 @@ fn agent_types(
             continue;
         }
         let endpoint = match &agent.endpoint {
-            Some(name) => match config.endpoints.iter().find(|e| &e.name == name) {
+            Some(name) => match config
+                .endpoints
+                .iter()
+                .find(|e| &e.name == name && !e.is_image_output())
+            {
                 Some(endpoint_config) => {
                     let mut resolved = endpoint_config.resolve();
                     if let Some(model) = &agent.model {
@@ -1345,10 +1379,17 @@ fn agent_types(
                     Some(resolved)
                 }
                 None => {
-                    warnings.push(format!(
-                        "agent {}: endpoint {name:?} is not configured, skipping",
-                        agent.name
-                    ));
+                    let named = config.endpoints.iter().find(|e| &e.name == name);
+                    warnings.push(match named {
+                        Some(_) => format!(
+                            "agent {}: endpoint {name:?} is an image model, skipping",
+                            agent.name
+                        ),
+                        None => format!(
+                            "agent {}: endpoint {name:?} is not configured, skipping",
+                            agent.name
+                        ),
+                    });
                     continue;
                 }
             },
@@ -1706,6 +1747,7 @@ mod tests {
             tool_guidance: None,
             vision: None,
             workspace_state: None,
+            output: None,
         });
         let mut seat = crate::config::AgentConfig {
             name: "council-anthropic".into(),

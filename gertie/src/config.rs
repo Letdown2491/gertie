@@ -488,6 +488,13 @@ pub struct EndpointConfig {
     /// e.g. `https://api.ppq.ai/v1`
     pub base_url: String,
     pub model: String,
+    /// What this model produces: "text" (the default, a chat model) or
+    /// "image" (a model that generates pictures). An image endpoint
+    /// never joins the chat chain; the `generate_image` tool talks to
+    /// it instead, so a picture model can sit beside the chat model in
+    /// the same config without ever answering a turn.
+    #[serde(default)]
+    pub output: Option<String>,
     /// Which wire protocol to speak: `openai` (default) or `anthropic`.
     #[serde(default)]
     pub wire: Option<String>,
@@ -612,6 +619,17 @@ impl EndpointConfig {
     /// [`workspace_state`](Self::workspace_state), on when absent.
     pub fn workspace_state_in_force(&self) -> bool {
         self.workspace_state.unwrap_or(true)
+    }
+
+    /// Whether this endpoint's model generates images rather than
+    /// answering turns ([`output`](Self::output) == "image"). Such an
+    /// endpoint stays out of the chat chain and out of the scout and
+    /// extraction routing; the `generate_image` tool is its only
+    /// caller. Any other value (or absent) reads as a text model.
+    pub fn is_image_output(&self) -> bool {
+        self.output
+            .as_deref()
+            .is_some_and(|output| output.eq_ignore_ascii_case("image"))
     }
 
     /// [`tool_guidance`](Self::tool_guidance) parsed, standard when
@@ -1054,14 +1072,28 @@ impl Config {
     /// that is configured.
     pub fn scout_endpoint(&self) -> Option<&EndpointConfig> {
         let name = self.routing.as_ref()?.scout_endpoint.as_deref()?;
-        self.endpoints.iter().find(|endpoint| endpoint.name == name)
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == name && !endpoint.is_image_output())
     }
 
-    /// A warning when `[routing] scout_endpoint` names no endpoint.
+    /// A warning when `[routing] scout_endpoint` names no usable
+    /// endpoint: either it is not configured, or it is an image model
+    /// that cannot read or search.
     pub fn scout_warning(&self) -> Option<String> {
         let name = self.routing.as_ref()?.scout_endpoint.as_deref()?;
-        self.scout_endpoint().is_none().then(|| {
-            format!("routing: scout_endpoint {name:?} is not configured, the leader does its work")
+        if self.scout_endpoint().is_some() {
+            return None;
+        }
+        let named = self.endpoints.iter().find(|endpoint| endpoint.name == name);
+        Some(match named {
+            Some(_) => format!(
+                "routing: scout_endpoint {name:?} is an image model, it cannot read or search, \
+                 the leader does its work"
+            ),
+            None => format!(
+                "routing: scout_endpoint {name:?} is not configured, the leader does its work"
+            ),
         })
     }
 }
@@ -1529,7 +1561,14 @@ impl Config {
                     .iter()
                     .find(|endpoint| &endpoint.name == name)
             })
-            .or_else(|| self.endpoints.first())?;
+            // A named default that is an image model must not answer
+            // turns; fall through to the first text endpoint instead.
+            .filter(|endpoint| !endpoint.is_image_output())
+            .or_else(|| {
+                self.endpoints
+                    .iter()
+                    .find(|endpoint| !endpoint.is_image_output())
+            })?;
 
         Some(chosen.resolve())
     }
@@ -1537,13 +1576,18 @@ impl Config {
     /// Every configured endpoint, keys resolved, in fallback order: the
     /// selected one first, then the rest in listed order. When an
     /// endpoint dies before producing content, the provider walks this
-    /// list.
+    /// list. Image-output endpoints are left out: they generate
+    /// pictures, they never answer a turn, so they must never join the
+    /// chain the provider falls back through.
     pub fn resolved_endpoints(&self) -> Vec<gertie_providers::Endpoint> {
         let mut ordered = Vec::new();
         if let Some(first) = self.selected_endpoint() {
             ordered.push(first);
         }
         for endpoint in &self.endpoints {
+            if endpoint.is_image_output() {
+                continue;
+            }
             let resolved = endpoint.resolve();
             if !ordered
                 .iter()
@@ -1553,6 +1597,24 @@ impl Config {
             }
         }
         ordered
+    }
+
+    /// The endpoint `generate_image` talks to: the first image-output
+    /// endpoint with a key resolved, else the first image-output one
+    /// (its missing key is then the tool's own clear error). None when
+    /// no image model is configured at all, the tool then explains how
+    /// to add one. Deliberately outside [`resolved_endpoints`]: an
+    /// image model is reached by the tool, never by the chat chain.
+    pub fn resolve_image_endpoint(&self) -> Option<gertie_providers::Endpoint> {
+        let images = || {
+            self.endpoints
+                .iter()
+                .filter(|endpoint| endpoint.is_image_output())
+        };
+        images()
+            .map(|endpoint| endpoint.resolve())
+            .find(|endpoint| endpoint.api_key.is_some())
+            .or_else(|| images().next().map(|endpoint| endpoint.resolve()))
     }
 
     /// Keys sitting in plaintext config are allowed but get called out,
@@ -1735,6 +1797,7 @@ mod tests {
             tool_guidance: None,
             vision: None,
             workspace_state: None,
+            output: None,
         }
     }
 
@@ -1762,6 +1825,52 @@ mod tests {
             .map(|endpoint| endpoint.resolve().stall_limit().as_secs())
             .collect();
         assert_eq!(limits, vec![600, 180, 180]);
+    }
+
+    /// An image model answers no turn: it stays out of the provider
+    /// chain and of the selected default, and is reachable only through
+    /// `resolve_image_endpoint`, so a chat never falls back onto a
+    /// picture model and `generate_image` always has its one target.
+    #[test]
+    fn an_image_endpoint_never_joins_the_chat_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "default_endpoint = \"images\"\n\n\
+             [[endpoints]]\nname = \"images\"\nbase_url = \"http://x\"\nmodel = \"gpt-image-1\"\n\
+             output = \"image\"\n\n\
+             [[endpoints]]\nname = \"chat\"\nbase_url = \"http://x\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+
+        // The named default is an image model, so selection falls
+        // through to the first text endpoint, never the picture one.
+        assert_eq!(config.selected_endpoint().unwrap().name, "chat");
+        let chain: Vec<String> = config
+            .resolved_endpoints()
+            .into_iter()
+            .map(|endpoint| endpoint.name)
+            .collect();
+        assert_eq!(chain, vec!["chat".to_string()]);
+        // The tool's own target is the image model.
+        assert_eq!(config.resolve_image_endpoint().unwrap().name, "images");
+    }
+
+    /// With no image endpoint the tool has no target, and the config
+    /// says so rather than handing it a chat model to POST pixels at.
+    #[test]
+    fn no_image_endpoint_means_no_image_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[[endpoints]]\nname = \"chat\"\nbase_url = \"http://x\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert!(config.resolve_image_endpoint().is_none());
     }
 
     #[test]
@@ -2570,6 +2679,7 @@ default_mode = "full_access"
             tool_guidance: None,
             vision: None,
             workspace_state: None,
+            output: None,
         });
         config.default_endpoint = Some("ppq".into());
         // No env mutation (unsafe under edition 2024), the variable is

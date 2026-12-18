@@ -276,6 +276,7 @@ impl ChatView {
             tool_guidance: None,
             vision: None,
             workspace_state: None,
+            output: None,
         };
         let saved = self
             .settings_panel

@@ -59,6 +59,10 @@ struct EndpointDraft {
     vision: Option<bool>,
     workspace_state: Option<bool>,
     stall_timeout_secs: Option<u64>,
+    /// "image" marks an image-generation model: carried through, never
+    /// offered on the form, so a save can't turn a picture model into
+    /// a chat one by dropping the field.
+    output: Option<String>,
 }
 
 impl EndpointDraft {
@@ -77,6 +81,7 @@ impl EndpointDraft {
             vision: endpoint.vision,
             workspace_state: endpoint.workspace_state,
             stall_timeout_secs: endpoint.stall_timeout_secs,
+            output: endpoint.output.clone(),
         }
     }
 
@@ -96,6 +101,7 @@ impl EndpointDraft {
             tool_guidance: self.tool_guidance.clone(),
             vision: self.vision,
             workspace_state: self.workspace_state,
+            output: self.output.clone(),
         }
     }
 }
@@ -644,6 +650,7 @@ impl SettingsPanelView {
                 tool_guidance: None,
                 vision: None,
                 workspace_state: None,
+                output: None,
             });
         let mut field = |value: String, placeholder: &'static str, masked: bool| {
             let state = cx.new(|cx| {
@@ -728,6 +735,7 @@ impl SettingsPanelView {
                 tool_guidance: None,
                 vision: None,
                 workspace_state: None,
+                output: None,
             }
             .resolve()
         })
@@ -910,6 +918,10 @@ impl SettingsPanelView {
                 .editing
                 .and_then(|index| self.endpoints.get(index))
                 .and_then(|endpoint| endpoint.workspace_state),
+            output: form
+                .editing
+                .and_then(|index| self.endpoints.get(index))
+                .and_then(|endpoint| endpoint.output.clone()),
         };
         match form.editing {
             Some(index) => self.endpoints[index] = draft,
@@ -1453,6 +1465,13 @@ fn endpoint_row(
         ))
         .child(chip(key_note.to_string(), key_color))
         .children(ctx_note.map(|note| chip(note, pal.text_muted)))
+        .children(
+            draft
+                .output
+                .as_deref()
+                .is_some_and(|output| output.eq_ignore_ascii_case("image"))
+                .then(|| chip("image · generate_image only".to_string(), pal.text_muted)),
+        )
         .child(
             trash_button(format!("remove-endpoint-{index}")).on_click(cx.listener(
                 move |this, _, _, cx| {

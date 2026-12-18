@@ -37,6 +37,17 @@ impl Wire {
             _ => None,
         }
     }
+
+    /// The name [`parse`](Self::parse) reads back: the config's own
+    /// spelling, so a wire that round-trips is the wire that was asked
+    /// for.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAI => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Replay => "replay",
+        }
+    }
 }
 
 /// How hard the model reasons before it answers (#132): sent as

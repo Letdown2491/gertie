@@ -47,7 +47,7 @@ fronts, nothing shared over the network.
   can look at its work: `screenshot` renders a page or captures a window,
   `read_file` on an image shows the picture, and `show` hands it its own drawing or
   page as a picture while putting it in front of you.
-- **Pictures and mockups in the chat**: images show inline in the conversation (your attachments, screenshots, charts and SVGs the agent makes, images its reply links), and a click opens them full size. An HTML page the agent creates renders as a mockup at desktop and phone width, with Open live for the real page in your browser.
+- **Pictures and mockups in the chat**: images show inline in the conversation (your attachments, screenshots, charts and SVGs the agent makes, images its reply links), and a click opens them full size. An HTML page the agent creates renders as a mockup at desktop and phone width, with Open live for the real page in your browser. With an image model configured (`output = "image"` on an endpoint), the agent can draw a new picture with `generate_image`, saved into the workspace.
 - **Settings that apply at once**: every change in Settings, and every switch of the permission level, reaches the chat right away, a running turn at its next step, with no restart. Each chat keeps its own permission level.
 - **Notifications when you're elsewhere**: while Gertie's window isn't focused, a desktop notification says a chat is waiting on you or that a long turn ended. A click opens that chat, and coming back to Gertie clears them. Choose All, Waiting (only when a chat needs you) or Off in Settings, Chat.
 - **Parallel and worktree chats**: a running turn keeps going while you open another

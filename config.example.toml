@@ -27,6 +27,21 @@ api_key_env = "MY_API_KEY"
 #                            # nothing and the provider's default applies.
 #                            # Most of a slow turn is thinking: lower is
 #                            # faster and cheaper, higher for hard work
+# output = "text"            # what this model produces: "text" (the
+#                            # default, a chat model) or "image" (a
+#                            # picture model). An image endpoint never
+#                            # answers a turn and never joins the fallback
+#                            # chain; the generate_image tool is its only
+#                            # caller. Add one to let gertie draw.
+
+# An image model: gertie calls it only through generate_image, saves
+# the picture into the workspace and shows it to you.
+# [[endpoints]]
+# name = "images"
+# base_url = "https://your-provider.example/v1"
+# model = "the-image-model-id"
+# output = "image"
+# api_key_env = "MY_API_KEY"
 
 # A local model needs no key:
 # [[endpoints]]

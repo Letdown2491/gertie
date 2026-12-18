@@ -147,6 +147,15 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         }
     }
 
+    // Image models sit outside the chat chain: generate_image is their
+    // only caller. A missing key is not "not ready" (chat still works),
+    // but the tool would fail, so name the fix. Printed even when no
+    // chat endpoint is configured, since an image model is its own
+    // thing and can be the only one set up.
+    for line in image_lines(config.endpoints.iter()) {
+        println!("{line}");
+    }
+
     // MCP servers.
     if config.mcp_servers.is_empty() {
         println!("mcp         none configured");
@@ -509,6 +518,32 @@ fn dream_line(days_since: Option<u64>, cadence: u64) -> String {
     }
 }
 
+/// The image-model lines doctor prints: one per image-output endpoint,
+/// or a single "none" line. An image model never answers a turn, so
+/// chat still works without one; the only failure is a missing key,
+/// which the line names.
+fn image_lines<'a>(
+    endpoints: impl Iterator<Item = &'a crate::config::EndpointConfig>,
+) -> Vec<String> {
+    let images: Vec<&crate::config::EndpointConfig> = endpoints
+        .filter(|endpoint| endpoint.is_image_output())
+        .collect();
+    if images.is_empty() {
+        return vec!["images      none configured, generate_image is off".to_string()];
+    }
+    images
+        .into_iter()
+        .map(|endpoint| {
+            let key = if endpoint.resolve().api_key.is_some() {
+                "key ok"
+            } else {
+                "✗ no key, export it or generate_image fails"
+            };
+            format!("images      {} · {} ({key})", endpoint.name, endpoint.model)
+        })
+        .collect()
+}
+
 /// The memory health summary as doctor prints it (#127).
 fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
     if health.current + health.replaced + health.retired == 0 {
@@ -614,6 +649,50 @@ mod tests {
                 "            25 current never used by a session (recall, search or read), 4 of them passed over in 5+ sessions (dreaming reviews them for archiving)",
                 "            2 replaced within a week of being written",
                 "            add proposals (extracted): 9 of 12 accepted",
+            ]
+        );
+    }
+
+    /// An image endpoint is reported apart from chat, keyed or not.
+    #[test]
+    fn the_image_line_names_the_model_and_the_key() {
+        use crate::config::EndpointConfig;
+        let endpoint =
+            |name: &str, model: &str, output: Option<&str>, key: Option<&str>| EndpointConfig {
+                name: name.into(),
+                base_url: "https://example.test/v1".into(),
+                model: model.into(),
+                wire: None,
+                api_key: key.map(str::to_string),
+                api_key_env: None,
+                context_window: None,
+                reasoning_effort: None,
+                memory_writes: None,
+                tool_guidance: None,
+                vision: None,
+                workspace_state: None,
+                stall_timeout_secs: None,
+                output: output.map(str::to_string),
+            };
+        let chat = endpoint("ppq", "glm-5.3", None, Some("k"));
+        let image = endpoint("images", "flux-1", Some("image"), Some("k"));
+        let keyless = endpoint("images2", "flux-2", Some("IMAGE"), None);
+
+        // No image endpoint: one honest "off" line.
+        assert_eq!(
+            image_lines(std::iter::once(&chat)),
+            vec!["images      none configured, generate_image is off"]
+        );
+        // A chat endpoint never shows up as an image line.
+        let lines = image_lines([&chat, &image].into_iter());
+        assert_eq!(lines, vec!["images      images · flux-1 (key ok)"]);
+        // Case-insensitive, and a missing key says so.
+        let lines = image_lines([&image, &keyless].into_iter());
+        assert_eq!(
+            lines,
+            vec![
+                "images      images · flux-1 (key ok)",
+                "images      images2 · flux-2 (✗ no key, export it or generate_image fails)",
             ]
         );
     }
