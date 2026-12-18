@@ -270,7 +270,7 @@ Fourteen built-ins, each done well; MCP fills the rest:
 `read_file` · `write_file` · `edit_file` (search/replace with occurrence validation) · `bash` ·
 `glob` · `grep` · `web_fetch` (reqwest + readability extraction) · `web_search` (pluggable
 backend: Brave/Exa/SearXNG; **gracefully disabled with a clear message when no backend is
-configured**) · `search_history` (native, FTS5 over our own session DB) · `memory` (the
+configured**) · `search_history` (native, FTS5 over our own session DB; an earlier search's results never match, and a worker's rows rank below the conversation, #121) · `memory` (the
 `memory_20250818` command surface over both memory tiers, mutation audited to the index's
 own trail) · `search_memory` (FTS5 over the derived sidecar, ranked pointers) · `remember`
 (the structured write path: add, supersede, update, archive, link as a JSON schema, applied
