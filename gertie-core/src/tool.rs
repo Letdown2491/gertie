@@ -162,6 +162,15 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether a call may run at the same time as its neighbours in one
+    /// reply (#134): the model asked for them together, and none can
+    /// change what another sees. Opt-in, because "changes nothing" is
+    /// not the same as "touches nothing shared": a tool that writes
+    /// memory or the session's own state runs alone, as before.
+    fn alongside(&self) -> bool {
+        false
+    }
+
     /// Hard policy vet, consulted *before* the permission prompt: an Err
     /// blocks the call outright, no approve button exists for it. This is
     /// for things no user should have to see a card for (fork bombs,

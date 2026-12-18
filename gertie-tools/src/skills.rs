@@ -167,6 +167,11 @@ struct LoadArgs {
 }
 
 impl Tool for LoadSkill {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "load_skill"
     }

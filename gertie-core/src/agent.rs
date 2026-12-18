@@ -646,6 +646,15 @@ impl Tool for AgentTool {
         true
     }
 
+    /// A worker that can only read (explore, plan, review, research,
+    /// librarian) runs beside the others the leader asked for in the
+    /// same reply (#134): they are minutes each, and none can change
+    /// what another reads. One that can edit or run commands waits its
+    /// turn.
+    fn alongside(&self) -> bool {
+        self.worker_tools.values().all(|tool| !tool.mutates())
+    }
+
     fn run<'a>(
         &'a self,
         arguments: &'a str,
@@ -1392,6 +1401,74 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
             Box::pin(async { Ok(String::new()) })
         }
+    }
+
+    /// #134: a worker that can only read runs beside the leader's
+    /// other calls; one that can change things waits its turn.
+    #[test]
+    fn only_a_reading_worker_runs_alongside() {
+        struct Writes;
+        impl Tool for Writes {
+            fn name(&self) -> &'static str {
+                "write_file"
+            }
+            fn description(&self) -> String {
+                "writes".into()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn mutates(&self) -> bool {
+                true
+            }
+            fn run<'a>(
+                &'a self,
+                _arguments: &'a str,
+            ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+                Box::pin(async { Ok(String::new()) })
+            }
+        }
+        let all: ToolRegistry = Arc::new(
+            [
+                (
+                    "read_file".to_string(),
+                    Arc::new(NoopTool { name: "read_file" }) as Arc<dyn Tool>,
+                ),
+                ("write_file".to_string(), Arc::new(Writes) as Arc<dyn Tool>),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        // Never asked for anything: the test reads a flag, it runs
+        // no turn.
+        struct Silent;
+        impl crate::Provider for Silent {
+            fn stream(&self, _request: crate::Request) -> BoxStream<'static, crate::Event> {
+                Box::pin(futures_util::stream::iter(Vec::new()))
+            }
+        }
+        let worker = |tools: Option<Vec<String>>| {
+            AgentTool::new(
+                AgentType {
+                    name: "worker".into(),
+                    description: "does the thing".into(),
+                    system_prompt: "work hard".into(),
+                    tools,
+                },
+                Arc::new(Silent),
+                &all,
+                None,
+                Arc::new(PermissionBroker::new()),
+                None,
+                std::env::temp_dir(),
+                None,
+                crate::SessionScope::new(),
+                ModeScope::new(),
+                false,
+            )
+        };
+        assert!(worker(Some(vec!["read_file".into()])).alongside());
+        assert!(!worker(None).alongside(), "it can write, so it runs alone");
     }
 
     #[test]

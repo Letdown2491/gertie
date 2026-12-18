@@ -400,6 +400,11 @@ impl TurnSpec {
 /// Tools and turn steps faster than this stay out of the timing log
 /// (#135): the log is capped, and a turn's slow time is never its
 /// instant reads.
+/// How many calls of one reply run at once (#134): enough for the
+/// explorers a leader sends out together, few enough that a provider's
+/// rate limit isn't the next wait.
+const ALONGSIDE: usize = 4;
+
 const SLOW_TOOL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A turn's bounds in the timing log (#135): "started" on creation,
@@ -1035,11 +1040,81 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             };
             let mut check_outcome: Option<CheckVerdict> = None;
 
-            for call in calls {
+            // Calls that may share the wait (#134): a tool that only
+            // reads, or a reading worker, and nothing that owes a card.
+            // A call the human must answer runs alone, as before, so a
+            // card never waits behind work it might have stopped.
+            let runs_alongside = |call: &ToolCall| -> bool {
+                let Some(tool) = tools.get(&call.name) else {
+                    return false;
+                };
+                if call.name == "ask_user" || !tool.alongside() || tool.vet(&call.arguments).is_err()
+                {
+                    return false;
+                }
+                if !(tool.mutates() || tool.asks() || tool.always_asks()) {
+                    return true;
+                }
+                // The mode settles it with no card: the same rule as
+                // `pre_approved` below, for a call that checkpoints
+                // nothing.
+                !resumed_ids.contains(&call.id)
+                    && !tool.always_asks()
+                    && checkpoint_path(&call.arguments, workspace_root.as_deref()).is_none()
+                    && permission_mode.auto_allows(
+                        false,
+                        !tool.third_party() && tool.contained(&call.arguments),
+                        tool.third_party(),
+                    )
+            };
+            let mut ran_ahead: std::collections::HashMap<
+                String,
+                (crate::tool::ToolResult, Vec<String>),
+            > = std::collections::HashMap::new();
+
+            for at in 0..calls.len() {
+                let call = calls[at].clone();
+                // The first of a run of calls that may share the wait
+                // starts them all; their results still land in the
+                // order the model asked, below.
+                if !ran_ahead.contains_key(&call.id) && runs_alongside(&call) {
+                    let run: Vec<ToolCall> = calls[at..]
+                        .iter()
+                        .take_while(|call| runs_alongside(call))
+                        .cloned()
+                        .collect();
+                    if run.len() > 1 {
+                        for call in &run {
+                            yield LoopEvent::ToolCallStarted { call: call.clone() };
+                        }
+                        let finished: Vec<_> = futures_util::stream::iter(run.iter().cloned().map(|call| {
+                            // Each owns its call and handle: the stream
+                            // can't hold borrows across its own yields.
+                            let tool = tools[&call.name].clone();
+                            let progress = worker_progress.clone();
+                            async move {
+                                let ran_at = std::time::Instant::now();
+                                let out = tool.run_with_images(&call, &progress, turn_token).await;
+                                (call, out, ran_at.elapsed())
+                            }
+                        }))
+                        .buffered(ALONGSIDE)
+                        .collect()
+                        .await;
+                        for (call, out, took) in finished {
+                            log_tool(prompt_source, &call.name, took);
+                            ran_ahead.insert(call.id.clone(), out);
+                        }
+                    }
+                }
                 // Images a tool produced (#50): only a tool that ran
                 // fills this, a refusal or a denial carries none.
                 let mut images: Vec<String> = Vec::new();
-                let result = match tools.get(&call.name) {
+                let result = if let Some((ran, produced)) = ran_ahead.remove(&call.id) {
+                    images = produced;
+                    ran
+                } else {
+                match tools.get(&call.name) {
                     None => Err(format!("unknown tool: {}", call.name)),
                     Some(_) if call.name == "ask_user" => {
                         // The structured question: the model asks the
@@ -1270,6 +1345,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             ran
                         }
                     }
+                }
                 };
                 let mut result = match result {
                     Ok(text) => crate::strip_invisible(&text),
@@ -2448,6 +2524,161 @@ mod tests {
                 serde_json::json!({"command": "create", "path": "project/a.md"})
             )),
             None
+        );
+    }
+
+    /// Two reads that only finish together (#134): the waiter is
+    /// pending until the signaller has run, so a loop that runs one
+    /// call after another never finishes the turn.
+    struct Rendezvous {
+        name: &'static str,
+        waits: bool,
+        met: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Tool for Rendezvous {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn description(&self) -> String {
+            "stub".into()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        fn alongside(&self) -> bool {
+            true
+        }
+
+        fn run<'a>(
+            &'a self,
+            _arguments: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            let met = self.met.clone();
+            let waits = self.waits;
+            let name = self.name;
+            Box::pin(futures_util::future::poll_fn(move |cx| {
+                use std::sync::atomic::Ordering;
+                if waits && !met.load(Ordering::SeqCst) {
+                    // Asks to be polled again, as any real wait does.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                met.store(true, Ordering::SeqCst);
+                Poll::Ready(Ok(format!("{name} done")))
+            }))
+        }
+    }
+
+    fn rendezvous(met: &Arc<std::sync::atomic::AtomicBool>) -> [Arc<dyn Tool>; 3] {
+        let tool = |name, waits| -> Arc<dyn Tool> {
+            Arc::new(Rendezvous {
+                name,
+                waits,
+                met: met.clone(),
+            })
+        };
+        [
+            tool("waiter", true),
+            tool("signaller", false),
+            tool("later", false),
+        ]
+    }
+
+    fn call_event(id: &str, name: &str) -> Event {
+        Event::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    /// #134: reads the model asked for in one reply run together, and
+    /// their results still come back in the order it asked.
+    #[test]
+    fn reads_asked_together_run_together_and_answer_in_order() {
+        let met = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    call_event("w", "waiter"),
+                    call_event("s", "signaller"),
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (spec, broker) = turn(provider, registry(&rendezvous(&met)), history.clone(), "go");
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        let results: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::ToolResult { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, ["waiter", "signaller"]);
+        assert_eq!(tool_result(&events, "waiter"), "waiter done");
+        let history = crate::testing::block_on(history.lock());
+        let ids: Vec<_> = history
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(ids, ["w", "s"], "history keeps the asked order");
+    }
+
+    /// #134: a call that changes something runs alone, between the
+    /// reads before it and the reads after it.
+    #[test]
+    fn a_change_between_reads_runs_alone() {
+        let met = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    call_event("w", "waiter"),
+                    call_event("s", "signaller"),
+                    call_event("e", "write_file"),
+                    call_event("l", "later"),
+                    Event::Done,
+                ],
+                vec![Event::Token { delta: "ok".into() }, Event::Done],
+            ]),
+        });
+        let [waiter, signaller, later] = rendezvous(&met);
+        let write: Arc<dyn Tool> = Arc::new(StubTool::new("write_file", true, "written"));
+        let (spec, broker) = turn(
+            provider,
+            registry(&[waiter, signaller, write, later]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        let order: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::ToolCallStarted { call } => Some(format!("start {}", call.name)),
+                LoopEvent::ToolResult { name, .. } => Some(format!("done {name}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "start waiter",
+                "start signaller",
+                "done waiter",
+                "done signaller",
+                "done write_file",
+                "start later",
+                "done later",
+            ],
+            "the write waits for the reads, and the read after it for the write"
         );
     }
 

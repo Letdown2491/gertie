@@ -401,6 +401,11 @@ impl WebSearch {
 }
 
 impl Tool for WebSearch {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "web_search"
     }
@@ -548,6 +553,11 @@ impl SearchHistory {
 }
 
 impl Tool for SearchHistory {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "search_history"
     }
@@ -616,6 +626,11 @@ impl ReadSession {
 }
 
 impl Tool for ReadSession {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "read_session"
     }

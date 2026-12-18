@@ -682,6 +682,11 @@ fn read_image(path: &Path, label: &str) -> Result<(String, String), String> {
 }
 
 impl Tool for ReadFile {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "read_file"
     }
@@ -1160,6 +1165,11 @@ fn run_bash(
 }
 
 impl Tool for Glob {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "glob"
     }
@@ -1266,6 +1276,11 @@ fn glob_files(root: &Path, pattern: &str) -> ToolResult {
 const GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Tool for Grep {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "grep"
     }

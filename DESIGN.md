@@ -280,6 +280,8 @@ directories, a directory's files and their top-level symbols, or a file's signat
 line numbers; Rust, Python, Go, JavaScript, TypeScript) · `screenshot` (a URL rendered in
 headless Chromium, or a window, or the whole screen; below).
 
+**Calls asked for together run together (#134).** When one reply asks for several calls in a row that only read (`read_file`, `glob`, `grep`, `repo_map`, `search_memory`, `search_history`, `read_session`, `web_search`, `load_skill`, and reading workers), they start at once, up to four, and their results enter history in the order the model asked. A tool opts in with `Tool::alongside`; the default is no, because changing no file is not the same as touching nothing shared (`remember` and `status` write state). A call that changes something, or owes a card, runs alone, so a write never overlaps a read of the file it changes and a card never waits behind work it might have stopped. Every system prompt asks for independent calls in one reply for the same reason: the round trip is most of the wait.
+
 **Tools can show the model pictures (#50).** A tool result carries images beside its text
 (`Tool::run_with_images`; the default adds none). `read_file` on a png, jpg, gif or webp
 returns the picture instead of a decode error. Every image passes `images::fit` first: the
@@ -610,7 +612,7 @@ the ledger is how gertie checks them against itself.
   in its own turn before it reports. The leader's check counts only the leader's own edit
   calls, so without this a delegated edit was never checked; the worker also holds the
   context to fix a failure.
-- **Concurrency**: parent may launch multiple `agent` calls per turn; default cap 4 (configurable).
+- **Concurrency (#134)**: a worker that can only read (explore, plan, review, research, librarian, or a config type whose tools change nothing) runs beside the leader's other calls in the same reply, up to four at once, when the mode needs no card for it. A worker that can edit or run commands, or one waiting on your OK, runs alone. Results go back in the order the leader asked.
 - **Model routing**: inherit parent model by default; per-type override in `gertie.toml`
   (e.g. `explore` on a cheap fast model, synthesis on the strong model).
 - **Persistence**: every subagent run is a child session row (parent ID, type, prompt, report)

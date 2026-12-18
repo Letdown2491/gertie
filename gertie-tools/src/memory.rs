@@ -1048,6 +1048,11 @@ impl SearchMemory {
 }
 
 impl Tool for SearchMemory {
+    /// Reads only: it may run beside the reply's other reads (#134).
+    fn alongside(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "search_memory"
     }
