@@ -92,6 +92,10 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                 let url = short(&field("url"), 96);
                 tense(format!("Fetching {url}"), format!("Fetched {url}"))
             }
+            "show" => {
+                let path = field("path");
+                tense(format!("Showing `{path}`"), format!("Showed `{path}`"))
+            }
             "screenshot" => {
                 // The source the capture names: the page, the window,
                 // or the screen.
@@ -427,6 +431,10 @@ mod tests {
             "Running `rm -rf x`…"
         );
         assert_eq!(action_label("bash", "not json", false), "Ran bash");
+        assert_eq!(
+            action_label("show", r#"{"path": "site/index.html"}"#, false),
+            "Showed `site/index.html`"
+        );
         assert_eq!(action_label("web_fetch", "{}", false), "Ran web fetch");
         // #108: nostr in words, by what the call does.
         assert_eq!(

@@ -33,7 +33,7 @@ Each message has small icon actions: on your messages, fork (a new conversation 
 The header above the conversation names it (click the title to rename) and the folder
 its tools run in (click to move the agent to another folder).
 
-The composer carries its own controls: the permission level on its left, the room left to think and the model on its right. It's one slim line for a short message; once what you type wraps, the text gets the full width and the controls move under it. The small ring says how much room is left ("58% left") and turns amber once it runs tight. Click the model for what the work costs, drawn: how full the context is and where compaction starts, and how much this chat has read from cache, read fresh and written. The memory this chat used sits under that.
+The composer carries its own controls: the permission level on its left (each chat keeps its own, and a change reaches a running turn at its next step), the room left to think and the model on its right. It's one slim line for a short message; once what you type wraps, the text gets the full width and the controls move under it. The small ring says how much room is left ("58% left") and turns amber once it runs tight. Click the model for what the work costs, drawn: how full the context is and where compaction starts, and how much this chat has read from cache, read fresh and written. The memory this chat used sits under that.
 
 ## Help for any model
 
@@ -150,6 +150,8 @@ smiling when done, sad when a check failed or the turn stopped. Hover it for the
 and next step, everything else is read from the record, never asked for. The small
 motions (the pulse, the breathing rail ring, the blinking live mark) can be turned off
 under Chat settings, Appearance.
+
+While Gertie's window isn't focused, a desktop notification says when a chat is waiting on you (an approval, a question) or a turn over 30 seconds ended. Click it to open that chat; coming back to Gertie clears them. Settings, Chat sets them to All, Waiting (only when a chat needs you) or Off.
 
 The rail on the window's left edge puts live chats first: one square per chat that is running, needs you, or finished while you were elsewhere, plus the one you're in, each tinted with its project's colour. Your projects sit below them.
 

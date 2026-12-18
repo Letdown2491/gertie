@@ -5,7 +5,7 @@ A coding agent for the Linux desktop. You say what you want done; Gertie reads t
 Under the hood: a native, GPU-rendered app, a headless core that is a plain Rust library, sessions in SQLite, zero telemetry and no accounts.
 
 <p align="center">
-  <img src="assets/gertie-chat.png" alt="Gertie: the conversation on the left and the work it caused on the right, with Gertie's face at the head of the work" width="960">
+  <img src="assets/gertie-chat.png" alt="Gertie: the conversation on the left, with a page it built shown as a mockup at desktop and phone width, and the work it did on the right, with Gertie's face at the head of the work" width="960">
 </p>
 
 ```
@@ -44,9 +44,12 @@ fronts, nothing shared over the network.
   collapse, so tokens go to new information; compaction starts at 160k tokens whatever
   the window claims. `gertie eval memory` and `gertie eval nav` score each configured
   model and suggest per-model settings (`memory_writes`, `tool_guidance`). The agent
-  can look at its work: `screenshot` renders a page or captures a window, and
-  `read_file` on an image shows the picture.
+  can look at its work: `screenshot` renders a page or captures a window,
+  `read_file` on an image shows the picture, and `show` hands it its own drawing or
+  page as a picture while putting it in front of you.
 - **Pictures and mockups in the chat**: images show inline in the conversation (your attachments, screenshots, charts and SVGs the agent makes, images its reply links), and a click opens them full size. An HTML page the agent creates renders as a mockup at desktop and phone width, with Open live for the real page in your browser.
+- **Settings that apply at once**: every change in Settings, and every switch of the permission level, reaches the chat right away, a running turn at its next step, with no restart. Each chat keeps its own permission level.
+- **Notifications when you're elsewhere**: while Gertie's window isn't focused, a desktop notification says a chat is waiting on you or that a long turn ended. A click opens that chat, and coming back to Gertie clears them. Choose All, Waiting (only when a chat needs you) or Off in Settings, Chat.
 - **Parallel and worktree chats**: a running turn keeps going while you open another
   conversation from the rail or the sidebar, which mark it running or finished. New worktree chat
   starts a chat in its own `git worktree`, so two agents can edit the
@@ -128,7 +131,7 @@ hand. [docs/memory.md](docs/memory.md)
 explains the whole system, including the weekly cleanup pass ("dreaming").
 
 <p align="center">
-  <img src="assets/gertie-memory.png" alt="Gertie's memory panel beside the work: entries needing a look, each with where it came from and still true, wrong, edit and forget" width="960">
+  <img src="assets/gertie-memory.png" alt="Gertie's memory panel: entries whose cited files changed wait under Needs a look, each with Revise, Keep as is and Let it go" width="960">
 </p>
 
 `config.example.toml` documents everything else: wire selection (`openai` |
@@ -149,7 +152,8 @@ version of this whole list.
   dials; writes and bash prompt with a diff; an edit to a file that runs later (git hooks and config, `AGENTS.md`, `.envrc`, `.gertie/`, `.cargo/`, `.vscode/` and the like) asks in every mode short of full access; bash can be Landlock-sandboxed at the
   kernel level (opt-in), and a sandboxed command the auto mode runs unasked can't change those files either. `screenshot` asks before capturing; the auto mode runs a
   capture of a project page or a localhost dev server unasked, never a window, the
-  screen, or a remote page.
+  screen, or a remote page. A page shown as a mockup renders offline, and mockups and
+  screenshots of project pages load no file from outside the workspace.
 - MCP tools are third-party code: descriptions are sanitized untrusted input and every
   call prompts: the user is the capability system.
 - Long-term memory is advisory and auditable: plain markdown files you can read and edit, every entry traced to its source session. By default the only change that applies without asking is a link between two memories you already have, shown on a card that undoes it; every new fact and every change to an entry waits for you (`auto_apply` in `[memory]` sets this). A memory file a cloned repo ships is untrusted: the files it cites are read only inside the workspace. See [docs/memory.md](docs/memory.md).
