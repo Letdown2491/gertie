@@ -173,6 +173,9 @@ impl ChatView {
                         let _ = this.update(cx, |this, _| this.last_event_at = Instant::now());
                         match event {
                     LoopEvent::Heard => {}
+                    LoopEvent::Thinking { chars } => {
+                        let _ = this.update(cx, |this, _| this.on_thinking(chars));
+                    }
                     // A rate limit's wait (#132): the status line says
                     // why the turn is quiet, then goes back to thinking.
                     LoopEvent::Waiting { message } => {
@@ -399,6 +402,21 @@ impl ChatView {
 
     /// Streams a delta into the round's assistant turn, creating its row
     /// (and database row) on the first delta.
+    /// The model is reasoning (#174): the live line counts it, in
+    /// place, so the clock keeps timing the whole think. No repaint
+    /// here: reasoning streams fast, and the working tick repaints
+    /// twice a second.
+    pub(crate) fn on_thinking(&mut self, chars: usize) {
+        let tokens = thinking_tokens(chars);
+        if self.thinking.is_none() {
+            // A think after a tool or a rate-limit wait: a new activity,
+            // its own clock.
+            self.set_activity("Thinking…");
+        }
+        self.thinking = Some(tokens);
+        self.activity = format!("Thinking… {} tokens", crate::chat::grouped(tokens));
+    }
+
     pub(crate) fn on_delta(&mut self, delta: &str, cx: &mut Context<Self>) {
         self.set_activity("Writing a reply…");
         let index = match self.streaming_assistant {
@@ -1181,6 +1199,13 @@ impl Writing {
         };
         format!("{}, {size} so far", self.doing())
     }
+}
+
+/// Reasoning characters as tokens: about four to a token, the same
+/// estimate the loop uses for its own budget. Providers send no count
+/// until the reply ends, so the live line estimates.
+pub(crate) fn thinking_tokens(chars: usize) -> u64 {
+    (chars as u64).div_ceil(4)
 }
 
 #[cfg(test)]

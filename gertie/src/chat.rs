@@ -619,6 +619,10 @@ pub struct ChatView {
     /// instead. Every other label (thinking, writing, worker steps,
     /// done labels) is news the card can't speak, and clears the flag.
     activity_echoes_card: bool,
+    /// While the model reasons (#174): its thinking so far this
+    /// request, in estimated tokens. The live line and the seam show
+    /// it; any new activity clears it.
+    thinking: Option<u64>,
     /// Snapshot of the transcript list's tail-following, taken at the
     /// top of render: the live value lives behind the list state's
     /// RefCell, which the list holds mutably borrowed while painting
@@ -1423,6 +1427,7 @@ impl ChatView {
             worker_progress: gertie_core::WorkerProgress::default(),
             active_worker_call: None,
             activity_echoes_card: false,
+            thinking: None,
             tail_following: true,
             before_contents: std::collections::HashMap::new(),
             window_handle: window.window_handle(),
@@ -1640,6 +1645,16 @@ impl ChatView {
     }
 
     /// Whether a turn is driving, for tests.
+    /// #174: feed the live line a reasoning count, as the turn does.
+    pub fn thinking_for_test(&mut self, chars: usize) {
+        self.on_thinking(chars);
+    }
+
+    /// Set the live line's activity, as a tool start or a reply does.
+    pub fn set_activity_for_test(&mut self, label: &str) {
+        self.set_activity(label.to_string());
+    }
+
     pub fn streaming_state_for_test(&self) -> bool {
         self.streaming
     }
@@ -2409,6 +2424,8 @@ impl ChatView {
     /// flip the echo flag back on themselves.
     fn set_activity(&mut self, label: impl Into<String>) {
         self.activity_echoes_card = false;
+        // Any other activity ends a think's count (#174).
+        self.thinking = None;
         self.activity = label.into();
         self.activity_at = Instant::now();
         self.last_event_at = Instant::now();
@@ -8423,6 +8440,19 @@ pub(crate) fn same_workspace(stored: &str, current: &std::path::Path) -> bool {
 /// Elapsed as the status line speaks it: `14s`, then `2m 05s`. The
 /// status line ticks at whole seconds; nobody times a model in
 /// milliseconds.
+/// 32768 → "32,768".
+pub(crate) fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 fn clock(elapsed: std::time::Duration) -> String {
     let whole = elapsed.as_secs();
     if whole >= 60 {

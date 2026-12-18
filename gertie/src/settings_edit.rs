@@ -11,6 +11,7 @@
 //! servers reconnect in the background when they changed.
 
 mod nostr;
+use crate::chat::grouped;
 use crate::config::{
     AgentConfig, Config, ConfigEdits, EndpointConfig, Invocation, McpServerConfig,
 };
@@ -2615,19 +2616,6 @@ impl Render for SettingsPanelView {
                     .child(foot),
             )
     }
-}
-
-/// 32768 → "32,768".
-fn grouped(value: u64) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
 }
 
 /// The most models one server's list shows as buttons.

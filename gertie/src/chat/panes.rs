@@ -1436,12 +1436,15 @@ impl ChatView {
             } else {
                 (stage.fill(), stage.verb())
             };
+            // A think in progress shows its count beside the clock
+            // (#174): a rising number is work, a still one is a wait.
+            let detail = thinking_detail(self.thinking, verb, clock_words);
             return SeamState {
                 mood,
                 fill,
                 live: true,
                 verb,
-                detail: clock_words,
+                detail,
             };
         }
         // Done: happy, unless the turn's checks failed, it errored, or
@@ -2332,8 +2335,54 @@ impl ChatView {
     }
 }
 
+/// The seam's caption while a turn runs: the clock, with a think's
+/// count before it (#174). Under the "thinking" verb the count stands
+/// alone; under a stage's verb ("reading") it says what it counts.
+pub(crate) fn thinking_detail(thinking: Option<u64>, verb: &str, clock_words: String) -> String {
+    match thinking {
+        Some(tokens) if verb == "thinking" => join_words(
+            &format!("{} tokens", crate::chat::grouped(tokens)),
+            &clock_words,
+        ),
+        Some(tokens) => join_words(
+            &format!("thinking {} tokens", crate::chat::grouped(tokens)),
+            &clock_words,
+        ),
+        None => clock_words,
+    }
+}
+
+/// Two parts of a caption, joined by a dot, either one possibly empty.
+fn join_words(first: &str, second: &str) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second.to_string(),
+        (_, true) => first.to_string(),
+        _ => format!("{first} · {second}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// #174: a think's count rides beside the clock, named when the
+    /// verb is a stage's, and the caption is the clock alone otherwise.
+    #[test]
+    fn a_think_shows_its_count_beside_the_clock() {
+        use super::thinking_detail;
+        assert_eq!(
+            thinking_detail(Some(4200), "thinking", "38s".into()),
+            "4,200 tokens · 38s"
+        );
+        assert_eq!(
+            thinking_detail(Some(12), "reading", "1m 02s".into()),
+            "thinking 12 tokens · 1m 02s"
+        );
+        assert_eq!(
+            thinking_detail(Some(5), "thinking", String::new()),
+            "5 tokens"
+        );
+        assert_eq!(thinking_detail(None, "thinking", "38s".into()), "38s");
+    }
+
     use super::*;
 
     #[test]

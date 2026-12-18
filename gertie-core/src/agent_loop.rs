@@ -115,6 +115,12 @@ pub enum LoopEvent {
     /// The model's reply is still arriving (#91): bytes came, though
     /// nothing to show yet. A few seconds apart at most.
     Heard,
+    /// The model is reasoning (#174): `chars` of thinking so far in
+    /// this request, growing. Shown as a rising count, so a long think
+    /// reads as work, not a hang.
+    Thinking {
+        chars: usize,
+    },
     /// The provider is waiting out a rate limit before it asks again
     /// (#132): Some names the wait, None says the next try started.
     Waiting {
@@ -959,6 +965,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     let mut calls: Vec<ToolCall> = Vec::new();
                     let mut cut_off: Option<crate::CutOff> = None;
                     let mut overflow: Option<(String, Option<u64>)> = None;
+                    let mut reasoning_chars = 0usize;
 
                     while let Some(event) = stream.next().await {
                         match event {
@@ -969,10 +976,12 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 assistant_text.push_str(&delta);
                                 yield LoopEvent::Delta { delta };
                             }
-                            // A reasoning model's thinking: not output. The turn
-                            // ignores it, but its arrival proves the endpoint is
-                            // up and producing.
-                            crate::Event::Reasoning { .. } => {}
+                            // A reasoning model's thinking: not output, never kept
+                            // in the history, but counted for the live line (#174).
+                            crate::Event::Reasoning { delta } => {
+                                reasoning_chars += delta.chars().count();
+                                yield LoopEvent::Thinking { chars: reasoning_chars };
+                            }
                             crate::Event::Heard => yield LoopEvent::Heard,
                             crate::Event::Waiting { message } => {
                                 yield LoopEvent::Waiting { message }
@@ -2448,6 +2457,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #174: reasoning reaches the chat as a rising count per request,
+    /// starting over with the next request, and never as reply text.
+    #[test]
+    fn reasoning_streams_as_a_rising_count_per_request() {
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    Event::Reasoning {
+                        delta: "abcd".into(),
+                    },
+                    Event::Reasoning {
+                        delta: "éfgh".into(),
+                    },
+                    Event::ToolCall {
+                        id: "r1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    Event::Done,
+                ],
+                vec![
+                    Event::Reasoning { delta: "xy".into() },
+                    Event::Token { delta: "ok".into() },
+                    Event::Done,
+                ],
+            ]),
+        });
+        let read = StubTool::new("read_file", false, "contents");
+        let (spec, broker) = turn(
+            provider,
+            registry(&[Arc::new(read)]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        let counts: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::Thinking { chars } => Some(*chars),
+                _ => None,
+            })
+            .collect();
+        // Characters, not bytes; the second request counts from zero.
+        assert_eq!(counts, [4, 8, 2]);
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::Delta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "ok", "reasoning never reaches the reply");
     }
 
     /// The model asks, the human clicks an option, the option's text

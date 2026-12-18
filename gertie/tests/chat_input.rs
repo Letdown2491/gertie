@@ -9381,3 +9381,48 @@ fn a_card_waiting_while_unfocused_notifies_once_and_focus_withdraws_it() {
         "focus coming back withdraws it"
     );
 }
+
+/// #174: a long think reads as work. The live line counts the
+/// reasoning in place, so its clock keeps timing the whole think, and
+/// the count goes as soon as the model does something else.
+#[test]
+fn a_think_counts_in_the_live_line_and_keeps_its_clock() {
+    let mut fixture = fixture();
+    let line = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            fixture
+                .view
+                .upgrade()
+                .expect("view alive")
+                .read(cx)
+                .activity_line_for_test()
+        })
+    };
+    let update = |fixture: &mut Fixture, apply: &dyn Fn(&mut ChatView)| {
+        fixture.cx.update(|cx| {
+            let view = fixture.view.upgrade().expect("view alive");
+            view.update(cx, |chat, _| apply(chat));
+        })
+    };
+
+    update(&mut fixture, &|chat| chat.thinking_for_test(16_800));
+    assert!(
+        line(&mut fixture).starts_with("Thinking… 4,200 tokens · "),
+        "{}",
+        line(&mut fixture)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    update(&mut fixture, &|chat| chat.thinking_for_test(20_000));
+    let rising = line(&mut fixture);
+    assert!(
+        rising.starts_with("Thinking… 5,000 tokens · 1s"),
+        "the clock kept running: {rising}"
+    );
+
+    update(&mut fixture, &|chat| {
+        chat.set_activity_for_test("Writing a reply…")
+    });
+    let writing = line(&mut fixture);
+    assert!(writing.starts_with("Writing a reply… · 0s"), "{writing}");
+    assert!(!writing.contains("tokens"), "{writing}");
+}
