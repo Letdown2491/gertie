@@ -513,7 +513,6 @@ pub struct ChatView {
     /// `follow_work_top`), and last frame's offset and extent, to
     /// tell the user's scrolling from a layout change.
     pub(crate) work_stuck: bool,
-    pub(crate) work_last: (gpui_kit::Pixels, gpui_kit::Pixels),
     /// Scrolled up into the conversation: the header is its slim row
     /// (#105).
     pub(crate) header_slim: bool,
@@ -936,8 +935,12 @@ pub struct ChatView {
     approval_up: Option<(usize, Instant)>,
     /// Where each edit sits in its file, memoized by row (#54).
     change_spans: std::cell::RefCell<std::collections::HashMap<usize, Vec<(f32, f32)>>>,
-    /// The work pane's own scroll.
-    pub(crate) work_scroll: gpui_kit::ScrollHandle,
+    /// The work log, virtualized (#113): only the rows on screen are
+    /// laid out. Its rows as last built, and whether the reader has
+    /// scrolled it since (set by the list's scroll handler).
+    pub(crate) work_list: ListState,
+    pub(crate) work_rows: std::rc::Rc<live::WorkRows>,
+    pub(crate) work_scrolled: std::rc::Rc<std::cell::Cell<bool>>,
     /// The project check's verdict this turn (#40's Checked event).
     turn_checked: Option<bool>,
     /// Boot profiling: the view's clock, and whether the first
@@ -1098,6 +1101,12 @@ impl ChatView {
         )
         .detach();
         let turn_diff_list = ListState::new(0, ListAlignment::Top, px(256.));
+        let work_list = ListState::new(0, ListAlignment::Top, px(256.));
+        let work_scrolled = std::rc::Rc::new(std::cell::Cell::new(false));
+        {
+            let scrolled = work_scrolled.clone();
+            work_list.set_scroll_handler(move |_, _, _| scrolled.set(true));
+        }
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("find in this transcript…"));
         let input = cx.new(|cx| {
@@ -1293,7 +1302,6 @@ impl ChatView {
             proposal_edit: false,
             writing: Vec::new(),
             work_stuck: true,
-            work_last: (px(0.), px(0.)),
             header_slim: false,
             live_open: std::collections::HashSet::new(),
             pending_memory_apply: std::collections::HashMap::new(),
@@ -1436,7 +1444,9 @@ impl ChatView {
             scroll_to_checkpoint: None,
             flash: None,
             rail_popover: None,
-            work_scroll: gpui_kit::ScrollHandle::new(),
+            work_list,
+            work_rows: Default::default(),
+            work_scrolled,
             change_spans: Default::default(),
             turn_checked: None,
             started: std::time::Instant::now(),
@@ -2211,8 +2221,10 @@ impl ChatView {
         // Jump to the end AND re-engage tail-following (a session switch
         // or a fresh chat starts following again).
         self.list_state.scroll_to_end();
-        // The work column starts at its latest too.
+        // The work column starts at its latest too, its rows built anew.
         self.work_stuck = true;
+        self.work_rows = Default::default();
+        self.work_list.reset(0);
         cx.notify();
     }
 

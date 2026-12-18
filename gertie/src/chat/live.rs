@@ -14,6 +14,50 @@ use crate::ink::{self, Palette};
 use gpui_kit::{HighlightStyle, StyledText};
 
 /// One turn in the session's log (#98): its question and its steps.
+/// The work log's rows as last built (#113): what each list item is,
+/// and the key that says it is the same row as last frame's.
+#[derive(Default)]
+pub(crate) struct WorkRows {
+    log: Vec<LogTurn>,
+    rows: Vec<LogRow>,
+    keys: Vec<(usize, usize)>,
+}
+
+/// What changed between two frames' row keys, as a splice at the
+/// front: the old rows replaced and how many new ones take their place.
+/// The rows both end with are kept, with their measured heights. None
+/// when nothing changed.
+fn front_splice(
+    old: &[(usize, usize)],
+    new: &[(usize, usize)],
+) -> Option<(std::ops::Range<usize>, usize)> {
+    if old == new {
+        return None;
+    }
+    let same = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    Some((0..old.len() - same, new.len() - same))
+}
+
+/// One row of the work log.
+enum LogRow {
+    /// A memory proposal waiting on you, by transcript row.
+    Proposal(usize),
+    /// A step: its turn in the log, its line in the turn, and whether
+    /// it is the turn's oldest (drawn last, closing the thread).
+    Step {
+        turn: usize,
+        line: usize,
+        last: bool,
+    },
+    /// The question that opened a turn.
+    Question { turn: usize, latest: bool },
+}
+
 pub(crate) struct LogTurn {
     /// The question's row in the transcript.
     pub question: usize,
@@ -558,40 +602,26 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Keeps the log at its newest step, which is its first line, while
-    /// the reader is there. Scrolled down to read, it stays on what is
-    /// being read as new steps push it along; back at the top it
-    /// follows again.
-    fn follow_work_top(&mut self) {
-        // Last frame's layout: the offset and how far it could go.
-        let offset = self.work_scroll.offset();
-        let max = self.work_scroll.max_offset().y;
-        let (last_offset, last_max) = self.work_last;
-        if max == last_max && offset.y != last_offset {
-            self.work_stuck = offset.y >= px(-2.);
-        }
-        let mut at = offset.y;
-        if self.work_stuck {
-            at = px(0.);
-        } else if max > last_max {
-            at = (offset.y - (max - last_max)).max(-max);
-        }
-        if at != offset.y {
-            self.work_scroll.set_offset(gpui_kit::point(offset.x, at));
-        }
-        self.work_last = (at, max);
-    }
-
-    /// The whole log, newest first: a turn's steps, then the question
-    /// they answered, then the turn before it.
+    /// The whole log, newest first: a memory to keep, then a turn's
+    /// steps, then the question they answered, then the turn before it.
+    /// Virtualized (#113): this builds the row list and tells the list
+    /// what changed; only the rows on screen are laid out, by
+    /// [`Self::render_work_row`].
+    ///
+    /// The log stays at its newest row, its top, while the reader is
+    /// there. Scrolled down to read, it stays on what is being read as
+    /// new rows arrive above (the list moves its anchor past them);
+    /// scrolled back to the top, it follows again.
     pub(crate) fn render_session_log(
         &mut self,
         live: &WorkView,
-        pal: Palette,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> AnyElement {
         let log = self.session_log(live);
-        self.follow_work_top();
+        if self.work_scrolled.replace(false) {
+            let top = self.work_list.logical_scroll_top();
+            self.work_stuck = top.item_ix == 0 && top.offset_in_item <= px(2.);
+        }
         // A mark in the words asked for a step: open it.
         let wanted_call = self
             .scroll_to_call
@@ -602,28 +632,93 @@ impl ChatView {
         }
         let wanted_question = self.scroll_to_checkpoint.take();
         let latest = log.last().map(|turn| turn.question);
-        let mut elements = Vec::new();
+        let mut rows = Vec::new();
+        let mut keys = Vec::new();
+        // What waits on you here is a memory to keep: an approval is in
+        // the words, where the call was announced.
+        for index in self.proposals_waiting() {
+            rows.push(LogRow::Proposal(index));
+            keys.push((usize::MAX, index));
+        }
         let mut scroll_to = None;
-        for turn in log.iter().rev() {
-            let last = turn.lines.len().saturating_sub(1);
-            for (at, line) in turn.lines.iter().rev().enumerate() {
+        for (at_turn, turn) in log.iter().enumerate().rev() {
+            // `at` counts from the turn's oldest line, which is drawn
+            // last and closes its thread.
+            for (at, line) in turn.lines.iter().enumerate().rev() {
                 if line.index.is_some() && line.index == wanted_call {
-                    scroll_to = Some(elements.len());
+                    scroll_to = Some(rows.len());
                 }
-                elements.push(self.render_step(turn, line, at == last, pal, cx));
+                rows.push(LogRow::Step {
+                    turn: at_turn,
+                    line: at,
+                    last: at == 0,
+                });
+                keys.push((turn.question, at));
             }
             // The turn's question closes it: finding a checkpoint shows
             // the question and what came of it.
             if Some(turn.question) == wanted_question {
-                scroll_to = Some(elements.len());
+                scroll_to = Some(rows.len());
             }
-            elements.push(self.render_separator(turn, Some(turn.question) == latest, pal, cx));
+            rows.push(LogRow::Question {
+                turn: at_turn,
+                latest: Some(turn.question) == latest,
+            });
+            keys.push((turn.question, usize::MAX));
         }
+        // Rows are keyed by their turn and place in it, so the older
+        // rows at the end keep their measured heights: only what is new
+        // (or gone) at the front is spliced.
+        let old = &self.work_rows.keys;
+        if let Some((replaced, added)) = front_splice(old, &keys) {
+            if self.work_list.item_count() == old.len() {
+                self.work_list.splice(replaced, added);
+            } else {
+                self.work_list.reset(keys.len());
+            }
+        }
+        self.work_rows = std::rc::Rc::new(WorkRows { log, rows, keys });
         if let Some(position) = scroll_to {
             self.work_stuck = false;
-            self.work_scroll.scroll_to_item(position);
+            self.work_list.scroll_to(gpui_kit::ListOffset {
+                item_ix: position,
+                offset_in_item: px(0.),
+            });
+        } else if self.work_stuck {
+            let top = self.work_list.logical_scroll_top();
+            if top.item_ix != 0 || top.offset_in_item != px(0.) {
+                self.work_list.scroll_to(gpui_kit::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            }
         }
-        elements
+        let view = cx.entity().downgrade();
+        gpui_kit::list(self.work_list.clone(), move |index, _, cx| {
+            view.update(cx, |view, cx| view.render_work_row(index, cx))
+                .unwrap_or_else(|_| div().into_any_element())
+        })
+        .size_full()
+        .py(px(14.))
+        .into_any_element()
+    }
+
+    /// One row of the work log, laid out only when it is on screen.
+    fn render_work_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let work = self.work_rows.clone();
+        let pal = ink::palette(cx).on_ink();
+        let row = match work.rows.get(index) {
+            Some(LogRow::Proposal(at)) => div().pb_3().child(self.render_proposal(*at, true, cx)),
+            Some(LogRow::Step { turn, line, last }) => {
+                let turn = &work.log[*turn];
+                div().child(self.render_step(turn, &turn.lines[*line], *last, pal, cx))
+            }
+            Some(LogRow::Question { turn, latest }) => {
+                div().child(self.render_separator(&work.log[*turn], *latest, pal, cx))
+            }
+            None => div(),
+        };
+        row.px(px(WORK_PAD)).into_any_element()
     }
 
     /// The row a call's line hangs on: its own, or for a call folded
@@ -1526,7 +1621,29 @@ fn step_label(name: &str, arguments: &str, live: bool, waiting: bool) -> String 
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, command_ending};
+    use super::{Kind, command_ending, front_splice};
+
+    /// #113: a new step arrives above the rest, newest first; only it is
+    /// spliced in, and the older rows keep their measured heights.
+    #[test]
+    fn only_the_new_rows_at_the_front_are_spliced() {
+        let question = (4, usize::MAX);
+        let old = [(4, 1), (4, 0), question];
+        assert_eq!(front_splice(&old, &old), None, "nothing changed");
+        let grown = [(4, 2), (4, 1), (4, 0), question];
+        assert_eq!(front_splice(&old, &grown), Some((0..0, 1)));
+        // A new turn: its question and step above the old turn.
+        let next = [(9, 0), (9, usize::MAX), (4, 1), (4, 0), question];
+        assert_eq!(front_splice(&old, &next), Some((0..0, 2)));
+        // A proposal answered: the row above goes, nothing new comes.
+        let with_card = [(usize::MAX, 7), (4, 1), (4, 0), question];
+        assert_eq!(front_splice(&with_card, &old), Some((0..1, 0)));
+        // A different chat: everything is replaced.
+        assert_eq!(
+            front_splice(&old, &[(2, 0), (2, usize::MAX)]),
+            Some((0..3, 2))
+        );
+    }
 
     /// #141: an ending says how a command went, not its first line.
     #[test]

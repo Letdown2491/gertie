@@ -1639,16 +1639,16 @@ impl ChatView {
     /// The work log's scroll: how far down, and how far it could go.
     pub fn work_scroll_for_test(&self) -> (f32, f32) {
         (
-            f32::from(-self.work_scroll.offset().y),
-            f32::from(self.work_scroll.max_offset().y),
+            f32::from(-self.work_list.scroll_px_offset_for_scrollbar().y),
+            f32::from(self.work_list.max_offset_for_scrollbar().y),
         )
     }
 
     /// The user scrolling the work log, up by `by` pixels.
     pub fn scroll_work_for_test(&mut self, by: f32) {
-        let mut offset = self.work_scroll.offset();
-        offset.y += px(by);
-        self.work_scroll.set_offset(offset);
+        // As a wheel would: negative `by` reads further down.
+        self.work_list.scroll_by(px(-by));
+        self.work_scrolled.set(true);
     }
 
     /// Whether the header is its slim row (#105).
@@ -2007,24 +2007,11 @@ impl ChatView {
                 })
         };
 
-        // What waits on you here is a memory to keep: an approval is in
-        // the words, where the call was announced.
-        let proposals = self
-            .proposals_waiting()
-            .into_iter()
-            .map(|index| self.render_proposal(index, true, cx))
-            .collect::<Vec<_>>();
-        let steps = self.render_session_log(&view, pal, cx);
         let body = v_flex()
             .id("work-body")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.work_scroll)
-            .py(px(14.))
-            .px(px(WORK_PAD))
-            .children(proposals.into_iter().map(|card| div().pb_3().child(card)))
-            .children(steps);
+            .child(self.render_session_log(&view, cx));
         let foot = self.render_work_foot(&view, changed, pal, cx);
         v_flex()
             .id("work-pane")
