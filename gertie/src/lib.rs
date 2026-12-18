@@ -21,6 +21,7 @@ pub mod settings_edit;
 pub mod shell_words;
 pub mod tabs;
 pub mod tools_ui;
+pub mod upright;
 pub mod worktree;
 
 pub mod bootstrap;

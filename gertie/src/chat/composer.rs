@@ -83,13 +83,13 @@ impl ChatView {
     /// between transcript and footer.
     ///
     /// One slim row while the text fits on a line: attach and the
-    /// permission level, the text, memory and the model, send. Once
+    /// permission level, the text, the room left and the model, send. Once
     /// the text wraps, it takes a full-width row of its own and the
     /// controls drop under it (#54 follow-up), until it fits the slim
     /// row again.
     pub(super) fn render_composer_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pal = crate::ink::palette(cx);
-        let stacked = self.composer_stacked(cx);
+        let stacked = self.composer_stacked(cx) || self.words_tight;
         let attach = Button::new("attach-file")
             .icon(IconName::Paperclip)
             .small()
@@ -119,6 +119,8 @@ impl ChatView {
                     .icon(IconName::Square)
                     .small()
                     .danger()
+                    .rounded(px(15.))
+                    .size(px(30.))
                     .tooltip("Stop the running turn")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.stop_turn(cx);
@@ -128,7 +130,8 @@ impl ChatView {
                     .icon(IconName::ArrowUp)
                     .small()
                     .primary()
-                    .disabled(empty)
+                    .rounded(px(15.))
+                    .size(px(30.))
                     .tooltip(if self.streaming {
                         "Queue for after this turn (Enter) · Ctrl+Enter steers it now"
                     } else {
@@ -143,31 +146,31 @@ impl ChatView {
             .key_context("Composer")
             .relative()
             .w_full()
-            .max_w(px(READING_WIDTH))
             .border_1()
             .border_color(pal.control)
             .bg(pal.paper_raised)
-            .font_family(crate::ink::SERIF)
-            .text_size(px(16.))
+            .font_family(crate::ink::SANS)
+            .text_size(px(13.5))
             .children(self.render_memory_popover(cx))
             .children(self.render_model_card(cx));
         let pill = if stacked {
             pill.flex()
                 .flex_col()
                 .gap_1()
-                .pt_2p5()
-                .pb_1p5()
-                .pl_2()
-                .pr_1p5()
-                .rounded(px(20.))
+                .pt(px(11.))
+                .pb(px(9.))
+                .pl(px(9.))
+                .pr(px(10.))
+                .rounded(px(15.))
                 .child(div().id("composer-text").w_full().px_2().child(text))
                 .child(
                     h_flex()
                         .id("composer-controls")
                         .test_support()
                         .w_full()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1()
+                        .gap(px(11.))
                         .child(attach)
                         .child(posture)
                         .child(div().flex_1())
@@ -177,11 +180,11 @@ impl ChatView {
         } else {
             pill.flex()
                 .items_center()
-                .gap_1()
-                .py_1p5()
-                .pl_2()
-                .pr_1p5()
-                .rounded(px(24.))
+                .gap(px(11.))
+                .py(px(9.))
+                .pl(px(9.))
+                .pr(px(10.))
+                .rounded(px(15.))
                 .child(attach)
                 .child(posture)
                 .child(
@@ -189,7 +192,7 @@ impl ChatView {
                         .id("composer-text")
                         .flex_1()
                         .min_w_0()
-                        .pl_1()
+                        .my(px(-3.))
                         .child(text),
                 )
                 .child(trailing)
@@ -197,12 +200,9 @@ impl ChatView {
         };
         div()
             .w_full()
-            .pl(px(48.))
-            .pr(px(56.))
+            .px(px(22.))
             .pt_3()
-            .pb_2()
-            .flex()
-            .justify_center()
+            .pb(px(18.))
             .child(pill)
             .into_any_element()
     }

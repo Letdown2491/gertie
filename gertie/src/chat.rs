@@ -1,8 +1,10 @@
 //! The M2 chat: session sidebar + transcript + the agent loop, with tool
 //! cards that gate mutating calls behind approve/deny.
 
+mod approval;
 pub mod aux;
 pub mod composer;
+mod first_run;
 pub mod live;
 pub mod memory_panel;
 pub mod panes;
@@ -147,28 +149,6 @@ const SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
 /// The composer's ghost text at rest.
 const IDLE_PLACEHOLDER: &str = "Talk it through. / for commands, @ for files";
 
-/// The conversation's reading width: past this, lines get too long to
-/// follow. The transcript and the composer share it, centered.
-const READING_WIDTH: f32 = 820.;
-
-/// A row centered at the reading width plus the rows' own side
-/// padding (`px_4`, 16 px a side): what a row draws inside its padding
-/// lines up with the composer box.
-fn reading_column(row: AnyElement) -> AnyElement {
-    div()
-        .w_full()
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w(px(READING_WIDTH + 32.))
-                .child(row),
-        )
-        .into_any_element()
-}
-
 /// The composer's ghost text while a turn runs: the send key's two
 /// meanings, stated where the keys are. Placeholders only render on
 /// an empty input, so the hint vanishes with anything typed.
@@ -246,7 +226,9 @@ actions!(
         CycleFocusBack,
         FindInTranscript,
         FindClose,
-        CloseSettings
+        CloseSettings,
+        RefuseCall,
+        NewChat
     ]
 );
 
@@ -405,6 +387,8 @@ struct TurnDiffPanel {
 enum TurnDiffRow {
     /// A file's header: path, ± summary, expand toggle.
     Header(usize),
+    /// Where a run of changes sits: "@@ -12,7 +12,9 @@".
+    Hunk(String),
     /// A diff line, colored by its kind.
     Diff(crate::diff::Line),
     /// A muted note: unchanged, omitted count, binary refusal.
@@ -444,6 +428,11 @@ const MENTION_LISTING_FRESH: std::time::Duration = std::time::Duration::from_sec
 /// A turn's files changed and read, with the span end and finished
 /// call count they were folded at: `((end, done), (changed, read))`.
 type TouchCounts = ((usize, usize), (usize, usize));
+
+/// A run of steps' counts, with the run's end and finished call count
+/// they were taken at.
+type RunCounts = ((usize, usize), live::StepCounts);
+
 pub struct ChatView {
     store: Arc<SessionStore>,
     provider: Option<Arc<AnyProvider>>,
@@ -520,8 +509,8 @@ pub struct ChatView {
     proposal_edit: bool,
     /// Calls the model is still writing this round (#97).
     pub(crate) writing: Vec<turn::Writing>,
-    /// The log holds its bottom while the user is there (see
-    /// `follow_work_bottom`), and last frame's offset and extent, to
+    /// The log holds its newest step, its top, while the user is there (see
+    /// `follow_work_top`), and last frame's offset and extent, to
     /// tell the user's scrolling from a layout change.
     pub(crate) work_stuck: bool,
     pub(crate) work_last: (gpui_kit::Pixels, gpui_kit::Pixels),
@@ -670,11 +659,15 @@ pub struct ChatView {
     /// The command palette (Ctrl+K): the kit's field + keyboard nav,
     /// pointed at the store's FTS index by the callbacks in render.
     palette: Entity<CommandState>,
+    /// Its field, drawn here: the kit's own row has one height.
+    palette_input: Entity<InputState>,
     /// Whether the palette is on screen.
     palette_open: bool,
     /// The hits behind the palette's rows, in search-rank order, the
     /// row index a confirm hands back indexes this vector.
     palette_hits: Vec<gertie_core::HistoryHit>,
+    /// How many messages match, past the page the palette shows.
+    palette_total: usize,
     /// Projects whose name or folder matches the palette query: rows
     /// above the history hits, confirming one opens its group.
     palette_projects: Vec<gertie_core::Project>,
@@ -787,6 +780,8 @@ pub struct ChatView {
     /// The composer has wrapped: the text on its own full-width row,
     /// the controls under it, until the text fits the slim row again.
     composer_stacked: bool,
+    /// The words are too narrow for the slim row, whatever is typed.
+    words_tight: bool,
     /// The text's width in the slim row, the measure for going back.
     composer_inline_width: gpui_kit::Pixels,
     /// A memory being edited in the popover, and its field.
@@ -900,6 +895,9 @@ pub struct ChatView {
     /// span's end and finished calls it was folded at: the fold reads
     /// every result and checks every path on disk, once per change.
     touch_counts: std::cell::RefCell<std::collections::HashMap<usize, TouchCounts>>,
+    /// Each run of steps' counts for the words' line, by its first row,
+    /// with the run's end and finished calls they were taken at.
+    step_counts: std::cell::RefCell<std::collections::HashMap<usize, RunCounts>>,
     /// The rail's open popover: which project (None: Other) and the
     /// height it opened at.
     rail_popover: Option<(Option<i64>, f32)>,
@@ -911,8 +909,31 @@ pub struct ChatView {
     pub(crate) scroll_to_checkpoint: Option<usize>,
     /// What a clicked mark lit, and when.
     flash: Option<(crate::chat::panes::Flash, std::time::Instant)>,
-    /// The folded work side, opened by hand from its strip.
+    /// The setup the empty chat does when no endpoint exists.
+    first_run: first_run::FirstRun,
+    /// Whether the memory panel shows the entries that need nothing:
+    /// `None` until clicked, when they fold behind any that do.
+    memory_show_kept: Option<bool>,
+    /// The work side, opened by hand. Folded is the resting state: the
+    /// words get the room until someone asks for the log.
     work_open: bool,
+    /// Whether the open work side shares the window with the words (the
+    /// last frame's layout), rather than being folded or laid over them.
+    pub(crate) work_split: bool,
+    /// The work side last opened over the words: a new turn folds that,
+    /// and leaves a side-by-side one as the reader set it.
+    work_over_words: bool,
+    /// The work side is showing this frame, split or laid over.
+    work_shown: bool,
+    /// The question whose turn the log's foot acts on, when one is
+    /// picked; the latest otherwise.
+    work_turn: Option<usize>,
+    /// When each question was asked, for the ones this run saw.
+    asked_at: std::collections::HashMap<MessageId, Instant>,
+    /// How long each finished call took, for the ones this run saw.
+    tool_times: std::collections::HashMap<String, std::time::Duration>,
+    /// The approval in front of you, and since when: Enter answers it.
+    approval_up: Option<(usize, Instant)>,
     /// Where each edit sits in its file, memoized by row (#54).
     change_spans: std::cell::RefCell<std::collections::HashMap<usize, Vec<(f32, f32)>>>,
     /// The work pane's own scroll.
@@ -1051,6 +1072,31 @@ impl ChatView {
         // once, parked until Ctrl+K puts it on screen.
         let sidebar_collapsed = !store.store_flag(crate::chat::status::SIDEBAR_EXPANDED_FLAG);
         let palette = cx.new(|cx| CommandState::new(window, cx));
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search your history, > for commands…")
+        });
+        cx.subscribe_in(
+            &palette_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let query = input.read(cx).value().to_string();
+                this.palette_search(&query, cx);
+                // A new query starts at its first row again.
+                this.palette.update(cx, |palette, cx| {
+                    if palette.selected_index().is_some() {
+                        palette.set_selected_index(
+                            Some(gpui_kit::component::IndexPath::default()),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            },
+        )
+        .detach();
         let turn_diff_list = ListState::new(0, ListAlignment::Top, px(256.));
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("find in this transcript…"));
@@ -1067,6 +1113,10 @@ impl ChatView {
             {
                 // A popup being open (slash commands or @-mentions)
                 // means Enter accepts the top match instead of sending.
+                let empty = this.input.read(cx).value().trim().is_empty();
+                if empty && !*secondary && this.approve_with_enter(cx) {
+                    return;
+                }
                 if !this.accept_slash_top(window, cx) && !this.accept_mention_top(window, cx) {
                     this.send(*secondary, window, cx)
                 }
@@ -1082,6 +1132,10 @@ impl ChatView {
                     this.mode_menu = false;
                 }
                 let value = this.input.read(cx).value().to_string();
+                // Typing goes back to the chat from the memory page.
+                if this.panel == Panel::Memory && !value.is_empty() {
+                    this.panel = Panel::None;
+                }
                 if let Some(recall) = &this.recall
                     && value != recall.set
                 {
@@ -1258,8 +1312,10 @@ impl ChatView {
             repo_map_budget,
             session_maps: Default::default(),
             palette,
+            palette_input,
             palette_open: false,
             palette_hits: Vec::new(),
+            palette_total: 0,
             palette_projects: Vec::new(),
             sidebar_scroll: gpui_kit::ScrollHandle::new(),
             palette_commands: Vec::new(),
@@ -1319,13 +1375,14 @@ impl ChatView {
             steer_rows: Default::default(),
             model_card_closed: None,
             composer_stacked: false,
+            words_tight: false,
             composer_inline_width: px(0.),
             memory_edit: None,
             settings_panel,
             // Tail: follow new content while pinned to the bottom, stop
             // when the user scrolls up, resume when they return.
             list_state: {
-                let state = ListState::new(0, ListAlignment::Bottom, px(256.));
+                let state = ListState::new(0, ListAlignment::Top, px(256.));
                 state.set_follow_mode(gpui_kit::FollowMode::Tail);
                 state
             },
@@ -1364,7 +1421,17 @@ impl ChatView {
             done_summaries: Default::default(),
             step_labels: Default::default(),
             touch_counts: Default::default(),
+            step_counts: Default::default(),
+            first_run: Default::default(),
+            memory_show_kept: None,
             work_open: false,
+            work_split: false,
+            work_over_words: false,
+            work_shown: false,
+            work_turn: None,
+            asked_at: Default::default(),
+            tool_times: Default::default(),
+            approval_up: None,
             scroll_to_call: None,
             scroll_to_checkpoint: None,
             flash: None,
@@ -1713,8 +1780,8 @@ impl ChatView {
 
     /// The empty state's headline, for tests.
     pub fn empty_state_headline_for_test(&self) -> &'static str {
-        if self.endpoint_label.starts_with("no endpoint configured") {
-            "Ready to run, once an endpoint exists."
+        if self.no_endpoint() {
+            first_run::FIRST_RUN_HEADLINE
         } else {
             "Ready."
         }
@@ -2111,6 +2178,7 @@ impl ChatView {
         self.streaming = false;
         self.writing.clear();
         self.live_open.clear();
+        self.work_turn = None;
         self.streaming_assistant = None;
         self.expanded_tools.clear();
         self.expanded_runs.clear();
@@ -2135,6 +2203,7 @@ impl ChatView {
         self.done_summaries.borrow_mut().clear();
         self.step_labels.borrow_mut().clear();
         self.touch_counts.borrow_mut().clear();
+        self.step_counts.borrow_mut().clear();
     }
 
     fn sync_list(&mut self, cx: &mut Context<Self>) {
@@ -2551,10 +2620,10 @@ impl ChatView {
         self.palette_hits.clear();
         self.palette_commands.clear();
         self.palette_query.clear();
-        self.palette.update(cx, |palette, cx| {
-            palette.set_query("", window, cx);
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
         });
-        let handle = Focusable::focus_handle(self.palette.read(cx), cx);
+        let handle = Focusable::focus_handle(self.palette_input.read(cx), cx);
         window.focus(&handle, cx);
         cx.notify();
     }
@@ -2594,7 +2663,7 @@ impl ChatView {
                 .collect();
             let mut hits: Vec<_> = self
                 .store
-                .search(query, 20)
+                .search(query, PALETTE_HITS)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|hit| {
@@ -2615,6 +2684,11 @@ impl ChatView {
                     .position(|picked| *picked == hit.session_id)
                     .unwrap_or(usize::MAX)
             });
+            self.palette_total = self
+                .store
+                .search_total(query)
+                .unwrap_or_default()
+                .max(hits.len());
             self.palette_hits = hits;
         }
         cx.notify();
@@ -2745,7 +2819,7 @@ impl ChatView {
             return;
         };
         let changes = snapshots.turn_changes(&turn).unwrap_or_default();
-        let files = changes
+        let files: Vec<TurnFileView> = changes
             .into_iter()
             .map(|change| {
                 let before = snapshots
@@ -2788,7 +2862,7 @@ impl ChatView {
             .collect();
         // One modal at a time: the panel replaces the palette.
         self.palette_open = false;
-        self.turn_diff_open = None;
+        self.turn_diff_open = (!files.is_empty()).then_some(0);
         self.turn_diff_list.reset(0);
         let focus = cx.focus_handle();
         self.turn_diff = Some(TurnDiffPanel { files, focus });
@@ -2850,6 +2924,22 @@ impl ChatView {
         );
     }
 
+    /// The turn-diff modal's Commit (#redesign frame L): the same
+    /// template the work pane's button uses, dropped into the composer
+    /// ready to send, then the modal closes.
+    fn commit_from_turn_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = self
+            .templates
+            .iter()
+            .find(|template| template.name == "commit")
+        else {
+            return;
+        };
+        let text = template.render("");
+        self.close_turn_diff(cx);
+        self.accept_slash_text(false, text, window, cx);
+    }
+
     /// The turn-diff modal: what this turn changed in the workspace.
     /// The ledger answered at open; the panel only shows.
     fn render_turn_diff(
@@ -2870,8 +2960,14 @@ impl ChatView {
                         rows.push(TurnDiffRow::Note("unchanged".into()));
                     }
                     FileDiff::Text(patch) => {
-                        for line in &patch.lines {
-                            rows.push(TurnDiffRow::Diff(line.clone()));
+                        for hunk in crate::diff::hunks(&patch.lines, 3) {
+                            rows.push(TurnDiffRow::Hunk(hunk.header));
+                            rows.extend(
+                                patch.lines[hunk.lines]
+                                    .iter()
+                                    .cloned()
+                                    .map(TurnDiffRow::Diff),
+                            );
                         }
                         if patch.omitted > 0 {
                             rows.push(TurnDiffRow::Note(format!("… {} more lines", patch.omitted)));
@@ -2885,9 +2981,128 @@ impl ChatView {
         }
         self.turn_diff_list.reset(rows.len());
         let paint = std::rc::Rc::new(rows);
+        // The header's counts (#redesign frame L): "2 files · +34 −12".
+        let (adds, removes) = panel
+            .files
+            .iter()
+            .fold((0usize, 0usize), |(adds, removes), file| match &file.diff {
+                FileDiff::Text(patch) => (adds + patch.adds, removes + patch.removes),
+                FileDiff::Binary { .. } => (adds, removes),
+            });
+        let file_word = if panel.files.len() == 1 {
+            "file"
+        } else {
+            "files"
+        };
+        let counts = format!(
+            "{} {file_word} · +{adds} \u{2212}{removes}",
+            panel.files.len()
+        );
+        // The foot's Commit, when the project has the template and the
+        // turn actually wrote something (#redesign frame L).
+        let commit_available = adds + removes > 0
+            && self
+                .templates
+                .iter()
+                .any(|template| template.name == "commit");
+        let pal = crate::ink::palette(cx);
+        let files = h_flex()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(12.))
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(pal.line)
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(pal.text)
+                    .child("Turn changes"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.text_muted)
+                    .child(counts),
+            );
+        // As tall as what it shows, up to the dialog's most.
+        let height: f32 = paint
+            .iter()
+            .map(|row| match row {
+                TurnDiffRow::Header(_) => 37.,
+                _ => 19.,
+            })
+            .sum();
+        let body = if paint.is_empty() {
+            div()
+                .px(px(16.))
+                .py(px(14.))
+                .text_size(px(12.))
+                .text_color(pal.text_muted)
+                .child("No workspace changes recorded this turn.")
+                .into_any_element()
+        } else {
+            div()
+                .h(px((height + 20.).min(420.)))
+                .py(px(6.))
+                .child(
+                    list(self.turn_diff_list.clone(), move |index, _, cx| {
+                        let rows = paint.clone();
+                        view.update(cx, |view, cx| view.paint_diff_row(&rows[index], cx))
+                    })
+                    .size_full(),
+                )
+                .into_any_element()
+        };
+        let some = !panel.files.is_empty();
+        let foot = h_flex()
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(11.))
+            .gap(px(14.))
+            .items_center()
+            .border_t_1()
+            .border_color(pal.line)
+            .text_size(px(11.5))
+            .text_color(pal.text_muted)
+            .child(div().flex_1().min_w_0().when(commit_available, |words| {
+                words.child("Read-only. Commit drops the command into the composer, ready to send.")
+            }))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .when(some, |row| {
+                        row.child(
+                            crate::ink::quiet_button(Button::new("restore-turn"), false, cx)
+                                .label("Restore the turn")
+                                .tooltip(
+                                    "Put every file this turn touched back as it was before the \
+                                     turn",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.restore_turn(cx))),
+                        )
+                    })
+                    .child(
+                        crate::ink::quiet_button(Button::new("close-turn-diff"), false, cx)
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| this.close_turn_diff(cx))),
+                    )
+                    .when(commit_available, |row| {
+                        row.child(
+                            crate::ink::quiet_button(Button::new("commit-turn"), true, cx)
+                                .label("Commit")
+                                .tooltip("Put the commit command in the composer, ready to send")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_from_turn_diff(window, cx)
+                                })),
+                        )
+                    }),
+            );
         div()
             .absolute()
             .inset_0()
+            .occlude()
             .bg(cx.theme().overlay)
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
@@ -2898,106 +3113,30 @@ impl ChatView {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top_12()
+                    .top(px(52.))
                     .flex()
                     .justify_center()
                     .child(
-                        div()
+                        v_flex()
+                            .id("turn-diff")
+                            .test_support()
                             .w(px(720.))
+                            .max_h(px(520.))
                             .key_context("TurnDiffPanel")
                             .track_focus(&panel.focus)
-                            .on_mouse_down(
-                                gpui_kit::MouseButton::Left,
-                                |_, _, cx| cx.stop_propagation(),
-                            )
-                            .bg(cx.theme().background)
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .bg(pal.sheet)
                             .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_lg()
-                            .child(
-                                v_flex()
-                                    .child(
-                                        h_flex()
-                                            .px_4()
-                                            .py_3()
-                                            .gap_2()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .child("Turn changes"),
-                                            )
-                                            .child(
-                                                Button::new("close-turn-diff")
-                                                    .label("close")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .on_click(cx.listener(
-                                                        |this, _, _, cx| {
-                                                            this.close_turn_diff(cx)
-                                                        },
-                                                    )),
-                                            ),
-                                    )
-                                    .when(paint.is_empty(), |body| {
-                                        body.child(
-                                            div()
-                                                .px_4()
-                                                .py_3()
-                                                .text_size(px(12.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(
-                                                    "No workspace changes recorded this turn.",
-                                                ),
-                                        )
-                                    })
-                                    .when(!paint.is_empty(), |body| {
-                                        body.child(
-                                            div()
-                                                .h(px(420.))
-                                                .child(list(
-                                                    self.turn_diff_list.clone(),
-                                                    move |index, _, cx| {
-                                                        let rows = paint.clone();
-                                                        view.update(cx, |view, cx| {
-                                                            view.paint_diff_row(&rows[index], cx)
-                                                        })
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .px_4()
-                                                .py_3()
-                                                .gap_2()
-                                                .justify_between()
-                                                .border_t_1()
-                                                .border_color(cx.theme().border)
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(
-                                                            cx.theme().muted_foreground,
-                                                        )
-                                                        .child(
-                                                            "Git's own churn (pulls, merges) never appears here, the diff is what the tools did.",
-                                                        ),
-                                                )
-                                                .child(
-                                                    Button::new("restore-turn")
-                                                        .label("restore turn")
-                                                        .xsmall()
-                                                        .outline()
-                                                        .on_click(cx.listener(
-                                                            |this, _, _, cx| {
-                                                                this.restore_turn(cx)
-                                                            },
-                                                        )),
-                                                ),
-                                        )
-                                    }),
-                            ),
+                            .border_color(pal.line)
+                            .rounded(px(14.))
+                            .shadow_xl()
+                            .overflow_hidden()
+                            .font_family(crate::ink::SANS)
+                            .child(files)
+                            .child(body)
+                            .child(foot),
                     ),
             )
             .into_any_element()
@@ -3006,84 +3145,86 @@ impl ChatView {
     /// Paints one panel row from its data. Runs per paint, per row,
     /// nothing here touches the ledger.
     fn paint_diff_row(&self, row: &TurnDiffRow, cx: &mut Context<Self>) -> AnyElement {
+        let pal = crate::ink::palette(cx);
         match row {
             TurnDiffRow::Note(text) => div()
-                .px_4()
-                .pb_2()
-                .text_size(px(12.))
-                .text_color(cx.theme().muted_foreground)
+                .pl(px(40.))
+                .pr(px(16.))
+                .text_size(px(11.5))
+                .line_height(relative(1.65))
+                .text_color(pal.text_muted)
                 .child(text.clone())
                 .into_any_element(),
-            TurnDiffRow::Diff(line) => {
-                let (text, color) = match line {
-                    crate::diff::Line::Same(text) => {
-                        (format!("  {text}"), cx.theme().muted_foreground)
-                    }
-                    crate::diff::Line::Add(text) => (format!("+ {text}"), cx.theme().success),
-                    crate::diff::Line::Remove(text) => (format!("− {text}"), cx.theme().danger),
-                };
-                div()
-                    .px_4()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(11.))
-                    .text_color(color)
-                    .child(text)
-                    .into_any_element()
-            }
+            TurnDiffRow::Hunk(text) => div()
+                .pl(px(40.))
+                .pr(px(16.))
+                .font_family(crate::ink::MONO)
+                .text_size(px(11.5))
+                .line_height(relative(1.65))
+                .text_color(pal.faint)
+                .child(text.clone())
+                .into_any_element(),
+            TurnDiffRow::Diff(line) => transcript::diff_line(line, 40., pal.count, pal),
             TurnDiffRow::Header(index) => {
                 let Some(panel) = self.turn_diff.as_ref() else {
                     return div().into_any_element();
                 };
                 let file = &panel.files[*index];
-                let summary = match &file.diff {
-                    FileDiff::Text(patch) => format!("+{} −{}", patch.adds, patch.removes),
-                    FileDiff::Binary { before, after } => {
-                        format!("{before} → {after} bytes")
-                    }
-                };
                 let index = *index;
+                let open = self.turn_diff_open == Some(index);
                 h_flex()
-                    .px_4()
-                    .py_1()
-                    .gap_2()
+                    .id(SharedString::from(format!("diff-{index}")))
+                    .test_support()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(9.))
+                    .gap(px(10.))
                     .items_center()
-                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(pal.text.opacity(0.03)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.turn_diff_open = (!open).then_some(index);
+                        cx.notify();
+                    }))
+                    .child(panes::disclosure(open, pal.faint))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .max_w(px(480.))
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
-                            .child(file.path.display().to_string()),
+                            .font_family(crate::ink::MONO)
+                            .text_size(px(12.))
+                            .text_color(pal.text)
+                            .child(
+                                file.path
+                                    .strip_prefix(&self.workspace_root)
+                                    .unwrap_or(&file.path)
+                                    .display()
+                                    .to_string(),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(summary),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("diff-{index}")))
-                                    .label(if self.turn_diff_open == Some(index) {
-                                        "hide"
-                                    } else {
-                                        "diff"
-                                    })
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.turn_diff_open = if this.turn_diff_open == Some(index)
-                                        {
-                                            None
-                                        } else {
-                                            Some(index)
-                                        };
-                                        cx.notify();
-                                    })),
-                            ),
+                            .flex_shrink_0()
+                            .gap(px(6.))
+                            .font_family(crate::ink::MONO)
+                            .text_size(px(11.))
+                            .map(|stat| match &file.diff {
+                                FileDiff::Text(patch) => stat
+                                    .child(
+                                        div()
+                                            .text_color(pal.live)
+                                            .child(format!("+{}", patch.adds)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(pal.danger)
+                                            .child(format!("\u{2212}{}", patch.removes)),
+                                    ),
+                                FileDiff::Binary { before, after } => stat
+                                    .text_color(pal.text_muted)
+                                    .child(format!("{before} → {after} bytes")),
+                            }),
                     )
                     .into_any_element()
             }
@@ -3135,8 +3276,7 @@ impl ChatView {
     /// gate. Lives on the chip (a relative child), so it reads as
     /// what it is: the chip's menu, not a panel.
     fn render_mode_menu(&self, cx: &Context<Self>) -> AnyElement {
-        use gpui_kit::component::ActiveTheme as _;
-        let theme = cx.theme();
+        let pal = crate::ink::palette(cx);
         let rows = mode_menu_rows(self.mode)
             .into_iter()
             .map(|(mode, meaning, current)| {
@@ -3148,12 +3288,12 @@ impl ChatView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .when(current, |row| row.bg(theme.secondary))
-                    .hover(|style| style.bg(theme.secondary))
+                    .gap(px(12.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .when(current, |row| row.bg(pal.square_on))
+                    .hover(|style| style.bg(pal.square_on))
                     .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation()
                     })
@@ -3161,18 +3301,21 @@ impl ChatView {
                     .test_support()
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(if current {
-                                theme.foreground
+                            .w(px(82.))
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            // Red is full access here too.
+                            .text_color(if mode == PermissionMode::FullAccess {
+                                pal.danger
                             } else {
-                                theme.muted_foreground
+                                pal.text
                             })
                             .child(mode_label(mode)),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(11.5))
+                            .text_color(pal.text_muted)
                             .child(meaning),
                     )
                     .into_any_element()
@@ -3183,17 +3326,17 @@ impl ChatView {
             .test_support()
             .bottom_full()
             .left_0()
-            .mb_1()
-            .w_56()
+            .mb_2()
+            .w(px(350.))
             .flex()
             .flex_col()
             .gap_0p5()
-            .p_1()
-            .rounded_md()
+            .p(px(6.))
+            .rounded(px(14.))
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .shadow_sm()
+            .border_color(pal.control)
+            .bg(pal.sheet)
+            .shadow_lg()
             .children(rows)
             .into_any_element()
     }
@@ -3207,6 +3350,10 @@ impl ChatView {
         self.panel = Panel::Memory;
         self.refresh_memory_rows();
         cx.notify();
+    }
+
+    pub fn open_memory_panel_for_test(&mut self, cx: &mut Context<Self>) {
+        self.open_memory_panel(cx);
     }
 
     fn toggle_memory(&mut self, cx: &mut Context<Self>) {
@@ -5821,9 +5968,19 @@ impl ChatView {
         self.approval_replies
             .entry(index)
             .or_insert_with(|| {
-                cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("…or reply to the model, why deny?")
+                let reply = cx
+                    .new(|cx| InputState::new(window, cx).placeholder("Or say what to do instead"));
+                // Enter sends the correction. With nothing typed it does
+                // nothing: an empty no has its own button.
+                cx.subscribe(&reply, move |this, reply, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && !reply.read(cx).value().trim().is_empty()
+                    {
+                        this.reply_tool(index, cx);
+                    }
                 })
+                .detach();
+                reply
             })
             .clone()
     }
@@ -6362,51 +6519,39 @@ impl ChatView {
         }
     }
 
-    /// The empty transcript's center. Three honest variants, quiet
-    /// to loud: a configured endpoint gets the two-line "Ready." state;
-    /// a fresh install (no chats ever, this is the sidebar's test)
-    /// gets the one-minute tour with its two actions; a missing
-    /// endpoint says plainly what's missing and offers the fix. No
-    /// wizard: three lines, two buttons, done.
+    /// The empty transcript's center: the two-line "Ready." state,
+    /// with one more line for a fresh install (no chats ever).
     fn render_empty_state(&self, cx: &Context<Self>) -> AnyElement {
-        let no_endpoint = self.endpoint_label.starts_with("no endpoint configured");
-        let fresh = self.sessions.is_empty();
-        let headline: &str = if no_endpoint {
-            "Ready to run, once an endpoint exists."
-        } else {
-            "Ready."
-        };
-        let subline: &str = if no_endpoint {
-            "Gertie runs local and API models; add one endpoint and it works."
-        } else {
-            "Ask, paste, or point me at a file."
-        };
+        // A config that does not load has no endpoint either: say that,
+        // with what is wrong, rather than "Ready.".
+        let broken = self.endpoint_label.strip_prefix("config error, ");
+        let fresh = self.sessions.is_empty() && broken.is_none();
         v_flex()
             .items_center()
             .gap_1()
             .child(
                 div()
-                    .text_size(px(14.))
-                    .text_color(cx.theme().foreground)
-                    .child(headline),
+                    .font_family(crate::ink::SERIF)
+                    .text_size(px(23.))
+                    .line_height(gpui_kit::relative(1.3))
+                    .text_color(crate::ink::palette(cx).text)
+                    .child(match broken {
+                        Some(_) => "The config file does not load.",
+                        None => "Ready.",
+                    }),
             )
             .child(
                 div()
-                    .text_size(px(12.))
+                    .max_w(px(540.))
+                    .text_center()
+                    .text_size(px(13.))
                     .text_color(cx.theme().muted_foreground)
-                    .child(subline),
+                    .child(match broken {
+                        Some(error) => error.to_string(),
+                        None => "Ask, paste, or point me at a file.".to_string(),
+                    }),
             )
-            .when(no_endpoint, |state| {
-                state.child(
-                    Button::new("empty-state-configure")
-                        .label("Add an endpoint")
-                        .small()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_settings(window, cx)
-                        })),
-                )
-            })
-            .when(fresh && !no_endpoint, |state| {
+            .when(fresh, |state| {
                 state.child(
                     div()
                         .text_size(px(11.5))
@@ -6479,7 +6624,7 @@ impl ChatView {
     /// kit's Command owns the field and the keyboard nav; the
     /// callbacks here own what a row means.
     fn render_palette_overlay(&self, view: Entity<Self>, cx: &Context<Self>) -> AnyElement {
-        let search_view = view.clone();
+        let pal = crate::ink::palette(cx);
         let jump_view = view.clone();
         let cancel_view = view;
         div()
@@ -6497,12 +6642,15 @@ impl ChatView {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top_12()
+                    .top(px(96.))
                     .flex()
                     .justify_center()
                     .child(
                         div()
-                            .w(px(640.))
+                            .relative()
+                            .w(px(600.))
+                            .rounded(px(14.))
+                            .shadow_xl()
                             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -6518,8 +6666,57 @@ impl ChatView {
                                     } else {
                                         crate::palette::command_items(&self.palette_commands)
                                     })
-                                    .filterable(false)
-                                    .placeholder("Search your history, > for commands…")
+                                    .searchable(false)
+                                    .header({
+                                        let field = self.palette_input.clone();
+                                        let prompt = self.palette_query == ">";
+                                        move |_, _, cx| {
+                                            let pal = crate::ink::palette(cx);
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .w_full()
+                                                .h(px(49.))
+                                                .px(px(18.))
+                                                .gap(px(3.))
+                                                .border_b_1()
+                                                .border_color(pal.control)
+                                                .child(
+                                                    Icon::new(IconName::Search)
+                                                        .size(px(14.))
+                                                        .text_color(pal.text_muted),
+                                                )
+                                                .child(
+                                                    Input::new(&field)
+                                                        .appearance(false)
+                                                        .flex_1()
+                                                        .text_size(px(14.))
+                                                        // A bare ">" is the prompt,
+                                                        // not a query yet.
+                                                        .when(prompt, |field| {
+                                                            field.text_color(pal.vermilion)
+                                                        }),
+                                                )
+                                                .child(crate::palette::key_cap("esc", cx))
+                                        }
+                                    })
+                                    .rounded(px(14.))
+                                    .bg(pal.sheet)
+                                    .border_color(pal.control)
+                                    .max_h(px(420.))
+                                    .footer({
+                                        let tally = if self.palette_query.starts_with('>') {
+                                            crate::palette::Tally::Commands(
+                                                self.palette_commands.len(),
+                                            )
+                                        } else {
+                                            let projects = self.palette_projects.len();
+                                            crate::palette::Tally::Found {
+                                                shown: projects + self.palette_hits.len(),
+                                                total: projects + self.palette_total,
+                                            }
+                                        };
+                                        move |_, _, cx| crate::palette::footer(&tally, cx)
+                                    })
                                     .empty(|_, _, cx| {
                                         div()
                                             .px_4()
@@ -6528,10 +6725,6 @@ impl ChatView {
                                             .text_color(cx.theme().muted_foreground)
                                             .child("Nothing in memory matches.")
                                             .into_any_element()
-                                    })
-                                    .on_query(move |query, _, cx| {
-                                        search_view
-                                            .update(cx, |chat, cx| chat.palette_search(query, cx));
                                     })
                                     .on_confirm(move |path, window, cx| {
                                         jump_view.update(cx, |chat, cx| {
@@ -6548,6 +6741,9 @@ impl ChatView {
             .into_any_element()
     }
 }
+
+/// How many history hits the palette shows: a page a person can scan.
+const PALETTE_HITS: usize = 20;
 
 /// Which right-column panel is open, if any: settings alone now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6703,16 +6899,16 @@ impl ChatView {
         }
         let is_active = self.session_id == Some(session_id);
         let theme = cx.theme();
-        let (foreground, muted, hover_bg, active_bg) = (
+        let (foreground, muted, hover_bg) = (
             theme.foreground,
             theme.muted_foreground,
             theme.foreground.opacity(0.06),
-            theme.foreground.opacity(0.09),
         );
         // The row's actions show while the pointer is on the row (or
         // the row is the open one), so a list of conversations reads
         // as titles, not as three glyphs per line.
         let group = SharedString::from(format!("session-row-{}", session_id.0));
+        let pal = crate::ink::palette(cx);
         let title = summary.title.clone();
         let project_name = summary.project_id.and_then(|id| {
             self.projects
@@ -6726,6 +6922,7 @@ impl ChatView {
                 .icon(icon)
                 .xsmall()
                 .ghost()
+                .size(px(18.))
                 .tooltip(tip)
         };
         let row = div()
@@ -6734,17 +6931,24 @@ impl ChatView {
             // outside test-support builds.
             .test_support()
             .group(group.clone())
+            .relative()
             .w_full()
             .min_w_0()
-            .h(px(32.))
+            .h(px(34.))
             .pl_2()
             .pr_1()
             .flex()
             .items_center()
             .gap_1()
-            .rounded(px(6.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(if is_active {
+                pal.square_line
+            } else {
+                gpui_kit::transparent_black()
+            })
             .cursor_pointer()
-            .when(is_active, |row| row.bg(active_bg))
+            .when(is_active, |row| row.bg(pal.square_on))
             .hover(move |row| row.bg(hover_bg))
             .tooltip({
                 let title = title.clone();
@@ -6763,7 +6967,7 @@ impl ChatView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(px(12.5))
                     // Settled work reads muted; the open one at full
                     // weight.
                     .text_color(if is_active { foreground } else { muted })
@@ -6789,8 +6993,14 @@ impl ChatView {
                 },
             )
             .child(
+                // Over the title's end, not beside it: at rest the title
+                // has the row, and five buttons stay clear of its middle,
+                // where a click means "open this chat".
                 h_flex()
-                    .flex_shrink_0()
+                    .absolute()
+                    .right(px(4.))
+                    .rounded(px(6.))
+                    .bg(if is_active { pal.square_on } else { pal.rail })
                     .opacity(0.)
                     .group_hover(group, |actions| actions.opacity(1.))
                     .child(
@@ -6832,6 +7042,7 @@ impl ChatView {
                                 .icon(IconName::FolderOutput)
                                 .xsmall()
                                 .ghost()
+                                .size(px(18.))
                                 .tooltip(format!("Remove from {name}, back to the unfiled chats"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     // The row opens the session; its tools must not.
@@ -6925,28 +7136,33 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_header_slim();
+        self.prepare_first_run(window, cx);
         // Owned copy: the overlay below reads it after the mutable
         // cx borrows begin.
         let theme = cx.theme().clone();
-        // The two panes (#54): the work side shows the running turn,
-        // or the latest turn that did work; a narrow window folds it to
-        // its strip unless opened by hand.
+        // The two panes: the words take the room and the work rests as
+        // a strip, until someone opens it. It shows the running turn,
+        // or the latest turn that did work.
         let work = self.work_view();
-        // A card waiting on the human always shows: its diff and its
-        // buttons are the decision, a narrow window never hides them.
-        let pending = self.turns.iter().any(|turn| {
-            matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
-                if call.name != "ask_user")
-        });
-        let work_shown = work.is_some() && (!self.narrow(window) || self.work_open || pending);
+        self.note_approval();
+        let setup = self.no_endpoint() && self.turns.is_empty();
+        self.note_question();
+        let narrow = self.narrow(window);
+        let work_shown = work.is_some() && self.work_open && self.panel != Panel::Memory;
         // Under the fold width the work side never splits the window:
-        // it opens over the words, beside its strip (#54).
-        let overlay = work_shown && self.narrow(window);
+        // it opens over the words, beside its strip (#54). A call that
+        // needs your OK is in the words, so nothing lies over them then.
+        let overlay = work_shown && narrow && self.approval_up.is_none();
+        let work_shown = work_shown && (overlay || !narrow);
+        self.work_shown = work_shown;
+        self.work_split = work_shown && !overlay;
+        self.work_over_words = overlay;
         let words_width = self.words_width(window, work_shown && !overlay);
+        self.words_tight = self.words_are_tight(window, words_width);
         let (work_side, work_overlay) = match work.filter(|_| work_shown) {
             Some(view) if overlay => {
                 let width = self.overlay_width(window);
-                let pane = self.render_work_pane(view, window, cx);
+                let pane = self.render_work_pane(view, cx);
                 (
                     self.render_work_strip(cx),
                     Some(
@@ -6957,15 +7173,16 @@ impl Render for ChatView {
                             .right(px(crate::chat::panes::STRIP_WIDTH))
                             .w(px(width))
                             .shadow_lg()
+                            // Clicks stay here, off the words under it.
+                            .occlude()
                             .flex()
                             .child(pane),
                     ),
                 )
             }
-            Some(view) => (self.render_work_pane(view, window, cx), None),
+            Some(view) => (self.render_work_pane(view, cx), None),
             None => (self.render_work_strip(cx), None),
         };
-        let seam = self.render_seam(words_width, cx);
         if std::env::var_os("GERTIE_BOOT_TRACE").is_some() && !self.first_frame_done {
             self.first_frame_done = true;
             eprintln!(
@@ -7005,7 +7222,15 @@ impl Render for ChatView {
             .text_color(cx.theme().foreground)
             // The turnRunning `when` context, present only while a
             // turn drives, so keymap rules can gate on it.
-            .when(self.streaming, |root| root.key_context("TurnRunning"))
+            .map(|root| {
+                let waiting = self.approval_up.is_some();
+                match (self.streaming, waiting) {
+                    (true, true) => root.key_context("TurnRunning ApprovalWaiting"),
+                    (true, false) => root.key_context("TurnRunning"),
+                    (false, true) => root.key_context("ApprovalWaiting"),
+                    (false, false) => root,
+                }
+            })
             // The palette's trigger fires from wherever focus sits,
             // the root catches it on the way up the dispatch path.
             .on_action(cx.listener(
@@ -7043,6 +7268,13 @@ impl Render for ChatView {
             // handed to the dialog on every open path).
             .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
                 this.close_settings(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+                this.run_palette_command(crate::palette::PaletteCommand::NewChat, window, cx);
+            }))
+            // Escape with a call waiting on you refuses it.
+            .on_action(cx.listener(|this, _: &RefuseCall, _, cx| {
+                this.refuse_with_escape(cx);
             }))
             // Ctrl+Z outside the composer: undo a sidebar delete still
             // inside its window.
@@ -7106,20 +7338,13 @@ impl Render for ChatView {
                                     .track_focus(&self.transcript_focus)
                                     .child(
                                         list(self.list_state.clone(), move |index, window, cx| {
-                                            // Every row kind shares the
-                                            // reading column, so nothing
-                                            // drifts to the window's edge
-                                            // on a wide window.
-                                            reading_column(
-                                                view.update(cx, |view, cx| {
-                                                    view.render_turn(index, window, cx)
-                                                })
-                                                .unwrap_or_else(|_| div().into_any_element()),
-                                            )
+                                            view.update(cx, |view, cx| {
+                                                view.render_turn(index, window, cx)
+                                            })
+                                            .unwrap_or_else(|_| div().into_any_element())
                                         })
                                         .h_full()
                                         .overflow_hidden()
-                                        .pt_4()
                                         .pb_4(),
                                     )
                                     .children(self.render_back_to_now(cx)),
@@ -7130,7 +7355,7 @@ impl Render for ChatView {
                             // (M7 PR 3): no endpoint is the one blocking
                             // fact, a fresh install gets the one-minute
                             // tour.
-                            .when(self.turns.is_empty(), |col| {
+                            .when(self.turns.is_empty() && !setup, |col| {
                                 col.child(
                                     div()
                                         .absolute()
@@ -7148,8 +7373,6 @@ impl Render for ChatView {
                                 // full window height, so nothing here
                                 // spans the window.
                                 v_flex()
-                                    .border_t_1()
-                                    .border_color(cx.theme().border)
                                     .when(self.find.is_some(), |composer| {
                                         // The find bar: query, match
                                         // count, walk, close. Focus sits
@@ -7166,16 +7389,30 @@ impl Render for ChatView {
                                                 .id("find-bar")
                                                 .key_context("FindBar")
                                                 .track_focus(&self.find_input.read(cx).focus_handle(cx))
-                                                .px_4()
-                                                .py_1p5()
-                                                .gap_2()
+                                                // The composer's own edges,
+                                                // a card above it.
+                                                .mx(px(22.))
+                                                .mb(px(8.))
+                                                .pl(px(14.))
+                                                .pr(px(8.))
+                                                .h(px(38.))
+                                                .gap(px(6.))
                                                 .items_center()
-                                                .border_b_1()
-                                                .border_color(cx.theme().border)
+                                                .rounded(px(11.))
+                                                .border_1()
+                                                .border_color(crate::ink::palette(cx).control)
+                                                .bg(crate::ink::palette(cx).card)
+                                                .child(
+                                                    Icon::new(IconName::Search)
+                                                        .size(px(13.))
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .child(Input::new(&self.find_input).small()),
+                                                        .child(
+ Input::new(&self.find_input).small().appearance(false),
+),
                                                 )
                                                 .child(
                                                     div()
@@ -7189,8 +7426,9 @@ impl Render for ChatView {
                                                 )
                                                 .child(
                                                     Button::new("find-prev")
-                                                        .label("↑")
-                                                        .small()
+                                                        .icon(IconName::ArrowUp)
+                                                        .tooltip("The match before")
+                                                        .xsmall()
                                                         .ghost()
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.find_step(false, cx);
@@ -7198,8 +7436,9 @@ impl Render for ChatView {
                                                 )
                                                 .child(
                                                     Button::new("find-next")
-                                                        .label("↓")
-                                                        .small()
+                                                        .icon(IconName::ArrowDown)
+                                                        .tooltip("The next match")
+                                                        .xsmall()
                                                         .ghost()
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.find_step(true, cx);
@@ -7207,8 +7446,9 @@ impl Render for ChatView {
                                                 )
                                                 .child(
                                                     Button::new("find-close")
-                                                        .label("✕")
-                                                        .small()
+                                                        .icon(IconName::Close)
+                                                        .tooltip("Close (Esc)")
+                                                        .xsmall()
                                                         .ghost()
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.close_find(cx);
@@ -7484,7 +7724,7 @@ impl Render for ChatView {
                                                                 Button::new(format!(
                                                                     "queue-drop-{id}"
                                                                 ))
-                                                                .label("✕")
+                                                                .icon(IconName::Close)
                                                                 .xsmall()
                                                                 .ghost()
                                                                 .tooltip(
@@ -7707,8 +7947,8 @@ impl Render for ChatView {
                                                     let id = attachment.id;
                                                     let name = attachment.name.clone();
                                                     Button::new(format!("attach-{id}"))
-                                                        .label(format!("{name} ✕"))
-                                                        .small()
+                                                        .label(format!("{name} ×"))
+                                                        .xsmall()
                                                         .ghost()
                                                         .tooltip("Remove attachment")
                                                         .on_click(cx.listener(
@@ -7722,16 +7962,19 @@ impl Render for ChatView {
                                     })
                                     .child(self.render_composer_area(cx))
 
-                            ),
+                            )
+                            // Over the conversation, which waits under
+                            // it: the setup, or what the memory is.
+                            .when(setup, |pane| pane.child(self.render_first_run(cx)))
+                            .when(self.panel == Panel::Memory && !setup, |pane| {
+                                pane.child(self.render_memory_words(cx))
+                            }),
                     )
-                    // The work side (#54), the pane or its strip, and
-                    // the seam over both: Gertie's face on the boundary,
-                    // the turn's thread under it. The status column and
-                    // the riding card it replaced are gone.
+                    // The work side (#54), the pane or its strip, with
+                    // Gertie's face at its head.
                     .relative()
-                    .child(work_side)
+                    .when(self.panel != Panel::Memory, |row| row.child(work_side))
                     .children(work_overlay)
-                    .child(seam)
                     .when(self.panel == Panel::Memory, |row| {
                         row.child(self.render_memory_panel(cx))
                     }),
@@ -7769,25 +8012,27 @@ impl Render for ChatView {
                         .child(
                             div()
                                 .absolute()
-                                .left_0()
-                                .right_0()
-                                .top_16()
+                                .inset_0()
+                                .p_4()
                                 .flex()
+                                .items_center()
                                 .justify_center()
                                 .child(
                                     div()
                                         .w(px(760.))
-                                        .max_h(px(820.))
+                                        .max_w_full()
+                                        .h(px(600.))
+                                        .max_h_full()
                                         .key_context("SettingsPanel")
                                         .track_focus(&self.side_focus)
                                         .on_mouse_down(
                                             gpui_kit::MouseButton::Left,
                                             |_, _, cx| cx.stop_propagation(),
                                         )
-                                        .bg(theme.background)
+                                        .bg(crate::ink::palette(cx).sheet)
                                         .border_1()
                                         .border_color(theme.border)
-                                        .rounded_lg()
+                                        .rounded(px(14.))
                                         .overflow_hidden()
                                         .shadow_lg()
                                         .child(self.settings_panel.clone()),
@@ -7798,9 +8043,9 @@ impl Render for ChatView {
     }
 }
 
-const NO_ENDPOINT_NOTICE: &str = "No endpoint configured, none is built in. Add one in the \
-    settings panel (type `/settings` in the composer): any OpenAI-compatible URL, the model id it \
-    serves, and the env var holding your key. `gertie doctor` checks the setup.";
+const NO_ENDPOINT_NOTICE: &str = "Gertie needs a model first. Start a new chat and pick a \
+    provider there, or add any OpenAI-compatible or Anthropic endpoint under Settings, Endpoints \
+    (type `/settings`). `gertie doctor` checks the setup.";
 
 /// A stored row as a transcript turn: tool rows render as finished
 /// cards, everything else as its role's bubble. The one mapping both
@@ -7846,28 +8091,24 @@ fn mode_label(mode: PermissionMode) -> &'static str {
 /// The posture in words, for the footer beside its dots.
 fn posture_words(mode: PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::Supervised => "asks before writing",
-        PermissionMode::AcceptEdits => "edits freely, asks for commands",
-        PermissionMode::Auto => "works on its own, sandboxed",
+        PermissionMode::Supervised => "supervised",
+        PermissionMode::AcceptEdits => "accept edits",
+        PermissionMode::Auto => "auto",
         PermissionMode::FullAccess => "full access",
     }
 }
 
-/// The footer chip's hover text: what the current mode asks, and how
-/// the ring moves. The one control that can remove every guardrail
-/// says plainly what it does.
+/// The permission chip's hover text: what the current mode asks. The
+/// one control that can remove every guardrail says plainly what it
+/// does.
 fn mode_tooltip(mode: PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::Supervised => {
-            "supervised: every edit and command asks. Click: accept edits (edits run unasked, reversible; bash asks). Full access is in the palette."
-        }
+        PermissionMode::Supervised => "Every edit and command asks. Click to change.",
         PermissionMode::AcceptEdits => {
-            "accept edits: edits run unasked and reversible, bash asks. Click: auto (sandboxed bash unasked). Click again: back to supervised. Full access is in the palette."
+            "Edits run unasked and can be undone; commands ask. Click to change."
         }
-        PermissionMode::Auto => {
-            "auto: edits and sandboxed bash run unasked. Click: back to supervised. Full access (nothing asks) is in the palette."
-        }
-        PermissionMode::FullAccess => "full access: nothing asks. Click: back to supervised.",
+        PermissionMode::Auto => "Edits and sandboxed commands run unasked. Click to change.",
+        PermissionMode::FullAccess => "Nothing asks. Click to change.",
     }
 }
 
@@ -8068,30 +8309,31 @@ fn sidebar_row(
     div()
         .id(id)
         .w_full()
-        .h(px(32.))
-        .px_2()
+        .h(px(34.))
+        .px(px(10.))
         .flex()
         .items_center()
-        .gap_2()
-        .rounded(px(6.))
+        .gap(px(10.))
+        .rounded(px(9.))
         .cursor_pointer()
-        .text_size(px(13.))
+        .text_size(px(12.5))
         .text_color(if selected { foreground } else { muted })
         .when(selected, |row| row.bg(active_bg))
         .hover(move |row| row.bg(hover_bg).text_color(foreground))
-        .child(Icon::new(icon).with_size(px(16.)))
+        .child(Icon::new(icon).with_size(px(15.)))
         .child(div().flex_1().child(label))
         .when_some(hint, |row, hint| {
             row.child(
                 div()
-                    .text_size(px(11.))
+                    .font_family(crate::ink::MONO)
+                    .text_size(px(10.5))
                     .text_color(muted.opacity(0.8))
                     .child(hint),
             )
         })
 }
 
-/// A sidebar row's marker: green dot for a running turn, blue for a
+/// A sidebar row's marker: blue dot for a running turn, gray for a
 /// finish not yet seen, the pause icon for a rate-limited run.
 fn session_marker(mark: SessionMark, cx: &App) -> AnyElement {
     let dot = |color: gpui_kit::Hsla| {
@@ -8103,8 +8345,8 @@ fn session_marker(mark: SessionMark, cx: &App) -> AnyElement {
             .into_any_element()
     };
     match mark {
-        SessionMark::Running => dot(cx.theme().success),
-        SessionMark::Unseen => dot(gpui_kit::rgb(0x3b82f6).into()),
+        SessionMark::Running => dot(crate::ink::palette(cx).live),
+        SessionMark::Unseen => dot(crate::ink::palette(cx).text_muted),
         SessionMark::Limited => Icon::new(IconName::Pause)
             .with_size(px(12.))
             .text_color(cx.theme().warning)

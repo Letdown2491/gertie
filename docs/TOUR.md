@@ -3,6 +3,10 @@
 Everything below ships in the binary; nothing needs a plugin. Ten minutes of reading,
 then try each thing as you go.
 
+## The first minute
+
+The first time you open Gertie it asks for a model. Pick OpenRouter, ppq.ai or Groq and paste a key, or pick **Local** for a model server on this computer, which needs none. If the provider offers more than one model, you choose from its list. That's the whole setup, and you can change it later under Settings, Endpoints. **Something else** takes you there for any other OpenAI-compatible or Anthropic endpoint.
+
 ## The loop
 
 You type, the agent works: it reads files, runs commands, edits code, and shows you
@@ -29,13 +33,7 @@ Each message has small icon actions: on your messages, fork (a new conversation 
 The header above the conversation names it (click the title to rename) and the folder
 its tools run in (click to move the agent to another folder).
 
-The composer carries its own controls: the permission level on its left, this chat's
-memory and the model on its right. It's one slim line for a short message; once what
-you type wraps, the text gets the full width and the controls move under it. The ring
-beside the model is the room left to think; it turns vermilion and says how much is
-left once it runs tight. Click the model for what the work costs, drawn: how full the
-context is and where compaction starts, and how much this chat has read from cache,
-read fresh and written.
+The composer carries its own controls: the permission level on its left, the room left to think and the model on its right. It's one slim line for a short message; once what you type wraps, the text gets the full width and the controls move under it. The small ring says how much room is left ("58% left") and turns amber once it runs tight. Click the model for what the work costs, drawn: how full the context is and where compaction starts, and how much this chat has read from cache, read fresh and written. The memory this chat used sits under that.
 
 ## Help for any model
 
@@ -72,13 +70,13 @@ Before any file-mutating tool runs, the workspace is snapshotted. The work side 
 
 ## Parallel chats and worktree chats
 
-The rail down the window's left edge holds one circle per project; click one for its
+The rail down the window's left edge holds one square per project; click one for its
 chats (title, state, age), or open the full sidebar from the rail's icon. A chat
 waiting on a question shows it under its row, with the answers as buttons: answer it
 right there, without leaving the chat you're in (an approval only says what it wants;
 you give it in its own chat). There is no
 tab bar. A running turn keeps going when you open another conversation or start a new
-one: its project's circle breathes, a vermilion dot means a chat waits on you, and in
+one: its square breathes, an amber dot means a chat waits on you, and in
 the sidebar a green dot marks a running row, a blue dot a turn that finished while you
 were elsewhere. **New worktree chat** (the branch icon on the rail, or under New chat) starts
 a chat in its own git worktree: a real checkout in `<repo>/.gertie/worktrees/`,
@@ -130,21 +128,23 @@ The agent remembers across sessions, and you control every entry. Facts it propo
 came from and are flagged when those files change; correcting an entry flags the ones
 that rested on it, for you to keep or archive. Rules that must always apply belong in
 `AGENTS.md` instead (one in a subdirectory applies when the agent works under it); the
-memory button in the composer lists what this chat used and learned, each with keep,
-edit and forget, and "see all" opens everything it remembers, by topic: each entry says
-where it came from, and you can mark it still true or wrong, edit it, or forget it.
+model card in the composer has a line for this chat's memory: click it for what the chat used and learned, each with **still true**, **wrong**, **edit** and **forget**, and "see all" opens everything it remembers. The panel starts with what needs you: an entry whose cited file changed, or that rests on one you corrected, asks for **Revise**, **Keep as is** or **Let it go**. The rest is folded by topic, and most days nothing needs you.
 `gertie doctor` sums up the store: entries by state, flags waiting for you, entries no session has used, and how often you accept what it suggests. [docs/memory.md](memory.md) has the details.
 
 ## Two panes and Gertie's face
 
-The chat is two panes. **Words** on the left, on paper: your messages, quiet; Gertie's reasoning in a serif; each step's number (①) at the end of the paragraph that announced it, like a footnote; memory as seal notes. A note says which entry the work relied on and, when a file it cites has changed, asks **still true** or **revise**. What the settle proposes to remember comes as a "new" seal with **keep**, **edit** or **let it go**. **Work** on the right, in ink: the session's work log. While a turn runs, a pinned line says what is happening now, and each step joins the list the moment the model starts it, not once it's done. Steps read as what they did, not as raw commands: "Read lines 10–40 of chat.rs", "Ran the tests: 112 passed", "Looked at PR #133". The words come from a short description the model gives with each command, or from Gertie's own reading of the command when it gives none. Click a line for the command and its full output. A command waiting for your approval always shows the command itself. When it ends, a one-sentence summary ("2 files changed, the check passed.") sits over the files touched. An edit card shows the file, the size of the change, where in the file it sits, and the diff on demand; a check card shows its command, its last lines and how many tests passed. **Commit these changes** and **Review the whole diff** sit under them. **What Gertie sent** shows the exact request behind a question, section by section, with what each part cost in tokens.
-The window splits in half at the seam: the sidebar and the words on the left, the work on the right, so opening the sidebar narrows the words, never the work. A turn that only talked leaves the last work in view. When half the window would leave the words too narrow to read, the work side opens over them instead. A card waiting on your OK always shows.
+The chat has two sides. **Words** on the left, on paper: your messages, in a bubble on the right; Gertie's reasoning in a serif; each step's number, small and raised, at the end of the paragraph that announced it, like a footnote; memory as seal notes. A note says which entry the work relied on and, when a file it cites has changed, asks **still true** or **revise**. When Gertie wants to remember something, a card asks: **Keep these words**, **Revise** or **Let it go**. **Work** on the right, in ink: the session's log, newest step first. Each step joins the list the moment the model starts it, not once it's done. Steps read as what they did, not as raw commands: "Read lines 10–40 of chat.rs", "Ran the tests: 112 passed", "Looked at PR #133". The words come from a short description the model gives with each command, or from Gertie's own reading of the command when it gives none. Click a step for its exact command and output, or its diff. The header sums the session up, such as "4 steps, 2 files changed", with how the check went. **Review the diff** and **Commit** sit at the foot, and **What Gertie sent** shows the exact request behind a question, section by section, with what each part cost in tokens.
 
-Between the panes sits Gertie's face, from the app icon, inside a thin ring that fills
+When a command or an edit needs your OK, the card comes up in the words, right where Gertie announced it, and always shows the exact command or change. Press Enter to run it or Escape to refuse, or type what to do instead and send that back. A nostr post and the switch to full access need a click, never a key.
+
+The words come first, so the work rests folded at the window's right edge. Where Gertie did something, the conversation keeps one line of counts, such as "Read 4 files · ran 2 commands · 1 failed". Click that line, a step's number, or the arrow on the folded edge to open the work beside the words, and it stays open until you fold it. In a narrow window the work opens over the words instead.
+
+Colours mean one thing each: blue is running, amber is waiting on you, red is failed or full access, green is passed, and gray is at rest.
+
+At the head of the work side sits Gertie's face, from the app icon, inside a thin ring that fills
 as the turn goes from reading to working to checking. The face says the rest:
 curious while reading, focused while working, waiting on you (the ring's head pulses),
-smiling when done, sad when a check failed or the turn stopped. A label under the face
-says the same in a word, with the clock while it runs. Hover a step's number in the words for what the step was, click it to open that step's card, or click a card's number to get back to its paragraph. The header over the words says what this is and, in a sentence, what is happening now and what comes next. Scroll up to read and it shrinks to one line, with a **Back to now** pill to return; the `status` tool is how the model states its goal
+smiling when done, sad when a check failed or the turn stopped. Hover it for the same in a word. Hover a step's number in the words for what the step was, click it to open that step, or click a step's number in the log to get back to its paragraph. The header over the words says what this is, what is happening now and what comes next. Scroll up to read and it shrinks to one line, with a **Back to now** pill to return; the `status` tool is how the model states its goal
 and next step, everything else is read from the record, never asked for. The small
 motions (the pulse, the breathing rail ring, the blinking live mark) can be turned off
 under Chat settings, Appearance.

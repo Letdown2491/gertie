@@ -212,11 +212,7 @@ impl ChatView {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.toggle_sent_section(index, cx)),
                     )
-                    .child(div().w(px(12.)).text_color(muted).child(if open {
-                        "▾"
-                    } else {
-                        "▸"
-                    }))
+                    .child(super::panes::disclosure(open, muted))
                     .child(div().flex_1().text_size(px(13.)).child(format!(
                         "{}{}",
                         section.kind.title(),
@@ -310,14 +306,19 @@ impl ChatView {
                             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
-                            .bg(cx.theme().background)
+                            .bg(crate::ink::palette(cx).sheet)
                             .border_1()
-                            .border_color(cx.theme().border)
-                            .rounded_lg()
+                            .border_color(crate::ink::palette(cx).control)
+                            .rounded(px(14.))
+                            .shadow_lg()
+                            // As tall as what it lists, up to the room.
+                            .self_start()
                             .child(
                                 h_flex()
                                     .px_4()
                                     .py_3()
+                                    .border_b_1()
+                                    .border_color(crate::ink::palette(cx).line)
                                     .gap_2()
                                     .items_center()
                                     .justify_between()
@@ -336,37 +337,36 @@ impl ChatView {
                                     )
                                     .child(
                                         h_flex()
-                                            .gap_1()
+                                            .gap_2()
                                             .child(
-                                                Button::new("sent-copy")
-                                                    .label("Copy as JSON")
-                                                    .xsmall()
-                                                    .outline()
-                                                    .tooltip(
-                                                        "The whole request, in Gertie's wire shape",
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                gpui_kit::ClipboardItem::new_string(
-                                                                    json.clone(),
-                                                                ),
-                                                            );
-                                                            this.push_notice(
-                                                                "Copied the request.",
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                crate::ink::quiet_button(
+                                                    Button::new("sent-copy"),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .label("Copy as JSON")
+                                                .tooltip(
+                                                    "The whole request, in Gertie's wire shape",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui_kit::ClipboardItem::new_string(
+                                                            json.clone(),
+                                                        ),
+                                                    );
+                                                    this.push_notice("Copied the request.", cx);
+                                                })),
                                             )
                                             .child(
-                                                Button::new("sent-close")
-                                                    .label("close")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.close_sent(cx)
-                                                    })),
+                                                crate::ink::quiet_button(
+                                                    Button::new("sent-close"),
+                                                    false,
+                                                    cx,
+                                                )
+                                                .label("Close")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_sent(cx)
+                                                })),
                                             ),
                                     ),
                             )

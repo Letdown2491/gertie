@@ -712,7 +712,7 @@ fn render_parsed(
     } else {
         v_flex()
             .w_full()
-            .gap_2()
+            .gap(px(13.))
             .children(elements)
             .into_any_element()
     }
@@ -900,7 +900,7 @@ pub struct Footnotes {
 /// What a click on a footnote does, given the marker's place.
 pub type FootnoteClick = std::rc::Rc<dyn Fn(usize, &mut gpui_kit::Window, &mut App)>;
 
-/// One marker: "①", or a range "①–⑥".
+/// One marker: "①", or a range "①⁻⑥".
 pub struct Footnote {
     pub label: String,
     /// What the step was, in its work log line's words.
@@ -909,14 +909,17 @@ pub struct Footnote {
     pub live: bool,
 }
 
-/// A step's number as a footnote marker: circled up to 20.
+/// A step's number as a footnote marker: one character up to 50, drawn
+/// small and raised (see `ink::MARKS`).
 pub fn circled(number: usize) -> String {
     match number {
-        1..=20 => char::from_u32(0x2460 + number as u32 - 1)
-            .map(String::from)
-            .unwrap_or_else(|| format!("({number})")),
-        _ => format!("({number})"),
+        1..=20 => char::from_u32(0x2460 + number as u32 - 1),
+        21..=35 => char::from_u32(0x3251 + number as u32 - 21),
+        36..=50 => char::from_u32(0x32B1 + number as u32 - 36),
+        _ => None,
     }
+    .map(String::from)
+    .unwrap_or_else(|| format!("({number})"))
 }
 
 /// A paragraph ending in footnote markers (#99), each clickable, each
@@ -937,19 +940,18 @@ fn paragraph_with_footnotes(text: &str, notes: Footnotes, runs: &Runs, cx: &App)
     }
     let mut ranges = Vec::new();
     let mut tips = Vec::new();
-    for marker in notes.markers {
+    for (at, marker) in notes.markers.into_iter().enumerate() {
+        // Apart, so two steps never read as one number.
+        if at > 0 {
+            clean.push('\u{2006}');
+        }
         let start = clean.len();
         clean.push_str(&marker.label);
         let range = start..clean.len();
         highlights.push((
             range.clone(),
             HighlightStyle {
-                color: Some(if marker.live {
-                    pal.vermilion
-                } else {
-                    pal.text_muted
-                }),
-                font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
+                color: Some(if marker.live { pal.live } else { pal.faint }),
                 ..Default::default()
             },
         ));
@@ -1056,12 +1058,14 @@ fn code_block(language: Option<&str>, body: &str, runs: &Runs, cx: &App) -> AnyE
 #[cfg(test)]
 mod tests {
 
-    /// #99: footnote markers are circled numbers to 20, bracketed past.
+    /// #99: footnote markers are one character to 50, bracketed past.
     #[test]
     fn step_numbers_become_footnote_markers() {
         assert_eq!(super::circled(1), "①");
         assert_eq!(super::circled(20), "⑳");
-        assert_eq!(super::circled(21), "(21)");
+        assert_eq!(super::circled(21), "㉑");
+        assert_eq!(super::circled(50), "㊿");
+        assert_eq!(super::circled(51), "(51)");
     }
 
     use super::*;

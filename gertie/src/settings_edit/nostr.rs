@@ -76,9 +76,8 @@ impl SettingsPanelView {
                     ))
                     .child(
                         h_flex().child(
-                            Button::new("nostr-log-out")
+                            crate::ink::quiet_button(Button::new("nostr-log-out"), false, cx)
                                 .label("Log out")
-                                .small()
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     if let Some(nostr) = Nostr::installed() {
                                         nostr.log_out();
@@ -114,9 +113,8 @@ impl SettingsPanelView {
                         h_flex()
                             .gap_2()
                             .child(
-                                Button::new("nostr-copy-link")
+                                crate::ink::quiet_button(Button::new("nostr-copy-link"), false, cx)
                                     .label("Copy link")
-                                    .small()
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
                                             copied.clone(),
@@ -159,10 +157,8 @@ impl SettingsPanelView {
                     ))
                     .child(
                         h_flex().child(
-                            Button::new("nostr-pair")
+                            crate::ink::quiet_button(Button::new("nostr-pair"), true, cx)
                                 .label("Pair with my signer")
-                                .small()
-                                .primary()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(nostr) = Nostr::installed() {
                                         this.nostr_error = nostr.pair().err();
@@ -175,11 +171,10 @@ impl SettingsPanelView {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&input).small()))
+                            .child(div().flex_1().child(super::well(&input, cx)))
                             .child(
-                                Button::new("nostr-use-bunker")
+                                crate::ink::quiet_button(Button::new("nostr-use-bunker"), false, cx)
                                     .label("Connect")
-                                    .small()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let link = input.read(cx).value().to_string();
                                         if let Some(nostr) = Nostr::installed() {
@@ -205,10 +200,8 @@ impl SettingsPanelView {
 
 /// Stops a pairing that's waiting.
 fn cancel_button(cx: &mut Context<SettingsPanelView>) -> Button {
-    Button::new("nostr-cancel")
+    crate::ink::quiet_button(Button::new("nostr-cancel"), false, cx)
         .label("Cancel")
-        .small()
-        .ghost()
         .on_click(cx.listener(|_, _, _, cx| {
             if let Some(nostr) = Nostr::installed() {
                 nostr.log_out();

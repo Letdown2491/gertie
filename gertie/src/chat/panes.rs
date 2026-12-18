@@ -2,55 +2,62 @@
 //! Gertie's face on the seam between them. This module owns the work
 //! pane, the folded strip, the seam (the face, its progress ring, the
 //! thread of numbered marks), the words header, and the small shared
-//! pieces (marks, density bars). The words pane's rows stay in
+//! pieces (the marks). The words pane's rows stay in
 //! transcript.rs; they read the thread from here.
 
 use super::shape::{self, Kind, Shape, Stage};
-use super::transcript::diff_element;
 use super::*;
 use crate::ink::{self, Palette};
+use crate::upright::{Face, upright};
 use gpui_kit::{
     Div, Hsla, LineCap, PathBuilder, PathStyle, Pixels, StrokeOptions, canvas, point, relative, rgb,
 };
 
-/// The face's disc on the seam: the face and its ring, no words (the
-/// label under it carries those).
-const FACE_DISC: f32 = 96.;
-/// The face's distance from the top of the window.
-const FACE_TOP: f32 = 11.;
-/// The status label under the face: its height, and the gap above it.
-const LABEL: f32 = 26.;
-const LABEL_GAP: f32 = 6.;
-/// The header band both panes share. Its divider runs through the
-/// middle of the status label under the face, so the face and its
-/// label straddle the line and the columns keep the height below it.
-pub(crate) const HEADER_HEIGHT: f32 = FACE_TOP + FACE_DISC + LABEL_GAP + LABEL / 2.;
+/// The face's disc: at the head of the folded strip, and in the open
+/// work side's header.
+const FACE_STRIP: f32 = 46.;
+const FACE_HEAD: f32 = 40.;
+/// The ring's middle line, in from the disc's edge: room for its head.
+const RING_INSET: f32 = 4.;
+/// The words' side margin: the header, the conversation and (a little
+/// outside it) the composer share it, and the text uses all the room
+/// between.
+pub(crate) const WORDS_PAD: f32 = 34.;
 /// The header scrolled up into the conversation (#105): one row, the
-/// small face centred on it, no label.
+/// title and the now line.
 const SLIM_HEADER: f32 = 56.;
-const SLIM_FACE: f32 = 40.;
 /// How far from the bottom the header slims, and how close it must come
 /// back to grow again: apart, so the height it hands over can't flip it.
 const SLIM_AFTER: f32 = 160.;
 const FULL_WITHIN: f32 = 8.;
-/// The face's disc when the work side is folded to its strip.
-const FACE_DISC_SMALL: f32 = 80.;
 /// How long a mark's target stays highlighted after a click.
 const FLASH: std::time::Duration = std::time::Duration::from_millis(1600);
 /// The folded work side.
-pub(crate) const STRIP_WIDTH: f32 = 64.;
+pub(crate) const STRIP_WIDTH: f32 = 86.;
 /// The work overlay's widest, in a narrow window.
 const OVERLAY_MAX: f32 = 620.;
 /// The least the words pane keeps beside the work: below it the work
 /// side opens over the words instead.
 const WORDS_MIN: f32 = 420.;
 
-/// The split: the window halves at the seam, the sidebar and the
-/// words on the left, the work on the right. The words' width, or
+/// The open work side's share of the window, and its bounds: a side
+/// panel, never an equal half.
+const WORK_SHARE: f32 = 0.38;
+const WORK_MIN: f32 = 420.;
+const WORK_MAX: f32 = 620.;
+/// The work side's margins.
+pub(crate) const WORK_PAD: f32 = 22.;
+
+/// The words' width under which the composer keeps its two rows.
+const COMPOSER_SLIM_MIN: f32 = 530.;
+
+/// The split while the work side is open: it takes its share and the
+/// sidebar its own, the words keep the rest. The words' width, or
 /// `None` when that would leave them under a readable width (the work
 /// side then opens over the words).
 pub(crate) fn words_share(viewport: f32, sidebar: f32) -> Option<f32> {
-    let words = viewport / 2. - sidebar;
+    let work = (viewport * WORK_SHARE).clamp(WORK_MIN, WORK_MAX);
+    let words = viewport - sidebar - work;
     (words >= WORDS_MIN).then_some(words)
 }
 
@@ -82,7 +89,7 @@ pub struct SeamState {
     pub mood: Mood,
     /// The ring's fill, 0 to 1.
     pub fill: f32,
-    /// The vermilion head on the ring: the turn is live.
+    /// The blue head on the ring: the turn is live.
     pub live: bool,
     pub verb: &'static str,
     pub detail: String,
@@ -114,9 +121,15 @@ pub(crate) struct WorkView {
     pub running: bool,
 }
 
-/// A numbered mark: outlined when done, filled vermilion while live.
-pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div {
-    let text = if on_ink { pal.ink_text } else { pal.text };
+/// A numbered mark: outlined when done, filled blue while live.
+pub(crate) fn mark(number: usize, state: MarkState, on_ink: bool, pal: Palette) -> Div {
+    let color = match state {
+        MarkState::Rest if on_ink => pal.ink_muted,
+        MarkState::Rest => pal.text_muted,
+        MarkState::Running => pal.live,
+        MarkState::Waiting => pal.wait,
+        MarkState::Failed => pal.danger,
+    };
     let base = div()
         .flex_shrink_0()
         .size(px(20.))
@@ -124,25 +137,47 @@ pub(crate) fn mark(number: usize, live: bool, on_ink: bool, pal: Palette) -> Div
         .flex()
         .items_center()
         .justify_center()
-        .font_family(ink::SANS)
-        .text_size(px(11.))
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .font_family(ink::MONO)
+        .text_size(px(10.))
         .child(number.to_string());
-    if live {
-        base.bg(pal.seal).text_color(pal.seal_text)
+    let edge = if state == MarkState::Rest && on_ink {
+        pal.ink_ring
     } else {
-        base.border_1().border_color(text).text_color(text)
+        color
+    };
+    base.border_1().border_color(edge).text_color(color)
+}
+
+/// What a step's number says about it, in the palette's one meaning
+/// per hue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkState {
+    Rest,
+    Running,
+    Waiting,
+    Failed,
+}
+
+impl MarkState {
+    /// Whether the number pulses: something is happening, or asked.
+    pub fn pulses(self) -> bool {
+        matches!(self, MarkState::Running | MarkState::Waiting)
     }
 }
 
-/// The +/- density bar: blue blocks added, vermilion-light removed.
-pub(crate) fn density_bar(adds: usize, removes: usize, pal: Palette) -> Div {
-    let (add_blocks, remove_blocks) = shape::density(adds, removes);
-    let block = |color: Hsla| div().w(px(4.)).h(px(12.)).bg(color);
-    h_flex()
-        .gap(px(2.))
-        .children((0..add_blocks).map(move |_| block(pal.added)))
-        .children((0..remove_blocks).map(move |_| block(pal.removed)))
+/// "4 steps", "2 files": what a turn did, the parts that are zero left
+/// out.
+fn step_words(steps: usize, changed: usize) -> Vec<String> {
+    let count = |count: usize, one: &str, many: &str| {
+        (count > 0).then(|| format!("{count} {}", if count == 1 { one } else { many }))
+    };
+    [
+        count(steps, "step", "steps"),
+        count(changed, "file", "files"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Whether a tool result reads as a failure: the cards' own rule.
@@ -285,12 +320,36 @@ pub(super) fn round_stroke(width: f32) -> PathBuilder {
 
 /// Where the ring's head sits for a fill, relative to the face's box.
 fn ring_head(size: f32, fill: f32) -> (f32, f32) {
-    let ring_radius = size / 2. - 9.;
+    let ring_radius = size / 2. - RING_INSET;
     let angle = (fill.clamp(0., 0.985) * 360. - 90.).to_radians();
     (
         size / 2. + ring_radius * angle.cos(),
         size / 2. + ring_radius * angle.sin(),
     )
+}
+
+/// The small triangle that folds and unfolds: ▸ and ▾, which the
+/// embedded faces don't have.
+pub(crate) fn disclosure(open: bool, color: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let points = if open {
+                [(0.5, 2.), (7.5, 2.), (4., 7.)]
+            } else {
+                [(1., 0.5), (6., 4.), (1., 7.5)]
+            };
+            let mut triangle = PathBuilder::fill();
+            triangle.add_polygon(&points.map(|(dx, dy)| point(px(x + dx), px(y + dy))), true);
+            if let Ok(path) = triangle.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(8.))
+    .flex_shrink_0()
 }
 
 /// An element that pulses while motion is on: the breathing of a live
@@ -330,7 +389,7 @@ fn face(size: f32, seam: &SeamState, pal: Palette) -> impl IntoElement {
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
             let center = (ox + size / 2., oy + size / 2.);
-            let ring_radius = size / 2. - 9.;
+            let ring_radius = size / 2. - RING_INSET;
             let at = |fraction: f32| {
                 let angle = (fraction * 360. - 90.).to_radians();
                 (
@@ -350,12 +409,12 @@ fn face(size: f32, seam: &SeamState, pal: Palette) -> impl IntoElement {
                 }
             }
             if let Ok(path) = track.build() {
-                window.paint_path(path, pal.line);
+                window.paint_path(path, pal.ink_ring);
             }
             // The ring: from the top, clockwise, as far as the turn got.
             let fill = seam.fill.clamp(0., 0.985);
             if fill > 0.005 {
-                let mut ring = round_stroke(6.);
+                let mut ring = round_stroke(3.);
                 let steps = ((fill * 120.).ceil() as usize).max(2);
                 for step in 0..=steps {
                     let (x, y) = at(fill * step as f32 / steps as f32);
@@ -366,31 +425,17 @@ fn face(size: f32, seam: &SeamState, pal: Palette) -> impl IntoElement {
                     }
                 }
                 if let Ok(path) = ring.build() {
-                    window.paint_path(path, pal.text);
-                }
-            }
-            // The stage notches: small cuts in the ring at the
-            // boundaries between understand, change and verify. The
-            // live head is its own element over the canvas, so it can
-            // pulse (see `ring_head`).
-            for boundary in [0.25, 0.5, 0.75] {
-                let angle = (boundary * 360. - 90.0f32).to_radians();
-                let (cos, sin) = (angle.cos(), angle.sin());
-                let mut notch = round_stroke(2.);
-                notch.move_to(point(
-                    px(center.0 + (ring_radius - 5.) * cos),
-                    px(center.1 + (ring_radius - 5.) * sin),
-                ));
-                notch.line_to(point(
-                    px(center.0 + (ring_radius + 5.) * cos),
-                    px(center.1 + (ring_radius + 5.) * sin),
-                ));
-                if let Ok(path) = notch.build() {
-                    window.paint_path(path, pal.disc);
+                    // Blue while it runs, amber while it waits on you.
+                    let color = match (seam.live, seam.mood) {
+                        (true, Mood::Concerned) => pal.wait,
+                        (true, _) => pal.live,
+                        _ => pal.rest,
+                    };
+                    window.paint_path(path, color);
                 }
             }
             // The face plate: the icon's dark screen, centered; the
-            // words live in the label under the disc.
+            // words are in the header beside it.
             let plate_w = size * 0.56;
             let plate_h = size * 0.4;
             let plate_center = center;
@@ -446,7 +491,7 @@ fn face(size: f32, seam: &SeamState, pal: Palette) -> impl IntoElement {
                 None => {
                     for side in [-1., 1.] {
                         let x = plate_center.0 + side * eye_dx;
-                        let mut arc = round_stroke(2.6);
+                        let mut arc = round_stroke(1.5);
                         arc.move_to(point(px(x - eye_w * 0.7), px(eye_y + eye_h * 0.12)));
                         arc.curve_to(
                             point(px(x + eye_w * 0.7), px(eye_y + eye_h * 0.12)),
@@ -467,7 +512,7 @@ fn face(size: f32, seam: &SeamState, pal: Palette) -> impl IntoElement {
                 Mood::Concerned => -plate_h * 0.04,
                 Mood::Sad => -plate_h * 0.12,
             };
-            let mut mouth = round_stroke(2.4);
+            let mut mouth = round_stroke(1.4);
             mouth.move_to(point(px(plate_center.0 - mouth_w), px(mouth_y)));
             mouth.curve_to(
                 point(px(plate_center.0 + mouth_w), px(mouth_y)),
@@ -643,19 +688,22 @@ impl ChatView {
     pub(crate) fn mark_link(
         &self,
         number: usize,
-        live: bool,
+        state: MarkState,
         on_ink: bool,
         call: usize,
         scope: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let pal = ink::palette(cx);
+        let pal = match ink::palette(cx) {
+            pal if on_ink => pal.on_ink(),
+            pal => pal,
+        };
         let target = if on_ink {
             "Show the words that led here"
         } else {
             "Show this step's work"
         };
-        let base = mark(number, live, on_ink, pal)
+        let base = mark(number, state, on_ink, pal)
             .id(SharedString::from(format!("mark-{scope}-{call}-{number}")))
             .test_support()
             .cursor_pointer()
@@ -669,7 +717,7 @@ impl ChatView {
                     this.reveal_card(call, number, cx);
                 }
             }));
-        if live {
+        if state.pulses() {
             pulsing(
                 base,
                 SharedString::from(format!("blink-{scope}-{call}-{number}")),
@@ -680,12 +728,21 @@ impl ChatView {
         }
     }
 
+    /// Opens the work side. The memory panel has its place while it
+    /// shows, so it gives it back.
+    pub(crate) fn open_work(&mut self) {
+        self.work_open = true;
+        if self.panel == Panel::Memory {
+            self.panel = Panel::None;
+        }
+    }
+
     /// A words mark was clicked: the work side shows that turn, opens if
     /// it was folded, scrolls to the card and lights it briefly.
     pub fn reveal_card(&mut self, call: usize, number: usize, cx: &mut Context<Self>) {
         let (start, _) = self.span_around(call);
         self.scroll_to_call = Some(call);
-        self.work_open = true;
+        self.open_work();
         self.flash = Some((Flash::Card { start, number }, std::time::Instant::now()));
         self.schedule_flash_end(cx);
         cx.notify();
@@ -757,31 +814,6 @@ impl ChatView {
     pub(crate) fn mark_of(&self, index: usize) -> Option<usize> {
         let (start, end) = self.span_around(index);
         self.shape_of(start, end).number_at(index)
-    }
-
-    /// The words side of an approval: one vermilion line pointing at
-    /// the card on the work side, where its diff and buttons are.
-    pub(crate) fn render_waiting_pointer(&self, index: usize, cx: &Context<Self>) -> AnyElement {
-        let pal = ink::palette(cx);
-        let what = match &self.turns[index] {
-            Turn::Tool { call, .. } if call.name == "bash" => "wants to run a command",
-            _ => "wants to change a file",
-        };
-        h_flex()
-            .gap_2()
-            .items_center()
-            .children(
-                self.mark_of(index)
-                    .map(|number| self.mark_link(number, true, false, index, "pointer", cx)),
-            )
-            .child(
-                div()
-                    .font_family(ink::SERIF)
-                    .text_size(px(16.))
-                    .text_color(pal.vermilion)
-                    .child(format!("Gertie {what}. Your OK is on the work side.")),
-            )
-            .into_any_element()
     }
 
     /// The seal notes for a memory consult (#54): each entry the call
@@ -883,7 +915,7 @@ impl ChatView {
                                             div()
                                                 .font_family(ink::SANS)
                                                 .text_size(px(12.))
-                                                .text_color(pal.vermilion)
+                                                .text_color(pal.wait)
                                                 .child("A file it cites changed. Still true?"),
                                         )
                                         .child(
@@ -932,129 +964,51 @@ impl ChatView {
         )
     }
 
-    /// The settle's memory proposal as a seal in the words (#54): the
-    /// outlined "new" seal, each proposed rule in serif, and keep / edit
-    /// / let it go (the inbox's accept, accept then open the panel to
-    /// edit, reject). The ▲/▼ votes stay the panel's; these never
-    /// touch them.
-    pub(crate) fn render_proposal_seal(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// An answered memory proposal, in the words: what it would have
+    /// kept, and what you said. One still waiting is a card (see
+    /// `approval.rs`), on the work side while that is open.
+    pub(crate) fn render_proposal_seal(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let pal = ink::palette(cx);
         let Some(Turn::Tool { call, status, .. }) = self.turns.get(index) else {
-            return div().into_any_element();
+            return None;
         };
-        let lines = proposal_lines(&call.arguments);
-        let pending = matches!(status, ToolStatus::Pending(_));
         let outcome = match status {
-            ToolStatus::Done(result) if result == PROPOSAL_KEPT => Some("kept"),
-            ToolStatus::Done(result) if result == PROPOSAL_LET_GO => Some("let go"),
-            _ => None,
+            ToolStatus::Pending(_) if self.work_shown => return None,
+            ToolStatus::Pending(_) => return Some(self.render_proposal(index, false, cx)),
+            ToolStatus::Done(result) if result == PROPOSAL_KEPT => "Remembered",
+            ToolStatus::Done(result) if result == PROPOSAL_LET_GO => "Let go",
+            _ => "Worth remembering",
         };
-        let flagged = call.arguments.contains("untrusted web content");
-        let caption = match (pending, outcome) {
-            (true, _) if flagged => {
-                "worth remembering? (this session read the web; read closely)".to_string()
-            }
-            (true, _) => "worth remembering?".to_string(),
-            (false, Some(outcome)) => format!("worth remembering, {outcome}"),
-            (false, None) => "worth remembering".to_string(),
-        };
-        let faded = !pending;
-        h_flex()
-            .id(SharedString::from(format!("proposal-{index}")))
-            .test_support()
-            .items_start()
-            .gap_3p5()
-            .when(faded, |row| row.opacity(0.7))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .min_w(px(34.))
-                    .h(px(34.))
-                    .px_1()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if pending { pal.seal } else { pal.text_muted })
-                    .text_color(if pending { pal.vermilion } else { pal.text_muted })
-                    .font_family(ink::SERIF)
-                    .text_size(px(12.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child("new"),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .font_family(ink::SERIF)
-                            .text_size(px(13.5))
-                            .text_color(pal.text_muted)
-                            .child(caption),
-                    )
-                    .children(lines.into_iter().take(6).map(|line| {
-                        h_flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(ink::SANS)
-                                    .text_size(px(11.5))
-                                    .text_color(pal.text_muted)
-                                    .child(line.kind),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .font_family(ink::SERIF)
-                                    .text_size(px(14.5))
-                                    .line_height(relative(1.55))
-                                    .text_color(pal.text)
-                                    .child(line.text),
-                            )
-                    }))
-                    .when(pending, |note| {
-                        note.child(
-                            h_flex()
-                                .gap_2()
-                                .pt_1()
-                                .child(
-                                    Button::new(SharedString::from(format!("keep-{index}")))
-                                        .label("keep")
-                                        .xsmall()
-                                        .primary()
-                                        .tooltip("Remember these")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.decide_proposal(index, ProposalAnswer::Keep, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("edit-memory-{index}")))
-                                        .label("edit")
-                                        .xsmall()
-                                        .outline()
-                                        .tooltip("Keep them and open the memory panel to change the words")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.decide_proposal(index, ProposalAnswer::Edit, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("let-go-{index}")))
-                                        .label("let it go")
-                                        .xsmall()
-                                        .ghost()
-                                        .tooltip("Remember none of it")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.decide_proposal(index, ProposalAnswer::LetGo, cx)
-                                        })),
-                                ),
-                        )
-                    }),
-            )
-            .into_any_element()
+        let words = proposal_lines(&call.arguments)
+            .into_iter()
+            .take(6)
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        Some(
+            h_flex()
+                .id(SharedString::from(format!("proposal-{index}")))
+                .test_support()
+                .w_full()
+                .items_start()
+                .gap(px(9.))
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .line_height(relative(1.55))
+                .text_color(pal.text_muted)
+                .child(div().flex_shrink_0().child(format!("{outcome}:")))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(pal.count)
+                        .children(words.into_iter().map(|line| div().child(line))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// A proposal seal's answer, through the card's own decision path.
@@ -1223,6 +1177,123 @@ impl ChatView {
         (sentence, changed, read)
     }
 
+    /// The work header's two lines (#redesign frames B, K): the counts
+    /// of what the turn did, then the check's verdict with any failed
+    /// command. Falls back to the prose sentence when nothing numbered.
+    fn work_headline(&self, view: &WorkView, pal: Palette) -> (String, Option<AnyElement>) {
+        let (sentence, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
+        let steps = view.shape.marks().len();
+        // A card that needs an answer is the headline while it waits.
+        let waiting = self.turns[view.start..view.end]
+            .iter()
+            .filter(|turn| {
+                matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
+                    if !matches!(self.kind_of_call(call), Kind::Ask | Kind::Memory))
+            })
+            .count();
+        if waiting > 0 {
+            let words = if waiting == 1 {
+                "1 step needs an answer before the turn continues".to_string()
+            } else {
+                format!("{waiting} steps need an answer before the turn continues")
+            };
+            let status = div()
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .text_color(pal.ink_muted)
+                .child(words)
+                .into_any_element();
+            return ("Waiting on you".into(), Some(status));
+        }
+        let proposals = self.proposals_waiting().len();
+        if proposals > 0 && !self.streaming {
+            let words = if proposals == 1 {
+                "1 memory needs an answer before it is kept".to_string()
+            } else {
+                format!("{proposals} memories need an answer before they are kept")
+            };
+            let status = div()
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .text_color(pal.ink_muted)
+                .child(words)
+                .into_any_element();
+            return ("Waiting on you".into(), Some(status));
+        }
+        let headline = match (steps, changed) {
+            (0, 0) => sentence,
+            _ => step_words(steps, changed).join(", ") + if changed > 0 { " changed" } else { "" },
+        };
+        let mut parts: Vec<AnyElement> = Vec::new();
+        let quiet = |text: String| {
+            div()
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .text_color(pal.ink_muted)
+                .child(text)
+                .into_any_element()
+        };
+        if let Some(passed) = self.check_verdict(&view.shape) {
+            let (word, color) = if passed {
+                ("passed", pal.pass)
+            } else {
+                ("failed", pal.danger)
+            };
+            parts.push(
+                h_flex()
+                    .gap_1()
+                    .items_baseline()
+                    .child(quiet("check".into()))
+                    .child(
+                        div()
+                            .font_family(ink::SANS)
+                            .text_size(px(12.))
+                            .text_color(color)
+                            .child(word),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let failed = self.failed_commands(view.start, view.end);
+        if failed > 0 {
+            let word = if failed == 1 {
+                "1 command failed".to_string()
+            } else {
+                format!("{failed} commands failed")
+            };
+            parts.push(quiet(word));
+        }
+        let status = (!parts.is_empty()).then(|| {
+            let mut row = h_flex().gap_2().items_baseline();
+            for (at, part) in parts.into_iter().enumerate() {
+                if at > 0 {
+                    row = row.child(quiet("·".into()));
+                }
+                row = row.child(part);
+            }
+            row.into_any_element()
+        });
+        (headline, status)
+    }
+
+    /// How many commands in the span finished with a failed result.
+    fn failed_commands(&self, start: usize, end: usize) -> usize {
+        self.turns[start..end]
+            .iter()
+            .filter(|turn| match turn {
+                Turn::Tool {
+                    call,
+                    status: ToolStatus::Done(result),
+                    ..
+                } => {
+                    matches!(self.kind_of_call(call), Kind::Check | Kind::Run)
+                        && result_failed(result)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
     /// The sidebar's width, the rail or the full list.
     fn sidebar_width(&self) -> f32 {
         if self.sidebar_collapsed {
@@ -1232,17 +1303,30 @@ impl ChatView {
         }
     }
 
-    /// How wide the words pane is: the window splits in half at the
-    /// seam, the sidebar and the words on the left, the work on the
-    /// right, so the words yield what the sidebar takes. `None` when
-    /// the work side is folded (or over the words) and the words take
-    /// the room.
+    /// How wide the words pane is beside the open work side. `None`
+    /// when the work side is folded (or over the words) and the words
+    /// take the room.
     pub(crate) fn words_width(&self, window: &Window, work_shown: bool) -> Option<f32> {
         if !work_shown {
             return None;
         }
         let viewport: f32 = window.viewport_size().width.into();
         Some(words_share(viewport, self.sidebar_width()).unwrap_or(WORDS_MIN))
+    }
+
+    /// Whether the words are too narrow for the composer's slim row:
+    /// its controls alone would fill it.
+    pub(crate) fn words_are_tight(&self, window: &Window, words: Option<f32>) -> bool {
+        let words = words.unwrap_or_else(|| {
+            let viewport: f32 = window.viewport_size().width.into();
+            let memory = if self.panel == Panel::Memory {
+                super::memory_panel::PANEL_WIDTH
+            } else {
+                0.
+            };
+            viewport - self.sidebar_width() - STRIP_WIDTH - memory
+        });
+        words < COMPOSER_SLIM_MIN
     }
 
     /// The work overlay's width in a narrow window: most of the room
@@ -1252,8 +1336,8 @@ impl ChatView {
         (viewport - self.sidebar_width() - STRIP_WIDTH - 24.).clamp(320., OVERLAY_MAX)
     }
 
-    /// Whether the window is too narrow for both panes: half of it,
-    /// less the sidebar, would leave the words under a readable width.
+    /// Whether the window is too narrow for both panes: the work side's
+    /// share would leave the words under a readable width.
     pub(crate) fn narrow(&self, window: &Window) -> bool {
         let viewport: f32 = window.viewport_size().width.into();
         words_share(viewport, self.sidebar_width()).is_none()
@@ -1263,11 +1347,8 @@ impl ChatView {
     pub(crate) fn seam_state(&self) -> SeamState {
         let (start, end) = self.latest_span();
         let shape = self.shape_of(start, end);
-        let steps = shape
-            .items
-            .iter()
-            .filter(|item| item.kind != Kind::Quiet)
-            .count();
+        // The same steps the work side numbers, so the two agree.
+        let steps = shape.work().count();
         let clock_words = {
             let elapsed = self.run_elapsed_total();
             let clock = clock(elapsed);
@@ -1443,7 +1524,7 @@ impl ChatView {
     /// The seam's verb, for tests: the face's caption.
     pub fn work_items_for_test(&self) -> usize {
         self.work_view()
-            .map(|view| view.shape.work().count())
+            .map(|view| view.shape.marks().len())
             .unwrap_or_default()
     }
 
@@ -1491,33 +1572,28 @@ impl ChatView {
             .relative()
             .size(px(size))
             .rounded_full()
-            .bg(pal.disc)
-            .map(|disc| {
-                if size < 60. {
-                    disc.border_2()
-                } else {
-                    disc.border_4()
-                }
-            })
-            .border_color(pal.ink)
-            .shadow_lg()
+            .flex_shrink_0()
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(
                 div()
                     .absolute()
-                    .top(px(-4.))
-                    .left(px(-4.))
+                    .top_0()
+                    .left_0()
                     .size(px(size))
                     .child(face(size, seam, pal))
                     .when(seam.live && seam.fill > 0.005, |layer| {
                         let (x, y) = ring_head(size, seam.fill);
                         let dot = div()
                             .absolute()
-                            .left(px(x - 5.5))
-                            .top(px(y - 5.5))
-                            .size(px(11.))
+                            .left(px(x - 4.))
+                            .top(px(y - 4.))
+                            .size(px(8.))
                             .rounded_full()
-                            .bg(pal.vermilion);
+                            .bg(if seam.mood == Mood::Concerned {
+                                pal.wait
+                            } else {
+                                pal.live
+                            });
                         // Waiting on you pulses faster: it is asking.
                         let period = if seam.mood == Mood::Concerned {
                             900
@@ -1528,93 +1604,6 @@ impl ChatView {
                     }),
             )
             .into_any_element()
-    }
-
-    /// The label under the disc: the verb, and the clock while a turn
-    /// runs or the step count once it settled. Sized to its words, so
-    /// it may be wider than the disc; it hangs over the header's edge.
-    fn render_seam_label(&self, seam: &SeamState, pal: Palette) -> AnyElement {
-        let asking = seam.mood == Mood::Concerned;
-        h_flex()
-            .id("seam-label")
-            .test_support()
-            .flex_shrink_0()
-            .gap_1p5()
-            .items_baseline()
-            .px_3()
-            .py(px(3.))
-            .rounded_full()
-            .bg(pal.disc)
-            .border_1()
-            .border_color(if asking { pal.vermilion } else { pal.line })
-            .child(
-                div()
-                    .font_family(ink::SERIF)
-                    .text_size(px(13.5))
-                    .text_color(if asking { pal.vermilion } else { pal.text })
-                    .child(seam.verb),
-            )
-            .when(!seam.detail.is_empty(), |label| {
-                label.child(
-                    div()
-                        .font_family(ink::SANS)
-                        .text_size(px(11.))
-                        .text_color(pal.text_muted)
-                        .child(seam.detail.clone()),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// The seam overlay: the face centered on the panes' boundary in
-    /// the header band, its label hanging under it. `at_left` is the
-    /// boundary's offset from the panes' left edge; `None` means the
-    /// work side is folded and the face rides the strip's edge.
-    pub(crate) fn render_seam(&self, at_left: Option<f32>, cx: &Context<Self>) -> AnyElement {
-        let pal = ink::palette(cx);
-        let seam = self.seam_state();
-        let size = if self.header_slim {
-            SLIM_FACE
-        } else if at_left.is_some() {
-            FACE_DISC
-        } else {
-            FACE_DISC_SMALL
-        };
-        // The label centered on the header's divider, whatever the
-        // disc's size: the face above the line, the label across it.
-        let top = if self.header_slim {
-            (SLIM_HEADER - size) / 2.
-        } else {
-            HEADER_HEIGHT - (size + LABEL_GAP + LABEL / 2.)
-        };
-        // One column, centered on the seam: the disc, then the label.
-        // The column is wide so the label can outgrow the disc.
-        const COLUMN: f32 = 320.;
-        let column = v_flex()
-            .absolute()
-            .top(px(top))
-            .w(px(COLUMN))
-            .items_center()
-            .gap(px(LABEL_GAP))
-            .child(self.render_face(size, &seam, pal))
-            .when(!self.header_slim, |column| {
-                column.child(self.render_seam_label(&seam, pal))
-            });
-        let column = match at_left {
-            Some(left) => column.left(px(left - COLUMN / 2.)),
-            None => column.right(px(STRIP_WIDTH - COLUMN / 2.)),
-        };
-        div().absolute().inset_0().child(column).into_any_element()
-    }
-
-    /// The header band's height now: full, or slim while scrolled up
-    /// into the conversation (#105).
-    pub(crate) fn header_height(&self) -> f32 {
-        if self.header_slim {
-            SLIM_HEADER
-        } else {
-            HEADER_HEIGHT
-        }
     }
 
     /// Slims the header once the transcript is scrolled well up from
@@ -1642,6 +1631,11 @@ impl ChatView {
         });
     }
 
+    /// Scrolls the conversation back to its latest row.
+    pub fn scroll_transcript_to_end_for_test(&mut self) {
+        self.list_state.scroll_to_end();
+    }
+
     /// The work log's scroll: how far down, and how far it could go.
     pub fn work_scroll_for_test(&self) -> (f32, f32) {
         (
@@ -1650,8 +1644,8 @@ impl ChatView {
         )
     }
 
-    /// The user scrolling the work log up by `by` pixels.
-    pub fn scroll_work_up_for_test(&mut self, by: f32) {
+    /// The user scrolling the work log, up by `by` pixels.
+    pub fn scroll_work_for_test(&mut self, by: f32) {
         let mut offset = self.work_scroll.offset();
         offset.y += px(by);
         self.work_scroll.set_offset(offset);
@@ -1665,7 +1659,8 @@ impl ChatView {
     /// "Back to now": scrolled up with the slim header, a way down to
     /// the latest, where the full header returns (#105).
     pub(crate) fn render_back_to_now(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.header_slim {
+        // Under the work side, laid over the words, it can't be reached.
+        if !self.header_slim || self.work_over_words {
             return None;
         }
         let pal = ink::palette(cx);
@@ -1702,34 +1697,9 @@ impl ChatView {
         )
     }
 
-    /// The words pane's header: where this is, what it is called, and
-    /// what is happening now and next, in a sentence.
-    pub(crate) fn render_words_header(&self, cx: &Context<Self>) -> AnyElement {
+    /// Where this is: the project, then the folder.
+    pub(crate) fn render_breadcrumb(&self, cx: &Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
-        let title = match self.session_id {
-            Some(_) => self.tab_title(),
-            None => SharedString::from("New chat"),
-        };
-        let title = div()
-            .id("conversation-title")
-            .min_w_0()
-            .truncate()
-            .font_family(ink::SERIF)
-            .text_size(px(if self.header_slim { 18. } else { 26. }))
-            .line_height(relative(1.2))
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(pal.text)
-            .child(title)
-            .when_some(self.session_id, |title, session_id| {
-                title
-                    .cursor_pointer()
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Rename this conversation").build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_rename(session_id, window, cx)
-                    }))
-            });
         let project = self
             .project_id()
             .and_then(|id| self.projects.iter().find(|project| project.id == id))
@@ -1750,35 +1720,66 @@ impl ChatView {
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.switch_workspace(cx)))
             })
+            .when(worktree, |folder| {
+                folder.child(Icon::new(IconName::GitBranch).with_size(px(11.)))
+            })
             .child(
-                Icon::new(if worktree {
-                    IconName::GitBranch
-                } else {
-                    IconName::Folder
-                })
-                .with_size(px(12.)),
+                div()
+                    .font_family(ink::MONO)
+                    .text_size(px(11.5))
+                    .text_color(pal.faint)
+                    .child(tildify(&self.workspace_root)),
             )
-            .child(tildify(&self.workspace_root))
             .test_support();
-        let breadcrumb = h_flex()
-            .gap_2()
+        h_flex()
+            .gap(px(5.))
             .font_family(ink::SANS)
-            .text_size(px(12.))
+            .text_size(px(11.5))
             .text_color(pal.text_muted)
             .child(project)
             .child("·")
-            .child(folder);
+            .child(folder)
+            .into_any_element()
+    }
+
+    /// The words pane's header: where this is, what it is called, and
+    /// what is happening now and next, in a sentence.
+    pub(crate) fn render_words_header(&self, cx: &Context<Self>) -> AnyElement {
+        let pal = ink::palette(cx);
+        let title = match self.session_id {
+            Some(_) => self.tab_title(),
+            None => SharedString::from("New chat"),
+        };
+        let title = div()
+            .id("conversation-title")
+            .min_w_0()
+            .truncate()
+            .font_family(ink::SERIF)
+            .text_size(px(if self.header_slim { 18. } else { 27. }))
+            .line_height(relative(1.25))
+            .text_color(pal.text)
+            .child(title)
+            .when_some(self.session_id, |title, session_id| {
+                title
+                    .cursor_pointer()
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Rename this conversation").build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_rename(session_id, window, cx)
+                    }))
+            });
+        let breadcrumb = self.render_breadcrumb(cx);
         // Now and next: the model's own words when it gave them (the
         // status tool), else what the turn is doing.
         let (now, then) = self.now_and_next();
         // Now on its line, then on the next: each one line, clipped.
         let line = |text: String, color| {
             div()
-                .w_full()
                 .min_w_0()
-                .font_family(ink::SERIF)
-                .text_size(px(15.))
-                .line_height(relative(1.45))
+                .font_family(ink::SANS)
+                .text_size(px(12.))
+                .line_height(relative(1.5))
                 .text_color(color)
                 .truncate()
                 .child(text)
@@ -1791,8 +1792,7 @@ impl ChatView {
                 .h(px(SLIM_HEADER))
                 .items_center()
                 .gap_2()
-                .pl(px(48.))
-                .pr(px(SLIM_FACE / 2. + 24.))
+                .px(px(WORDS_PAD))
                 .border_b_1()
                 .border_color(pal.line)
                 .child(title.flex_shrink_0().max_w(relative(0.6)))
@@ -1808,24 +1808,46 @@ impl ChatView {
                 }))
                 .into_any_element();
         }
+        let clock = self.seam_state().detail;
         let sentence = v_flex()
             .w_full()
             .min_w_0()
-            .children(
-                now.filter(|now| !now.is_empty())
-                    .map(|now| line(now, pal.text)),
-            )
+            .children(now.filter(|now| !now.is_empty()).map(|now| {
+                let waiting = self.streaming && self.waiting_on_human();
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .when(self.streaming, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if waiting { pal.wait } else { pal.live }),
+                        )
+                    })
+                    .child(line(now, if waiting { pal.wait } else { pal.text_muted }))
+                    .when(self.streaming && !clock.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(ink::MONO)
+                                .text_size(px(11.))
+                                .text_color(pal.faint)
+                                .child(clock.clone()),
+                        )
+                    })
+            }))
             .children(then.map(|then| line(then, pal.text_muted)));
         v_flex()
             .w_full()
             .flex_shrink_0()
-            .h(px(HEADER_HEIGHT))
-            .justify_center()
-            .gap_2()
-            .pl(px(48.))
-            .pr(px(FACE_DISC / 2. + 24.))
-            .border_b_1()
-            .border_color(pal.line)
+            .gap(px(3.))
+            .px(px(WORDS_PAD))
+            .pt(px(20.))
+            .pb(px(5.))
             .child(breadcrumb)
             .child(title)
             .child(sentence)
@@ -1852,11 +1874,12 @@ impl ChatView {
             .map(|next| format!("Then: {}", clip(next)));
         if self.streaming {
             let now = if self.waiting_on_human() {
-                "Now: waiting on you.".to_string()
+                "Waiting on you".to_string()
             } else if let Some(goal) = self.status_facts.goal.as_deref() {
-                format!("Now: {}", clip(goal))
+                clip(goal)
             } else {
-                format!("Now: {}.", self.seam_state().verb)
+                let verb = self.seam_state().verb;
+                format!("{}{}", verb[..1].to_uppercase(), &verb[1..])
             };
             (Some(now), then)
         } else {
@@ -1882,39 +1905,25 @@ impl ChatView {
     pub(crate) fn render_work_pane(
         &mut self,
         view: WorkView,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pal = ink::palette(cx);
+        let pal = ink::palette(cx).on_ink();
         let (sentence, changed, read) = self.turn_summary(view.start, view.end, &view.shape);
         let slim_sentence = sentence.clone();
-        let header_line = if view.running {
-            div()
-                .font_family(ink::SERIF)
-                .text_size(px(16.))
-                .text_color(pal.ink_muted)
-                .child("the work")
-                .into_any_element()
-        } else {
-            v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .font_family(ink::SERIF)
-                        .text_size(px(14.))
-                        .text_color(pal.ink_muted)
-                        .child("what this turn left behind"),
-                )
-                .child(
-                    div()
-                        .font_family(ink::SERIF)
-                        .text_size(px(19.))
-                        .line_height(relative(1.35))
-                        .text_color(pal.ink_text)
-                        .child(sentence),
-                )
-                .into_any_element()
-        };
+        // The header states the work in counts, not prose (#redesign
+        // frame B/K): "4 steps, 2 files changed" over the check line.
+        let (headline, head_status) = self.work_headline(&view, pal);
+        let header_line = v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(ink::SERIF)
+                    .text_size(px(15.))
+                    .text_color(pal.ink_text)
+                    .child(headline),
+            )
+            .when_some(head_status, |col, status| col.child(status))
+            .into_any_element();
         let counts = format!("{} changed · {} read", changed, read);
         let learned = self.learned_line(view.start, view.end, pal, cx);
         let header = if self.header_slim {
@@ -1925,8 +1934,7 @@ impl ChatView {
                 .h(px(SLIM_HEADER))
                 .items_center()
                 .gap_3()
-                .pl(px(SLIM_FACE / 2. + 28.))
-                .pr(px(36.))
+                .px(px(WORK_PAD))
                 .border_b_1()
                 .border_color(pal.ink_line)
                 .child(
@@ -1957,159 +1965,67 @@ impl ChatView {
         } else {
             v_flex()
                 .flex_shrink_0()
-                .h(px(HEADER_HEIGHT))
-                .justify_center()
-                .gap_3()
-                .pl(px(FACE_DISC / 2. + 28.))
-                .pr(px(36.))
+                .gap_2()
+                .px(px(WORK_PAD))
+                .pt(px(20.))
+                .pb(px(12.))
                 .border_b_1()
                 .border_color(pal.ink_line)
                 .child(
                     h_flex()
-                        .items_end()
+                        .items_start()
                         .gap_3()
-                        .child(div().flex_1().min_w_0().child(header_line))
-                        .when(view.running, |row| {
-                            row.child(
-                                div()
-                                    .font_family(ink::SANS)
-                                    .text_size(px(12.))
-                                    .text_color(pal.ink_muted)
-                                    .child(counts.clone()),
-                            )
+                        // Laid over the words, the strip beside it still
+                        // shows the face.
+                        .when(!self.work_over_words, |row| {
+                            row.child(self.render_face(FACE_HEAD, &self.seam_state(), pal))
                         })
-                        .children(learned),
+                        .child(div().flex_1().min_w_0().child(header_line))
+                        .children(learned)
+                        .child(
+                            Button::new("work-fold")
+                                .icon(IconName::ChevronRight)
+                                .small()
+                                .custom(pal.ink_button(false, cx))
+                                .size(px(26.))
+                                .rounded(px(8.))
+                                .bg(pal.ink_card)
+                                .text_color(pal.ink_muted)
+                                .border_1()
+                                .border_color(pal.edge)
+                                .tooltip("Fold the work side")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.work_open = false;
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 // The list names every file, so the header carries no chips
                 // (#101): the now line while running, nothing more when done.
-                .when(view.running, |header| {
+                .when(view.running && !self.waiting_on_human(), |header| {
                     header.child(self.render_now_line(&view, pal))
                 })
         };
 
-        // Cards waiting on the human (#101): drawn whole, their diff and
-        // buttons edged in vermilion, each in its own line's place.
-        // Asks and memory proposals are answered in the words.
-        let mut cards: Vec<AnyElement> = Vec::new();
-        let mut card_indices: Vec<usize> = Vec::new();
-        for item in &view.shape.items {
-            let Some(number) = item.number else { continue };
-            let Some(Turn::Tool {
-                call,
-                status: status @ ToolStatus::Pending(_),
-                worker,
-                auto_approved,
-                ..
-            }) = self.turns.get(item.index)
-            else {
-                continue;
-            };
-            let call = call.clone();
-            let (worker, auto_approved) = (*worker, *auto_approved);
-            let face =
-                self.render_tool(item.index, &call, status, auto_approved, worker, window, cx);
-            card_indices.push(item.index);
-            cards.push(
-                v_flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .p_4()
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(pal.vermilion)
-                    .bg(pal.ink_raised)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(self.mark_link(number, true, true, item.index, "pending", cx))
-                            .child(
-                                div()
-                                    .font_family(ink::SANS)
-                                    .text_size(px(12.5))
-                                    .text_color(pal.vermilion)
-                                    .child("waiting on you"),
-                            ),
-                    )
-                    .child(face)
-                    .into_any_element(),
-            );
-        }
-        // One view, running or done (#101): the step list, oldest
-        // first, a card waiting on the human in its own place, and the
-        // actions after the last step.
-        let waiting: std::collections::HashMap<usize, AnyElement> =
-            card_indices.into_iter().zip(cards.drain(..)).collect();
-        let lines = self.render_session_log(&view, waiting, pal, cx);
-        cards.extend(lines);
-        let actions = (!view.running).then(|| {
-            let review_index = view.shape.work().last().map(|item| item.index);
-            let has_commit = self
-                .templates
-                .iter()
-                .any(|template| template.name == "commit");
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .mt_2()
-                .when(has_commit && changed > 0, |row| {
-                    row.child(
-                        Button::new("work-commit")
-                            .label("Commit these changes")
-                            .small()
-                            .primary()
-                            .tooltip("Put the commit command in the composer, ready to send")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(template) = this
-                                    .templates
-                                    .iter()
-                                    .find(|template| template.name == "commit")
-                                {
-                                    let text = template.render("");
-                                    this.accept_slash_text(false, text, window, cx);
-                                }
-                            })),
-                    )
-                })
-                .when(self.has_sent(view.start), |row| {
-                    let start = view.start;
-                    row.child(
-                        Button::new("work-sent")
-                            .label("What Gertie sent")
-                            .small()
-                            .ghost()
-                            .tooltip("The exact request, section by section, with its tokens")
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_sent(start, cx))),
-                    )
-                })
-                .when_some(
-                    review_index.filter(|_| self.snapshots.is_some()),
-                    |row, index| {
-                        row.child(
-                            Button::new("work-review")
-                                .label("Review the whole diff")
-                                .small()
-                                .outline()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_turn_diff(index, window, cx)
-                                })),
-                        )
-                    },
-                )
-        });
+        // What waits on you here is a memory to keep: an approval is in
+        // the words, where the call was announced.
+        let proposals = self
+            .proposals_waiting()
+            .into_iter()
+            .map(|index| self.render_proposal(index, true, cx))
+            .collect::<Vec<_>>();
+        let steps = self.render_session_log(&view, pal, cx);
         let body = v_flex()
             .id("work-body")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.work_scroll)
-            .pt_5()
-            .pb_4()
-            .pl(px(FACE_DISC / 2. + 28.))
-            .pr(px(36.))
-            .gap_4()
-            .children(cards)
-            .children(actions);
+            .py(px(14.))
+            .px(px(WORK_PAD))
+            .children(proposals.into_iter().map(|card| div().pb_3().child(card)))
+            .children(steps);
+        let foot = self.render_work_foot(&view, changed, pal, cx);
         v_flex()
             .id("work-pane")
             .test_support()
@@ -2117,187 +2033,12 @@ impl ChatView {
             .min_w_0()
             .h_full()
             .bg(pal.ink)
+            .border_l_1()
+            .border_color(pal.ink_line)
             .text_color(pal.ink_text)
             .child(header)
             .child(body)
-            .child(self.render_checkpoints(pal, cx))
-            .into_any_element()
-    }
-
-    /// An edit card, one per file: the path, its density bar and
-    /// counts over every edit the turn made to it, a sentence of why,
-    /// an overview strip of where in the file the changes sit, and the
-    /// diffs (open while it is the live item, or when the reader
-    /// opened it).
-    pub(crate) fn render_edit_card(
-        &self,
-        indices: &[usize],
-        number: usize,
-        open_by_default: bool,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(&first) = indices.first() else {
-            return div().into_any_element();
-        };
-        let calls: Vec<(usize, ToolCall, Option<String>, bool)> = indices
-            .iter()
-            .filter_map(|index| match self.turns.get(*index) {
-                Some(Turn::Tool { call, status, .. }) => Some((
-                    *index,
-                    call.clone(),
-                    match status {
-                        ToolStatus::Done(result) => Some(result.clone()),
-                        _ => None,
-                    },
-                    matches!(status, ToolStatus::Running),
-                )),
-                _ => None,
-            })
-            .collect();
-        let Some((_, first_call, _, _)) = calls.first() else {
-            return div().into_any_element();
-        };
-        let path = shape::path_of(&first_call.arguments).unwrap_or_else(|| first_call.name.clone());
-        let path = status::normalize_path(&self.workspace_root, &path).unwrap_or(path);
-        let patches: Vec<crate::diff::Patch> = calls
-            .iter()
-            .filter(|(_, _, result, _)| !result.as_deref().is_some_and(result_failed))
-            .filter_map(|(index, call, _, _)| self.patch_for(*index, call))
-            .collect();
-        let adds: usize = patches.iter().map(|patch| patch.adds).sum();
-        let removes: usize = patches.iter().map(|patch| patch.removes).sum();
-        let failed = calls
-            .iter()
-            .all(|(_, _, result, _)| result.as_deref().is_some_and(result_failed));
-        let live = calls.iter().any(|(_, _, _, running)| *running);
-        let open = open_by_default != self.expanded_tools.contains(&first);
-        let why = self.why_for(first);
-        let spans: Vec<(f32, f32)> = calls
-            .iter()
-            .flat_map(|(index, call, _, _)| self.change_spans(*index, call))
-            .collect();
-        let edits = calls.len();
-        let head = h_flex()
-            .gap_3()
-            .items_center()
-            .child(self.mark_link(number, live, true, first, "edit", cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(ink::MONO)
-                    .text_size(px(13.))
-                    .child(path),
-            )
-            .when(!patches.is_empty(), |row| {
-                row.child(density_bar(adds, removes, pal)).child(
-                    div()
-                        .font_family(ink::SANS)
-                        .text_size(px(12.))
-                        .text_color(pal.ink_muted)
-                        .child(format!("+{adds} \u{2212}{removes}")),
-                )
-            })
-            .when(edits > 1, |row| {
-                row.child(
-                    div()
-                        .font_family(ink::SANS)
-                        .text_size(px(12.))
-                        .text_color(pal.ink_muted)
-                        .child(format!("{edits} edits")),
-                )
-            })
-            .child(div().flex_1())
-            .when(failed, |row| {
-                row.child(
-                    div()
-                        .font_family(ink::SANS)
-                        .text_size(px(12.))
-                        .text_color(pal.vermilion)
-                        .child("did not apply"),
-                )
-            })
-            .when(!patches.is_empty() && !failed, |row| {
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("edit-toggle-{first}")))
-                        .cursor_pointer()
-                        .font_family(ink::SANS)
-                        .text_size(px(12.5))
-                        .text_color(pal.added)
-                        .hover(|style| style.text_color(pal.ink_text))
-                        .child(if open { "hide" } else { "see the change" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.expanded_tools.remove(&first) {
-                                this.expanded_tools.insert(first);
-                            }
-                            cx.notify();
-                        })),
-                )
-            });
-        // Where in the file: a thin track the file's length, a block
-        // per change at its place.
-        let overview = (!spans.is_empty()).then(|| {
-            div()
-                .id(SharedString::from(format!("edit-overview-{first}")))
-                .test_support()
-                .relative()
-                .w_full()
-                .h(px(4.))
-                .rounded_full()
-                .bg(pal.ink_line)
-                .children(spans.iter().map(|(from, to)| {
-                    div()
-                        .absolute()
-                        .top_0()
-                        .h_full()
-                        .rounded_full()
-                        .left(relative(from.clamp(0., 0.99)))
-                        .w(relative((to - from).max(0.012)))
-                        .bg(pal.added)
-                }))
-        });
-        let diffs = patches;
-        v_flex()
-            .id(SharedString::from(format!("edit-card-{first}")))
-            .flex_shrink_0()
-            .test_support()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(if live {
-                pal.seal.opacity(0.7)
-            } else {
-                pal.ink_line
-            })
-            .bg(pal.ink_raised)
-            .overflow_hidden()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .px_4()
-                    .py_3p5()
-                    .child(head)
-                    .children(why.map(|why| {
-                        div()
-                            .font_family(ink::SERIF)
-                            .text_size(px(15.))
-                            .line_height(relative(1.5))
-                            .text_color(pal.ink_body)
-                            .child(why)
-                    }))
-                    .children(overview),
-            )
-            .when(open && !failed, |card| {
-                card.children(diffs.iter().map(|patch| {
-                    div()
-                        .border_t_1()
-                        .border_color(pal.ink_line)
-                        .px_3()
-                        .py_2()
-                        .child(diff_element(patch, cx))
-                }))
-            })
+            .child(foot)
             .into_any_element()
     }
 
@@ -2391,17 +2132,11 @@ impl ChatView {
                 .flex_shrink_0()
         };
         match status {
-            ToolStatus::Pending(_) => Some(
-                base(div())
-                    .text_color(pal.vermilion)
-                    .child(word("worth remembering, in the words"))
-                    .into_any_element(),
-            ),
             ToolStatus::Done(result) if result == PROPOSAL_KEPT => Some(
                 base(div())
                     .id("work-learned")
                     .cursor_pointer()
-                    .text_color(pal.added)
+                    .text_color(pal.pass)
                     .hover(|style| style.text_color(pal.ink_text))
                     .child(format!("{} · review", word("learned")))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2415,261 +2150,64 @@ impl ChatView {
         }
     }
 
-    /// A shell card: the command, its clock, the last lines of its
-    /// output, and for a check, whether it passed.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render_run_card(
-        &self,
-        index: usize,
-        number: usize,
-        kind: Kind,
-        call: &ToolCall,
-        status: &ToolStatus,
-        pal: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let command = shape::command_of(&call.arguments).unwrap_or_default();
-        let first_line = strip_cd(
-            command.lines().next().unwrap_or_default(),
-            &self.workspace_root.to_string_lossy(),
-        );
-        let running = matches!(status, ToolStatus::Running);
-        let (verdict, tail): (Option<(bool, String)>, Vec<String>) = match status {
-            ToolStatus::Done(result) => {
-                // A check whose output counts failures failed, even when
-                // a pipe (`| tail`) swallowed its exit code.
-                let failed = result_failed(result)
-                    || (kind == Kind::Check
-                        && test_counts(result).is_some_and(|(_, failed)| failed > 0));
-                let lines: Vec<String> = result
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let tail = lines[lines.len().saturating_sub(3)..].to_vec();
-                let summary = crate::tools_ui::result_summary(&call.name, result);
-                (Some((failed, summary)), tail)
-            }
-            _ => (None, Vec::new()),
-        };
-        let clock = self
-            .tool_starts
-            .get(&call.id)
-            .filter(|_| running)
-            .map(|started| clock(started.elapsed()))
-            .unwrap_or_default();
-        let edge = match (&verdict, running) {
-            (_, true) => pal.seal.opacity(0.7),
-            (Some((true, _)), _) => pal.vermilion.opacity(0.6),
-            _ => pal.ink_line,
-        };
-        v_flex()
-            .id(SharedString::from(format!("run-card-{index}")))
-            .flex_shrink_0()
-            .test_support()
-            .gap_2()
-            .px_4()
-            .py_3p5()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(edge)
-            .bg(pal.ink_raised)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(self.mark_link(number, running, true, index, "run", cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(ink::MONO)
-                            .text_size(px(13.))
-                            .child(first_line),
-                    )
-                    .when(!clock.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .font_family(ink::SANS)
-                                .text_size(px(12.))
-                                .text_color(pal.ink_muted)
-                                .child(clock),
-                        )
-                    })
-                    .when_some(verdict.clone(), |row, (failed, _)| {
-                        let counts = match status {
-                            ToolStatus::Done(result) if kind == Kind::Check => test_counts(result),
-                            _ => None,
-                        };
-                        let word = match (kind, failed, counts) {
-                            (Kind::Check, false, Some((passed, _))) => format!("{passed} passed"),
-                            (Kind::Check, true, Some((_, failed))) if failed > 0 => {
-                                format!("{failed} failed")
-                            }
-                            (Kind::Check, false, _) => "passed".to_string(),
-                            (_, false, _) => "done".to_string(),
-                            (_, true, _) => "failed".to_string(),
-                        };
-                        let color = if failed { pal.vermilion } else { pal.added };
-                        row.child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .font_family(ink::SANS)
-                                .text_size(px(12.5))
-                                .text_color(color)
-                                .when(kind == Kind::Check && !failed, |row| {
-                                    row.child(
-                                        div()
-                                            .size(px(16.))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(color)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(Icon::new(IconName::Check).with_size(px(10.))),
-                                    )
-                                })
-                                .child(word),
-                        )
-                    }),
-            )
-            .when(!tail.is_empty(), |card| {
-                card.child(
-                    v_flex()
-                        .font_family(ink::MONO)
-                        .text_size(px(12.))
-                        .line_height(relative(1.6))
-                        .text_color(pal.ink_body)
-                        .children(tail.into_iter().map(|line| div().truncate().child(line))),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Any other numbered step (a worker run): its label and outcome.
-    pub(crate) fn render_step_card(
-        &self,
-        index: usize,
-        number: usize,
-        call: &ToolCall,
-        status: &ToolStatus,
-        pal: Palette,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let running = matches!(status, ToolStatus::Running);
-        let label =
-            crate::tools_ui::action_label(&call.name, &call.arguments, running).replace('`', "");
-        let outcome = match status {
-            ToolStatus::Done(result) => Some(crate::tools_ui::result_summary(&call.name, result)),
-            _ => None,
-        };
-        v_flex()
-            .flex_shrink_0()
-            .gap_1()
-            .px_4()
-            .py_3()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(pal.ink_line)
-            .bg(pal.ink_raised)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(self.mark_link(number, running, true, index, "step", cx))
-                    .child(div().font_family(ink::SANS).text_size(px(13.)).child(label)),
-            )
-            .children(outcome.map(|outcome| {
-                div()
-                    .pl(px(32.))
-                    .font_family(ink::SANS)
-                    .text_size(px(12.))
-                    .text_color(pal.ink_muted)
-                    .child(outcome)
-            }))
-            .into_any_element()
-    }
-
-    /// The checkpoint timeline: one dot per question asked (each is a
-    /// place the workspace can return to, through the rewind and its
-    /// confirm), the present at the end.
-    fn render_checkpoints(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// The checkpoints, at the foot's right: one dot per question asked,
+    /// each a place in the log, the present at the end.
+    pub(crate) fn render_checkpoints(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        const SHOWN: usize = 8;
         let points = self.checkpoint_points();
-        let shown = &points[points.len().saturating_sub(10)..];
-        let mut row = h_flex().items_center();
-        for (at, (index, question)) in shown.iter().enumerate() {
-            if at > 0 {
-                row = row.child(div().flex_1().h(px(2.)).bg(pal.ink_line));
-            }
+        let shown = &points[points.len().saturating_sub(SHOWN)..];
+        let dots = shown.iter().map(|(index, question)| {
             let index = *index;
             let tip = format!("Find in the log: {}", display_text(question));
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("checkpoint-{index}")))
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.find_checkpoint(index, cx)))
-                    .child(
-                        div()
-                            .size(px(11.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(pal.ink_text)
-                            .hover(|style| style.bg(pal.ink_text)),
-                    ),
-            );
-        }
-        let now = if self.streaming {
-            pal.vermilion
-        } else {
-            pal.ink_text
-        };
-        if !shown.is_empty() {
-            row = row.child(div().flex_1().h(px(2.)).bg(pal.ink_line));
-        }
-        row = row.child(
             div()
-                .size(px(28.))
+                .id(SharedString::from(format!("checkpoint-{index}")))
+                .test_support()
+                // The dot is small, its target is not.
+                .w(px(18.))
+                .h(px(22.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().size(px(13.)).rounded_full().bg(now)),
-        );
-        v_flex()
+                .cursor_pointer()
+                .group("checkpoint")
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.find_checkpoint(index, cx)))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(pal.ink_ring)
+                        .group_hover("checkpoint", |dot| dot.bg(pal.ink_text)),
+                )
+        });
+        h_flex()
             .flex_shrink_0()
-            .gap_1()
-            .pt_2()
-            .pb_4()
-            .pl(px(FACE_DISC / 2. + 28.))
-            .pr(px(36.))
+            .items_center()
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_baseline()
-                    .child(
-                        div()
-                            .font_family(ink::SERIF)
-                            .text_size(px(14.))
-                            .text_color(pal.ink_muted)
-                            .child("checkpoints"),
-                    )
-                    .child(
-                        div()
-                            .font_family(ink::SANS)
-                            .text_size(px(11.5))
-                            .text_color(pal.ink_muted.opacity(0.8))
-                            .child("click one to find it in the log"),
-                    ),
+                div()
+                    .text_size(px(10.5))
+                    .text_color(pal.ink_faint)
+                    .mr(px(4.))
+                    .child("checkpoints"),
             )
-            .child(row)
+            .children(dots)
+            .child(
+                div()
+                    .ml(px(6.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(self.now_color(pal)),
+            )
             .into_any_element()
+    }
+
+    /// The present's dot: running, waiting on the human, or at rest.
+    fn now_color(&self, pal: Palette) -> Hsla {
+        match (self.streaming, self.waiting_on_human()) {
+            (true, true) => pal.wait,
+            (true, false) => pal.live,
+            _ => pal.live,
+        }
     }
 
     /// The places the workspace can return to: each persisted question,
@@ -2691,30 +2229,50 @@ impl ChatView {
 
     /// The folded work side: a strip of ink with the way back open.
     pub(crate) fn render_work_strip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pal = ink::palette(cx);
+        let pal = ink::palette(cx).on_ink();
+        if self.no_endpoint() && self.turns.is_empty() {
+            return div()
+                .id("work-strip")
+                .w(px(STRIP_WIDTH))
+                .flex_shrink_0()
+                .h_full()
+                .bg(pal.strip)
+                .border_l_1()
+                .border_color(pal.ink_line)
+                .into_any_element();
+        }
         let has_work = self.turns.iter().any(|turn| match turn {
             Turn::Tool { call, .. } => self.kind_of_call(call).numbered(),
             _ => false,
         });
+        // The strip's words (#redesign frame A): "the work", with what
+        // the last turn did under it, not the old "last / work".
+        let strip_meta = self.work_view().map(|view| {
+            let steps = view.shape.marks().len();
+            let (_, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
+            step_words(steps, changed).join(" · ")
+        });
+        let turned = |word: Option<crate::upright::Upright>| {
+            word.map(|word| {
+                gpui_kit::img(word.image)
+                    .w(px(word.width))
+                    .h(px(word.height))
+                    .flex_shrink_0()
+            })
+        };
         v_flex()
             .id("work-strip")
             .test_support()
             .w(px(STRIP_WIDTH))
             .flex_shrink_0()
             .h_full()
-            .bg(pal.ink)
+            .bg(pal.strip)
             .items_center()
-            .pt(px(self.header_height() - 10.))
-            .gap_3()
-            .child(
-                div()
-                    .font_family(ink::SERIF)
-                    .text_size(px(12.5))
-                    .text_color(pal.ink_muted)
-                    .text_center()
-                    .child(if has_work { "last" } else { "no" })
-                    .child(div().child("work")),
-            )
+            .border_l_1()
+            .border_color(pal.ink_line)
+            .pt(px(16.))
+            .pb(px(18.))
+            .gap(px(14.))
             .when(has_work || self.work_open, |strip| {
                 strip.child(
                     Button::new("work-open")
@@ -2724,63 +2282,40 @@ impl ChatView {
                             IconName::ChevronLeft
                         })
                         .small()
-                        .ghost()
+                        .custom(pal.ink_button(false, cx))
+                        .size(px(26.))
+                        .rounded(px(8.))
+                        .bg(pal.ink_card)
+                        .text_color(pal.ink_muted)
+                        .border_1()
+                        .border_color(pal.edge)
                         .tooltip(if self.work_open {
                             "Fold the work side"
                         } else {
                             "Open the work side on the last turn that did work"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.work_open = !this.work_open;
+                            if this.work_open && this.panel != Panel::Memory {
+                                this.work_open = false;
+                            } else {
+                                this.open_work();
+                            }
                             cx.notify();
                         })),
                 )
             })
-            // The checkpoints, folded too: a short vertical run of the
-            // latest, the present at the foot.
-            .child({
-                let points = self.checkpoint_points();
-                let shown = points[points.len().saturating_sub(8)..].to_vec();
-                let now = if self.streaming {
-                    pal.vermilion
-                } else {
-                    pal.ink_text
-                };
-                v_flex()
-                    .mt_4()
-                    .items_center()
-                    .children(shown.into_iter().map(|(index, question)| {
-                        let tip = format!("Find in the log: {}", display_text(&question));
-                        v_flex()
-                            .items_center()
-                            .child(div().w(px(2.)).h(px(10.)).bg(pal.ink_line))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("strip-checkpoint-{index}")))
-                                    .size(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tip.clone()).build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.find_checkpoint(index, cx)
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(9.))
-                                            .rounded_full()
-                                            .border_2()
-                                            .border_color(pal.ink_muted)
-                                            .hover(|style| style.bg(pal.ink_text)),
-                                    ),
-                            )
-                    }))
-                    .child(div().w(px(2.)).h(px(10.)).bg(pal.ink_line))
-                    .child(div().mt_1().size(px(11.)).rounded_full().bg(now))
-            })
+            .child(self.render_face(FACE_STRIP, &self.seam_state(), pal))
+            .children(turned(upright(
+                "the work",
+                Face::Serif,
+                14.,
+                2.,
+                pal.upright,
+            )))
+            .child(div().flex_1())
+            .children(turned(strip_meta.filter(|_| has_work).and_then(|meta| {
+                upright(&meta, Face::Sans, 11., 0.6, pal.ink_faint)
+            })))
             .into_any_element()
     }
 
@@ -2851,20 +2386,29 @@ mod tests {
     }
 
     #[test]
-    fn the_window_halves_at_the_seam_whatever_the_sidebar() {
-        // 1920 wide: the seam at 960 with the rail or the full list.
-        assert_eq!(words_share(1920., 72.), Some(888.));
-        assert_eq!(words_share(1920., 240.), Some(720.));
+    fn the_work_is_a_side_panel_never_an_equal_half() {
+        // Wide: the work stops growing and the words take the rest.
+        assert_eq!(words_share(1920., 72.), Some(1228.));
+        assert_eq!(words_share(1920., 240.), Some(1060.));
+        // The mockup's window: 420 of work beside the rest.
+        assert_eq!(words_share(1100., 72.), Some(608.));
+        assert_eq!(words_share(1100., 240.), Some(440.));
         // Too little left for the words: the work opens over them.
-        assert_eq!(words_share(1100., 240.), None);
-        assert_eq!(words_share(1100., 72.), Some(478.));
+        assert_eq!(words_share(900., 240.), None);
+    }
+
+    #[test]
+    fn the_counts_leave_out_what_did_not_happen() {
+        assert_eq!(step_words(4, 2), vec!["4 steps", "2 files"]);
+        assert_eq!(step_words(1, 0), vec!["1 step"]);
+        assert!(step_words(0, 0).is_empty());
     }
 
     #[test]
     fn the_ring_head_starts_at_the_top() {
         let (x, y) = ring_head(100., 0.);
-        assert!((x - 50.).abs() < 0.01 && (y - 9.).abs() < 0.01);
+        assert!((x - 50.).abs() < 0.01 && (y - 4.).abs() < 0.01);
         let (x, _) = ring_head(100., 0.25);
-        assert!((x - 91.).abs() < 0.01, "a quarter is three o'clock");
+        assert!((x - 96.).abs() < 0.01, "a quarter is three o'clock");
     }
 }

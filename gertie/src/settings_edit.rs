@@ -329,6 +329,10 @@ pub struct SettingsPanelView {
     nostr_error: Option<String>,
     nostr_watching: bool,
     form: Option<EndpointForm>,
+    /// The endpoint form shows its seldom-used fields too.
+    form_more: bool,
+    /// Full access was picked for new chats and waits for its yes.
+    confirm_full_access: bool,
     agent_form: Option<AgentForm>,
     /// The turn budget fields' inputs, created once.
     max_tool_rounds_input: Option<Entity<InputState>>,
@@ -395,6 +399,18 @@ impl SettingsSection {
             SettingsSection::Nostr => "Nostr",
         }
     }
+
+    /// The line under the name: what the section holds, so the nav
+    /// reads without opening each.
+    fn sub(self) -> Option<&'static str> {
+        match self {
+            SettingsSection::Chat => Some("look, mode, settle, the check"),
+            SettingsSection::Endpoints => Some("models and keys"),
+            SettingsSection::Memory => Some("remember, web search"),
+            SettingsSection::Tools => Some("sandbox, budgets, MCP"),
+            SettingsSection::Nostr => None,
+        }
+    }
 }
 
 impl SettingsPanelView {
@@ -437,6 +453,8 @@ impl SettingsPanelView {
             section: SettingsSection::Endpoints,
             discovery: Discovery::Idle,
             form_window: None,
+            form_more: false,
+            confirm_full_access: false,
         };
         panel.reset_pending(config);
         panel
@@ -469,10 +487,9 @@ impl SettingsPanelView {
         &mut self,
         id: &'static str,
         placeholder: &str,
-        label: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let (slot, draft): (&mut Option<Entity<InputState>>, &String) = match id {
             "verify-command" => (&mut self.verify_command_input, &self.verify_command_draft),
             "memory-index-budget" => (
@@ -506,16 +523,11 @@ impl SettingsPanelView {
             "search-key-env" => self.search_key_env_draft = current,
             _ => {}
         }
-        v_flex()
+        div()
             .id(id)
-            .gap_0p5()
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label),
-            )
-            .child(Input::new(&input).small().w_full())
+            .w_full()
+            .child(well(&input, cx).w_full())
+            .into_any_element()
     }
 
     /// Pending state := the current config. Called on construction and
@@ -912,6 +924,29 @@ impl SettingsPanelView {
         self.autosave(cx);
     }
 
+    /// Adds an endpoint and makes it the default (the first run's own
+    /// setup), through the same save as the form. An error leaves the
+    /// list as it was.
+    pub fn add_endpoint(
+        &mut self,
+        endpoint: &EndpointConfig,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let before = (self.endpoints.clone(), self.default_endpoint.clone());
+        self.endpoints.retain(|draft| draft.name != endpoint.name);
+        self.endpoints.push(EndpointDraft::from_config(endpoint));
+        self.default_endpoint = Some(endpoint.name.clone());
+        self.status = None;
+        self.autosave(cx);
+        match self.status.take_if(|(_, is_error)| *is_error) {
+            Some((error, _)) => {
+                (self.endpoints, self.default_endpoint) = before;
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
+
     fn remove_endpoint(&mut self, index: usize, cx: &mut Context<Self>) {
         let removed = self.endpoints.remove(index);
         if self.default_endpoint.as_deref() == Some(removed.name.as_str()) {
@@ -1263,7 +1298,96 @@ impl SettingsPanelView {
     }
 }
 
-/// One endpoint row: edit on click, star to set default, ✕ to remove.
+/// A filled star: the default endpoint's mark.
+fn star(color: gpui_kit::Hsla) -> impl IntoElement {
+    gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (cx, cy) = (
+                bounds.origin.x + bounds.size.width * 0.5,
+                bounds.origin.y + bounds.size.height * 0.54,
+            );
+            let outer = bounds.size.width * 0.5;
+            let mut path = gpui_kit::PathBuilder::fill();
+            let points: Vec<_> = (0..10)
+                .map(|at| {
+                    let angle = std::f32::consts::PI * (at as f32 / 5. - 0.5);
+                    let reach = if at % 2 == 0 { outer } else { outer * 0.42 };
+                    gpui_kit::point(cx + reach * angle.cos(), cy + reach * angle.sin())
+                })
+                .collect();
+            path.add_polygon(&points, true);
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(13.))
+}
+
+/// "200k" for a context window, or the whole number when it is not a
+/// round count of thousands.
+fn window_words(tokens: u64) -> String {
+    if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        format!("{}k", tokens / 1_000)
+    } else {
+        grouped(tokens)
+    }
+}
+
+/// The frame the endpoint, server and agent rows share.
+fn listed_row(id: String, cx: &App) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let pal = crate::ink::palette(cx);
+    h_flex()
+        .id(SharedString::from(id))
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .gap_3()
+        .items_center()
+        .rounded(px(9.))
+        .border_1()
+        .border_color(pal.line)
+        .cursor_pointer()
+        .hover(|row| row.border_color(pal.square_line))
+}
+
+/// A listed row's words: its name over where it points.
+fn who(name: String, detail: String, cx: &App) -> gpui_kit::Div {
+    let pal = crate::ink::palette(cx);
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            div()
+                .truncate()
+                .text_size(px(12.5))
+                .text_color(pal.text)
+                .child(name),
+        )
+        .when(!detail.is_empty(), |column| {
+            column.child(
+                div()
+                    .truncate()
+                    .font_family(crate::ink::MONO)
+                    .text_size(px(11.))
+                    .text_color(pal.faint)
+                    .child(detail),
+            )
+        })
+}
+
+fn trash_button(id: String) -> Button {
+    Button::new(SharedString::from(id))
+        .icon(IconName::Trash)
+        .xsmall()
+        .ghost()
+        .tooltip("Remove")
+}
+
+/// One endpoint: the default's star, its name over where it points,
+/// whether its key is there, and its window.
 fn endpoint_row(
     index: usize,
     draft: &EndpointDraft,
@@ -1271,184 +1395,244 @@ fn endpoint_row(
     is_default: bool,
     cx: &Context<SettingsPanelView>,
 ) -> impl IntoElement {
-    let key_note = match key_resolved {
-        Some(true) => "key ✓",
-        Some(false) => "no key",
-        None => "unsaved",
+    let pal = crate::ink::palette(cx);
+    let (key_note, key_color) = match key_resolved {
+        Some(true) => ("key ✓", pal.pass),
+        Some(false) => ("no key", pal.text_muted),
+        None => ("unsaved", pal.text_muted),
     };
-    let window_note = match gertie_providers::WindowSource::of(&draft.to_config().resolve()) {
-        gertie_providers::WindowSource::Set(window) => format!(" · {} set", grouped(window)),
+    // A window that is only the server's claim says so: compaction
+    // does not run on it.
+    let ctx_note = match gertie_providers::WindowSource::of(&draft.to_config().resolve()) {
+        gertie_providers::WindowSource::Set(window) => {
+            Some(format!("ctx {}", window_words(window)))
+        }
         gertie_providers::WindowSource::Detected(window) => {
-            format!(" · {} detected", grouped(window))
+            Some(format!("ctx {} detected", window_words(window)))
         }
         gertie_providers::WindowSource::Advertised(window) => {
-            format!(" · max {} (not used)", grouped(window))
+            Some(format!("max {} (not used)", window_words(window)))
         }
-        gertie_providers::WindowSource::Unknown => String::new(),
+        gertie_providers::WindowSource::Unknown => None,
     };
-    h_flex()
-        .w_full()
-        .gap_0p5()
+    let chip = |text: String, color: gpui_kit::Hsla| {
+        div()
+            .flex_shrink_0()
+            .font_family(crate::ink::MONO)
+            .text_size(px(10.5))
+            .text_color(color)
+            .child(text)
+    };
+    listed_row(format!("endpoint-{index}"), cx)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_form(Some(index), window, cx);
+        }))
         .child(
             div()
-                .id(SharedString::from(format!("endpoint-{index}")))
-                .flex_1()
-                .min_w_0()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|row| row.bg(cx.theme().foreground.opacity(0.06)))
-                .when(is_default, |row| row.bg(cx.theme().accent.opacity(0.14)))
-                .tooltip({
-                    let tip = SharedString::from(format!("{key_note}, click to edit"));
-                    move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                    }
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_form(Some(index), window, cx);
-                }))
-                // Name over model, left-aligned like every other list.
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(draft.name.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} · {key_note}{window_note}", draft.model)),
-                ),
-        )
-        .child(
-            Button::new(SharedString::from(format!("default-{index}")))
-                .icon(if is_default {
-                    IconName::Star
-                } else {
-                    IconName::StarOff
-                })
-                .xsmall()
-                .ghost()
-                .tooltip(if is_default {
-                    "Default endpoint"
-                } else {
-                    "Make this the default endpoint"
+                .id(SharedString::from(format!("default-{index}")))
+                .test_support()
+                .flex_shrink_0()
+                .child(star(if is_default { pal.wait } else { pal.control }))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if is_default {
+                        "Default endpoint"
+                    } else {
+                        "Make this the default endpoint"
+                    })
+                    .build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.default_endpoint = Some(this.endpoints[index].name.clone());
                     this.autosave(cx);
                 })),
         )
+        .child(who(
+            draft.name.clone(),
+            format!("{} · {}", draft.base_url, draft.model),
+            cx,
+        ))
+        .child(chip(key_note.to_string(), key_color))
+        .children(ctx_note.map(|note| chip(note, pal.text_muted)))
         .child(
-            Button::new(SharedString::from(format!("remove-endpoint-{index}")))
-                .icon(IconName::Trash)
-                .xsmall()
-                .ghost()
-                .tooltip("Remove")
-                .on_click(cx.listener(move |this, _, _, cx| {
+            trash_button(format!("remove-endpoint-{index}")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.remove_endpoint(index, cx);
-                })),
+                },
+            )),
         )
 }
 
-/// One agent row: edit on click, ✕ to remove. The pin is the point,
-/// a seat without its endpoint visible is just a name.
-/// One MCP server row: name with its url or command, ✕ to remove.
+/// One MCP server: its name over its url or command.
 fn mcp_row(index: usize, draft: &McpDraft, cx: &Context<SettingsPanelView>) -> impl IntoElement {
     let detail = match (&draft.url, &draft.command) {
         (Some(url), _) => url.clone(),
         (None, Some(command)) => join_command(command, &draft.args),
         (None, None) => String::new(),
     };
-    h_flex()
-        .w_full()
-        .gap_0p5()
+    listed_row(format!("mcp-{index}"), cx)
+        .tooltip(|window, cx| Tooltip::new("Edit, restart to apply").build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_mcp_form(Some(index), window, cx);
+        }))
+        .child(who(draft.name.clone(), detail, cx))
         .child(
-            Button::new(SharedString::from(format!("mcp-{index}")))
-                .label(draft.name.clone())
-                .small()
-                .flex_1()
-                .min_w_0()
-                .tooltip(format!("{detail}, click to edit, restart to apply"))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_mcp_form(Some(index), window, cx);
-                })),
-        )
-        .child(
-            Button::new(SharedString::from(format!("remove-mcp-{index}")))
-                .icon(IconName::Trash)
-                .xsmall()
-                .ghost()
-                .tooltip("Remove")
-                .on_click(cx.listener(move |this, _, _, cx| {
+            trash_button(format!("remove-mcp-{index}")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.remove_mcp(index, cx);
-                })),
+                },
+            )),
         )
 }
 
+/// One agent: its name over where it runs. A seat without its endpoint
+/// visible is just a name.
 fn agent_row(
     index: usize,
     draft: &AgentDraft,
     cx: &Context<SettingsPanelView>,
 ) -> impl IntoElement {
-    let mut label = draft.name.clone();
-    if let Some(endpoint) = &draft.endpoint {
-        label.push_str(&format!("@{endpoint}"));
-    }
-    if let Some(model) = &draft.model {
-        label.push_str(&format!(" · {model}"));
-    }
-    h_flex()
-        .w_full()
-        .gap_0p5()
+    let detail = [draft.endpoint.clone(), draft.model.clone()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let tip = SharedString::from(format!("{}, click to edit", draft.description));
+    listed_row(format!("agent-{index}"), cx)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_agent_form(Some(index), window, cx);
+        }))
+        .child(who(draft.name.clone(), detail, cx))
         .child(
-            Button::new(SharedString::from(format!("agent-{index}")))
-                .label(label)
-                .small()
-                .flex_1()
-                .min_w_0()
-                .tooltip(format!("{}, click to edit", draft.description))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_agent_form(Some(index), window, cx);
-                })),
-        )
-        .child(
-            Button::new(SharedString::from(format!("remove-agent-{index}")))
-                .icon(IconName::Trash)
-                .xsmall()
-                .ghost()
-                .tooltip("Remove")
-                .on_click(cx.listener(move |this, _, _, cx| {
+            trash_button(format!("remove-agent-{index}")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.stop_propagation();
                     this.remove_agent(index, cx);
-                })),
+                },
+            )),
         )
 }
 
-/// The section-header styling for this panel.
 /// One settings group: a titled card, the panel's unit of reading.
-/// The settings page's content column: the transcript's reading
-/// width, plus a little for forms. Centered, never hugging the nav.
 fn settings_card(title: &'static str, cx: &App) -> gpui_kit::Div {
+    let pal = crate::ink::palette(cx);
     v_flex()
         .w_full()
         .flex_shrink_0()
-        .gap_1p5()
-        .p_3()
+        .gap(px(10.))
+        .p(px(12.))
         .rounded(px(10.))
         .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().secondary.opacity(0.35))
+        .border_color(pal.line)
+        .bg(pal.text.opacity(0.02))
         .child(
             div()
                 .text_size(px(12.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(pal.text)
                 .child(title),
         )
+}
+
+/// A quiet sentence under a setting.
+fn section_note(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    div()
+        .text_size(px(11.))
+        .line_height(gpui_kit::relative(1.3))
+        .text_color(crate::ink::palette(cx).text_muted)
+        .child(text.into())
+}
+
+/// One setting: its name over what it does, its control at the right.
+fn setting_row(
+    title: impl Into<SharedString>,
+    note: Option<String>,
+    control: impl IntoElement,
+    cx: &App,
+) -> gpui_kit::Div {
+    h_flex()
+        .w_full()
+        .gap_3()
+        .py(px(5.))
+        .items_center()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(gpui_kit::relative(1.25))
+                        .text_color(crate::ink::palette(cx).text)
+                        .child(title.into()),
+                )
+                .children(note.map(|note| section_note(note, cx))),
+        )
+        .child(control)
+}
+
+/// Rows of one card, a hairline between them.
+fn lined(rows: Vec<AnyElement>, cx: &App) -> gpui_kit::Div {
+    let line = crate::ink::palette(cx).rail_line();
+    let mut column = v_flex().w_full();
+    for (at, row) in rows.into_iter().enumerate() {
+        column = column.child(
+            div()
+                .w_full()
+                .when(at > 0, |slot| slot.border_t_1().border_color(line))
+                .child(row),
+        );
+    }
+    column
+}
+
+/// A field for something typed exactly: a path, a name, a number.
+pub(crate) fn well(input: &Entity<InputState>, cx: &App) -> gpui_kit::Div {
+    let pal = crate::ink::palette(cx);
+    h_flex()
+        .w_full()
+        .h(px(30.))
+        .px(px(3.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(pal.line)
+        .bg(pal.well)
+        .child(
+            Input::new(input)
+                .xsmall()
+                .appearance(false)
+                .w_full()
+                .font_family(crate::ink::MONO)
+                .text_size(px(12.)),
+        )
+}
+
+/// A form's line: what the field is at the left, the field at the right.
+fn field_row(label: &'static str, input: &Entity<InputState>, cx: &App) -> AnyElement {
+    h_flex()
+        .w_full()
+        .gap_3()
+        .py(px(6.))
+        .items_center()
+        .child(div().flex_1().min_w_0().child(section_note(label, cx)))
+        .child(div().flex_1().min_w_0().child(well(input, cx).w_full()))
+        .into_any_element()
+}
+
+/// A switch in the palette's blue.
+fn blue_switch(id: &'static str, on: bool, cx: &App) -> Switch {
+    Switch::new(id)
+        .checked(on)
+        .color(crate::ink::palette(cx).switch_on)
+}
+
+/// Where a value comes from, when it is not the built-in default.
+fn origin_words(origin: crate::config::Origin) -> Option<String> {
+    (origin != crate::config::Origin::Default).then(|| format!("Set by your {}.", origin.as_str()))
 }
 
 impl SettingsPanelView {
@@ -1456,29 +1640,722 @@ impl SettingsPanelView {
     /// every visit starts on Chat instead of the last visit's section.
     pub fn show_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.section = section;
+        self.confirm_full_access = false;
         cx.notify();
     }
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPanelView {}
 
+impl SettingsPanelView {
+    /// A switch row bound to one field of the panel, saved as it flips.
+    fn switch_row(
+        &self,
+        id: &'static str,
+        title: impl Into<SharedString>,
+        note: Option<String>,
+        on: bool,
+        set: fn(&mut Self, bool),
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let panel = cx.entity().downgrade();
+        setting_row(
+            title,
+            note,
+            blue_switch(id, on, cx).on_click(move |checked, _, cx| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        set(panel, *checked);
+                        panel.autosave(cx);
+                    });
+                }
+            }),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    fn render_chat_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let pal = crate::ink::palette(cx);
+        // Theme: UI state (ui.json), not config.toml.
+        const THEMES: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
+        let current = gpui_kit::component::Theme::global(cx).mode;
+        let theme_row = setting_row(
+            "Theme",
+            None,
+            crate::ink::segments(
+                THEMES.map(|mode| {
+                    (
+                        SharedString::from(format!("theme-{}", mode.name())),
+                        match mode {
+                            ThemeMode::Dark => "Dark",
+                            ThemeMode::Light => "Light",
+                        },
+                        current == mode,
+                    )
+                }),
+                |this: &mut Self, at, cx| this.set_theme(THEMES[at], cx),
+                cx,
+            ),
+            cx,
+        )
+        .into_any_element();
+        let motion_row = setting_row(
+            "Motion",
+            Some("Pulses and settling animations".into()),
+            blue_switch("motion-switch", !cx.reduce_motion(), cx)
+                .tooltip("The breathing ring, the blinking running mark, the pulsing ring head. Off keeps them still.")
+                .on_click(|checked, window, cx| {
+                    cx.set_reduce_motion(!*checked);
+                    crate::settings::store_motion(*checked);
+                    window.refresh();
+                    cx.refresh_windows();
+                }),
+            cx,
+        )
+        .into_any_element();
+
+        // New sessions' permission mode: the composer's chip overrides
+        // per session; this seeds it.
+        let modes = [
+            (
+                gertie_core::PermissionMode::Supervised,
+                "Supervised",
+                "Every edit and command asks first.",
+            ),
+            (
+                gertie_core::PermissionMode::AcceptEdits,
+                "Accept edits",
+                "Edits run unasked; commands still ask.",
+            ),
+            (
+                gertie_core::PermissionMode::Auto,
+                "Auto (sandboxed)",
+                if self.sandbox {
+                    "Edits and commands run, filesystem isolated."
+                } else {
+                    "The sandbox is off, so commands still ask."
+                },
+            ),
+            (
+                gertie_core::PermissionMode::FullAccess,
+                "Full access",
+                "Nothing asks. Reachable here, and confirmed.",
+            ),
+        ];
+        let mode_rows =
+            modes
+                .map(|(mode, label, meaning)| {
+                    let on = self.default_mode == mode;
+                    let full = mode == gertie_core::PermissionMode::FullAccess;
+                    let confirming = full && self.confirm_full_access;
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "mode-{mode}",
+                            mode = mode.as_str()
+                        )))
+                        .test_support()
+                        .w_full()
+                        .py(px(5.))
+                        .gap_3()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Full access is the one choice that asks again.
+                            if full && this.default_mode != mode {
+                                this.confirm_full_access = true;
+                                cx.notify();
+                                return;
+                            }
+                            this.confirm_full_access = false;
+                            this.default_mode = mode;
+                            this.autosave(cx);
+                        }))
+                        .child(div().flex_shrink_0().size(px(15.)).rounded_full().map(
+                            |dot| match (on, full) {
+                                (true, true) => dot.border(px(5.)).border_color(pal.danger),
+                                (true, false) => dot.border(px(5.)).border_color(pal.live),
+                                (false, _) => dot.border_1().border_color(pal.control),
+                            },
+                        ))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .line_height(gpui_kit::relative(1.25))
+                                        .text_color(pal.text)
+                                        .child(label),
+                                )
+                                .child(if confirming {
+                                    section_note(
+                                    "New chats would edit files and run commands without asking.",
+                                    cx,
+                                )
+                                .text_color(pal.danger)
+                                } else {
+                                    section_note(meaning, cx)
+                                }),
+                        )
+                        .when(confirming, |row| {
+                            row.child(
+                                crate::ink::quiet_button(Button::new("confirm-full-no"), false, cx)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_full_access = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                crate::ink::quiet_button(Button::new("confirm-full-yes"), true, cx)
+                                    .label("Use full access")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.confirm_full_access = false;
+                                        this.default_mode = gertie_core::PermissionMode::FullAccess;
+                                        this.autosave(cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .into_iter()
+                .collect();
+
+        let check_row = self.switch_row(
+            "verify-switch",
+            "Run the check",
+            Some("Gertie runs the project's check and reports it.".into()),
+            self.verify_enabled,
+            |panel, on| panel.verify_enabled = on,
+            cx,
+        );
+        let check_field = self.text_field(
+            "verify-command",
+            "found in the project, or e.g. scripts/build.sh test",
+            window,
+            cx,
+        );
+
+        const DAYS: [Option<u64>; 4] = [None, Some(7), Some(14), Some(30)];
+        let settle_days = self.auto_settle_days;
+        let settle = crate::ink::segments(
+            [
+                (DAYS[0], "Off"),
+                (DAYS[1], "7 days"),
+                (DAYS[2], "14 days"),
+                (DAYS[3], "30 days"),
+            ]
+            .map(|(days, label)| {
+                (
+                    SharedString::from(format!("settle-{label}")),
+                    label,
+                    settle_days == days,
+                )
+            }),
+            |this: &mut Self, at, cx| {
+                this.auto_settle_days = DAYS[at];
+                this.autosave(cx);
+            },
+            cx,
+        );
+
+        vec![
+            settings_card("Appearance", cx)
+                .child(lined(vec![theme_row, motion_row], cx))
+                .into_any_element(),
+            settings_card("New sessions start in", cx)
+                .child(lined(mode_rows, cx))
+                .into_any_element(),
+            settings_card("Check before a turn ends", cx)
+                .child(check_row)
+                .child(check_field)
+                .into_any_element(),
+            settings_card("Settle idle chats", cx)
+                .child(setting_row(
+                    "Settle after",
+                    Some(
+                        "On startup: the transcript folds, its worktree is reclaimed. Otherwise you settle a chat by hand."
+                            .into(),
+                    ),
+                    settle,
+                    cx,
+                ))
+                .into_any_element(),
+        ]
+    }
+
+    fn render_endpoints_section(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let rows: Vec<AnyElement> = self
+            .endpoints
+            .iter()
+            .enumerate()
+            .map(|(index, draft)| {
+                let is_default = self.default_endpoint.as_deref() == Some(draft.name.as_str());
+                let key_resolved = self
+                    .summary
+                    .endpoints
+                    .iter()
+                    .find(|info| info.name == draft.name)
+                    .map(|info| info.key_resolved);
+                endpoint_row(index, draft, key_resolved, is_default, cx).into_any_element()
+            })
+            .collect();
+        let list = settings_card("Endpoints", cx)
+            .when(rows.is_empty(), |card| {
+                card.child(section_note("No endpoints yet.", cx))
+            })
+            .children(rows)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        crate::ink::quiet_button(Button::new("add-endpoint"), false, cx)
+                            .label("Add endpoint")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_form(None, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("add-local-endpoint")
+                            .label("Find local models")
+                            .xsmall()
+                            .ghost()
+                            .text_size(px(11.5))
+                            .text_color(crate::ink::palette(cx).text_muted)
+                            .tooltip("Look for model servers on this computer (127.0.0.1 only, no keys sent)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.form.is_none() {
+                                    this.open_form(None, window, cx);
+                                }
+                                this.find_local_models(cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
+        let mut content = vec![list];
+        if let Some(form) = &self.form {
+            let more = self.form_more;
+            let mut rows = vec![
+                field_row("name", &form.name, cx),
+                field_row("base url", &form.base_url, cx),
+                field_row("model", &form.model, cx),
+                field_row("key env var", &form.api_key_env, cx),
+                field_row("context window", &form.context_window, cx),
+            ];
+            if more {
+                rows.push(field_row("wire", &form.wire, cx));
+                rows.push(field_row(
+                    "literal key (written to file)",
+                    &form.api_key,
+                    cx,
+                ));
+                rows.push(field_row("reasoning effort", &form.reasoning_effort, cx));
+            }
+            content.push(
+                settings_card(
+                    if form.editing.is_some() {
+                        "Edit endpoint"
+                    } else {
+                        "New endpoint"
+                    },
+                    cx,
+                )
+                .id("endpoint-form")
+                .test_support()
+                .child(lined(rows, cx))
+                .child(self.render_finder(more, cx))
+                .child(self.render_window_note(form, cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("endpoint-more")
+                                .label(if more { "Fewer fields" } else { "More fields" })
+                                .xsmall()
+                                .ghost()
+                                .text_size(px(11.5))
+                                .text_color(crate::ink::palette(cx).text_muted)
+                                .tooltip("The wire, a literal key, reasoning effort, and what the server offers")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.form_more = !this.form_more;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            crate::ink::quiet_button(Button::new("cancel-endpoint"), false, cx)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.form = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            crate::ink::quiet_button(Button::new("commit-endpoint"), true, cx)
+                                .label("Save endpoint")
+                                .on_click(cx.listener(Self::commit_form)),
+                        ),
+                )
+                .into_any_element(),
+            );
+        }
+        content
+    }
+
+    fn render_memory_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let remember = self.switch_row(
+            "memory-switch",
+            "Remember across sessions",
+            Some(
+                [
+                    Some("What a chat learned is proposed when it ends. Restart to apply.".into()),
+                    origin_words(self.summary.memory_origin),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<String>>()
+                .join(" "),
+            ),
+            self.memory_enabled,
+            |panel, on| panel.memory_enabled = on,
+            cx,
+        );
+        let dream = self.switch_row(
+            "dream-switch",
+            if self.memory_dream_days > 0 {
+                format!("Consolidate every {} days", self.memory_dream_days)
+            } else {
+                "Consolidate every 7 days".to_string()
+            },
+            Some("Suggests merges and retirements in a quiet moment, on one card.".into()),
+            self.memory_enabled && self.memory_dream_days > 0,
+            |panel, on| panel.memory_dream_days = if on { 7 } else { 0 },
+            cx,
+        );
+        let budget = self.text_field("memory-index-budget", "tokens, or the default", window, cx);
+        const BACKENDS: [(&str, &str); 3] =
+            [("none", "None"), ("brave", "Brave"), ("searxng", "SearXNG")];
+        let chosen = self.search_backend.clone();
+        let backend = setting_row(
+            "Backend",
+            Some("What web_search asks. Restart to apply.".into()),
+            crate::ink::segments(
+                BACKENDS.map(|(backend, label)| {
+                    (
+                        SharedString::from(format!("search-{backend}")),
+                        label,
+                        chosen == backend,
+                    )
+                }),
+                |this: &mut Self, at, cx| {
+                    this.search_backend = BACKENDS[at].0.to_string();
+                    this.autosave(cx);
+                },
+                cx,
+            ),
+            cx,
+        );
+        let search_field = match chosen.as_str() {
+            "searxng" => Some(self.text_field(
+                "search-base-url",
+                "https://searx.example (must allow format=json)",
+                window,
+                cx,
+            )),
+            "brave" => Some(self.text_field(
+                "search-key-env",
+                "env var holding the Brave API key (e.g. BRAVE_API_KEY)",
+                window,
+                cx,
+            )),
+            _ => None,
+        };
+        vec![
+            settings_card("Memory", cx)
+                .child(lined(
+                    vec![
+                        remember,
+                        dream,
+                        setting_row(
+                            "Index budget",
+                            Some("How much of memory every chat starts with.".into()),
+                            div().w(px(220.)).child(budget),
+                            cx,
+                        )
+                        .into_any_element(),
+                    ],
+                    cx,
+                ))
+                .into_any_element(),
+            settings_card("Web search", cx)
+                .child(backend)
+                .children(search_field)
+                .into_any_element(),
+        ]
+    }
+
+    fn render_tools_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let sandbox = self.switch_row(
+            "sandbox-switch",
+            "Isolate commands",
+            Some(
+                [
+                    Some(
+                        "Landlock keeps what bash runs inside the workspace. Restart to apply."
+                            .into(),
+                    ),
+                    origin_words(self.summary.sandbox_origin),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<String>>()
+                .join(" "),
+            ),
+            self.sandbox,
+            |panel, on| panel.sandbox = on,
+            cx,
+        );
+        let rounds = self.text_field(
+            "turn-max-rounds",
+            &format!("{} (default)", gertie_core::DEFAULT_MAX_TOOL_ROUNDS),
+            window,
+            cx,
+        );
+        let grace = self.text_field(
+            "turn-grace-rounds",
+            &format!("{} (default)", gertie_core::DEFAULT_GRACE_ROUNDS),
+            window,
+            cx,
+        );
+        let map_budget = self.text_field(
+            "repo-map-budget",
+            &format!("{} (default)", self.summary.repo_map_budget),
+            window,
+            cx,
+        );
+        let map = self.switch_row(
+            "repo-map-switch",
+            "Send the repo map",
+            Some("A ranked map of the code at the start of a chat, and the repo_map tool.".into()),
+            self.repo_map_enabled,
+            |panel, on| panel.repo_map_enabled = on,
+            cx,
+        );
+        let narrow = |field: AnyElement| div().w(px(150.)).child(field);
+        let mut content = vec![
+            settings_card("Sandbox", cx)
+                .child(sandbox)
+                .into_any_element(),
+            settings_card("Turn budgets", cx)
+                .child(lined(
+                    vec![
+                        setting_row(
+                            "Tool rounds",
+                            Some("Before Gertie is asked to wrap up. Long work wants more.".into()),
+                            narrow(rounds),
+                            cx,
+                        )
+                        .into_any_element(),
+                        setting_row(
+                            "Grace rounds",
+                            Some("After that, before the turn pauses. It can resume.".into()),
+                            narrow(grace),
+                            cx,
+                        )
+                        .into_any_element(),
+                    ],
+                    cx,
+                ))
+                .into_any_element(),
+        ];
+
+        content.push(
+            settings_card("MCP servers", cx)
+                .when(self.mcp_servers.is_empty(), |card| {
+                    card.child(section_note("None yet.", cx))
+                })
+                .children(
+                    self.mcp_servers
+                        .iter()
+                        .enumerate()
+                        .map(|(index, draft)| mcp_row(index, draft, cx).into_any_element()),
+                )
+                .child(
+                    h_flex().child(
+                        crate::ink::quiet_button(Button::new("add-mcp"), false, cx)
+                            .label("Add server")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_mcp_form(None, window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element(),
+        );
+        if let Some(form) = &self.mcp_form {
+            content.push(
+                settings_card(
+                    if form.editing.is_some() {
+                        "Edit server"
+                    } else {
+                        "New server"
+                    },
+                    cx,
+                )
+                .id("mcp-form")
+                .child(lined(
+                    vec![
+                        field_row("name", &form.name, cx),
+                        field_row("url (Streamable HTTP)", &form.url, cx),
+                        field_row("or command and arguments (stdio)", &form.command, cx),
+                        field_row("environment (stdio)", &form.env, cx),
+                        field_row("timeout per call, seconds", &form.timeout, cx),
+                    ],
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            crate::ink::quiet_button(Button::new("cancel-mcp"), false, cx)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp_form = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            crate::ink::quiet_button(Button::new("commit-mcp"), true, cx)
+                                .label("Save server")
+                                .on_click(cx.listener(Self::commit_mcp_form)),
+                        ),
+                )
+                .into_any_element(),
+            );
+        }
+        content.push(
+            settings_card("Agents", cx)
+                .when(self.agents.is_empty(), |card| {
+                    card.child(section_note(
+                        "None of your own. The eight built-ins need no setup.",
+                        cx,
+                    ))
+                })
+                .children(
+                    self.agents
+                        .iter()
+                        .enumerate()
+                        .map(|(index, draft)| agent_row(index, draft, cx).into_any_element()),
+                )
+                .child(
+                    h_flex().child(
+                        crate::ink::quiet_button(Button::new("add-agent"), false, cx)
+                            .label("Add agent")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_agent_form(None, window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element(),
+        );
+        if let Some(form) = &self.agent_form {
+            content.push(
+                settings_card(
+                    if form.editing.is_some() {
+                        "Edit agent"
+                    } else {
+                        "New agent"
+                    },
+                    cx,
+                )
+                .id("agent-form")
+                .child(lined(
+                    vec![
+                        field_row("name", &form.name, cx),
+                        field_row("description", &form.description, cx),
+                        field_row("endpoint", &form.endpoint, cx),
+                        field_row("model override", &form.model, cx),
+                        field_row("tool allowlist", &form.tools, cx),
+                        field_row("system prompt", &form.prompt, cx),
+                    ],
+                    cx,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            crate::ink::quiet_button(Button::new("cancel-agent"), false, cx)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_form = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            crate::ink::quiet_button(Button::new("commit-agent"), true, cx)
+                                .label("Save agent")
+                                .on_click(cx.listener(Self::commit_agent_form)),
+                        ),
+                )
+                .into_any_element(),
+            );
+        }
+        content.push(
+            settings_card("Repo map", cx)
+                .child(lined(
+                    vec![
+                        map,
+                        setting_row(
+                            "Budget",
+                            Some("Tokens the map may take.".into()),
+                            div().w(px(150.)).child(map_budget),
+                            cx,
+                        )
+                        .into_any_element(),
+                    ],
+                    cx,
+                ))
+                .into_any_element(),
+        );
+        content
+    }
+}
+
 impl Render for SettingsPanelView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = crate::ink::palette(cx);
         let section = self.section;
 
         // The nav: one row per section, the active one filled. The
-        // dialog's left pane; the content pane shows one section whole
-        // instead of eight cards in a strip.
+        // content pane shows one section whole.
         let nav = v_flex()
             .id("settings-nav")
             .w(px(150.))
             .h_full()
             .flex_shrink_0()
             .border_r_1()
-            .border_color(theme.border)
-            .pt_3()
-            .px_2()
+            .border_color(pal.line)
+            .bg(pal.sheet_nav)
+            .py(px(14.))
+            .px(px(8.))
             .gap_0p5()
             .child(
                 div()
@@ -1486,7 +2363,7 @@ impl Render for SettingsPanelView {
                     .pb_2()
                     .text_size(px(11.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
+                    .text_color(pal.text_muted)
                     .child("Settings"),
             )
             .children(
@@ -1499,708 +2376,98 @@ impl Render for SettingsPanelView {
                 ]
                 .map(|id| {
                     let active = section == id;
-                    div()
+                    v_flex()
                         .id(SharedString::from(format!("nav-{}", id.name())))
                         .test_support()
                         .px_2()
-                        .py_1()
+                        .py(px(6.))
+                        .gap_0p5()
                         .rounded(px(6.))
-                        .text_size(px(12.5))
                         .cursor_pointer()
-                        .text_color(if active {
-                            theme.foreground
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .when(active, |row| row.bg(theme.foreground.opacity(0.09)))
-                        .hover(|row| row.bg(theme.foreground.opacity(0.06)))
+                        .when(active, |row| row.bg(pal.text.opacity(0.09)))
+                        .hover(|row| row.bg(pal.text.opacity(0.06)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.section = id;
                             cx.notify();
                         }))
-                        .child(id.label())
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .line_height(gpui_kit::relative(1.25))
+                                .text_color(if active { pal.text } else { pal.text_muted })
+                                .child(id.label()),
+                        )
+                        .children(id.sub().map(|sub| {
+                            div()
+                                .text_size(px(10.5))
+                                .line_height(gpui_kit::relative(1.15))
+                                .text_color(pal.faint)
+                                .child(sub)
+                        }))
                 }),
             );
 
-        let form = self.form.as_ref().map(|form| {
-            let labeled = |label: &'static str, field: &Entity<InputState>| {
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted_foreground)
-                            .child(label),
-                    )
-                    .child(Input::new(field).small().w_full())
-            };
-            v_flex()
-                .id("endpoint-form")
-                .gap_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .p_2()
-                .child(labeled("name", &form.name))
-                .child(labeled("base url", &form.base_url))
-                .child(labeled("model", &form.model))
-                .child(self.render_finder(cx))
-                .child(labeled("wire", &form.wire))
-                .child(labeled("key env var", &form.api_key_env))
-                .child(labeled("literal key (written to file)", &form.api_key))
-                .child(labeled("context window", &form.context_window))
-                .child(labeled("reasoning effort", &form.reasoning_effort))
-                .child(self.render_window_note(form, cx))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("commit-endpoint")
-                                .label("Save endpoint")
-                                .small()
-                                .primary()
-                                .on_click(cx.listener(Self::commit_form)),
-                        )
-                        .child(
-                            Button::new("cancel-endpoint")
-                                .label("Cancel")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.form = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-        });
+        let content = match section {
+            SettingsSection::Chat => self.render_chat_section(window, cx),
+            SettingsSection::Endpoints => self.render_endpoints_section(cx),
+            SettingsSection::Memory => self.render_memory_section(window, cx),
+            SettingsSection::Tools => self.render_tools_section(window, cx),
+            SettingsSection::Nostr => vec![self.render_nostr(window, cx)],
+        };
 
-        let mcp_form = self.mcp_form.as_ref().map(|form| {
-            let labeled = |label: &'static str, field: &Entity<InputState>| {
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted_foreground)
-                            .child(label),
-                    )
-                    .child(Input::new(field).small().w_full())
-            };
-            v_flex()
-                .id("mcp-form")
-                .gap_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .p_2()
-                .child(labeled("name", &form.name))
-                .child(labeled("url (Streamable HTTP)", &form.url))
-                .child(labeled("or command and arguments (stdio)", &form.command))
-                .child(labeled("environment (stdio)", &form.env))
-                .child(labeled("timeout per call, seconds", &form.timeout))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("commit-mcp")
-                                .label(if form.editing.is_some() {
-                                    "Save server"
-                                } else {
-                                    "Add"
-                                })
-                                .small()
-                                .primary()
-                                .on_click(cx.listener(Self::commit_mcp_form)),
-                        )
-                        .child(
-                            Button::new("cancel-mcp")
-                                .label("Cancel")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mcp_form = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-        });
-
-        let agent_form = self.agent_form.as_ref().map(|form| {
-            let labeled = |label: &'static str, field: &Entity<InputState>| {
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted_foreground)
-                            .child(label),
-                    )
-                    .child(Input::new(field).small().w_full())
-            };
-            v_flex()
-                .id("agent-form")
-                .gap_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(theme.border)
-                .p_2()
-                .child(labeled("name", &form.name))
-                .child(labeled("description", &form.description))
-                .child(labeled("endpoint", &form.endpoint))
-                .child(labeled("model override", &form.model))
-                .child(labeled("tool allowlist", &form.tools))
-                .child(labeled("system prompt", &form.prompt))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new("commit-agent")
-                                .label("Save agent")
-                                .small()
-                                .primary()
-                                .on_click(cx.listener(Self::commit_agent_form)),
-                        )
-                        .child(
-                            Button::new("cancel-agent")
-                                .label("Cancel")
-                                .small()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.agent_form = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-        });
-
-        // The save-result messages live above the content column, so a
-        // save reports no matter which section shows. Inside the
-        // column's width, so it reads as the page's status, not a
-        // banner over everything.
-        // The save-result messages ride the dialog's top: full width
-        // of the right pane, so a save reports no matter which section
-        // shows. Empty until a save happens, so nothing paints.
+        // What the last save said, above the section, so it reports
+        // whichever one shows.
         let status_line = v_flex()
             .px_6()
-            .pt_3()
             .flex_shrink_0()
             .children(self.status.iter().map(|(message, is_error)| {
                 div()
-                    .px_1()
-                    .pb_1()
+                    .pb_2()
                     .text_size(px(11.))
-                    .text_color(if *is_error {
-                        theme.danger
-                    } else {
-                        theme.success
-                    })
+                    .text_color(if *is_error { pal.danger } else { pal.pass })
                     .child(message.clone())
             }));
 
-        // One section's cards at a time, in nav order; the nav rows
-        // pick which. The content pane holds the active section only.
-        let mut content: Vec<AnyElement> = Vec::new();
-
-        let section_note = |text: &str| {
-            div()
-                .text_size(px(10.5))
-                .text_color(theme.muted_foreground)
-                .child(text.to_string())
-        };
-
-        if self.section == SettingsSection::Chat {
-            // Theme: UI state (ui.json), not config.toml.
-            let current = gpui_kit::component::Theme::global(cx).mode;
-            content.push(
-                settings_card("Appearance", cx)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .children([ThemeMode::Dark, ThemeMode::Light].map(|mode| {
-                                let button = Button::new(SharedString::from(format!(
-                                    "theme-{mode}",
-                                    mode = mode.name()
-                                )))
-                                .label(mode.name())
-                                .small();
-                                let button = if current == mode {
-                                    button.primary()
-                                } else {
-                                    button.ghost()
-                                };
-                                button.on_click(
-                                    cx.listener(move |this, _, _, cx| this.set_theme(mode, cx)),
-                                )
-                            })),
-                    )
-                    .child(
-                        Switch::new("motion-switch")
-                            .label("Motion")
-                            .small()
-                            .checked(!cx.reduce_motion())
-                            .tooltip("The breathing ring, the blinking running mark, the pulsing ring head. Off keeps them still.")
-                            .on_click(|checked, window, cx| {
-                                cx.set_reduce_motion(!*checked);
-                                crate::settings::store_motion(*checked);
-                                window.refresh();
-                                cx.refresh_windows();
-                            }),
-                    )
-                    .into_any_element(),
-            );
-            // New sessions' permission mode: the composer's chip
-            // overrides per session; this seeds it.
-            let modes = [
-                (gertie_core::PermissionMode::Supervised, "Supervised"),
-                (gertie_core::PermissionMode::AcceptEdits, "Accept edits"),
-                (gertie_core::PermissionMode::Auto, "Auto (sandboxed)"),
-                (gertie_core::PermissionMode::FullAccess, "Full access"),
-            ];
-            content.push(
-                settings_card("New sessions start in", cx)
-                    .child(section_note(
-                        "The composer's mode chip overrides per conversation. Auto needs the sandbox on to run bash unasked; with it off, Auto asks like Accept edits.",
-                    ))
-                    .child(
-                        h_flex().gap_1().flex_wrap().children(modes.map(|(mode, label)| {
-                            let button = Button::new(SharedString::from(format!(
-                                "mode-{mode}",
-                                mode = mode.as_str()
-                            )))
-                            .label(label)
-                            .small();
-                            let button = if self.default_mode == mode {
-                                button.primary()
-                            } else {
-                                button.ghost()
-                            };
-                            button.on_click(cx.listener(move |this, _, _, cx| {
-                                this.default_mode = mode;
-                                this.autosave(cx);
-                            }))
-                        })),
-                    )
-                    .into_any_element(),
-            );
-            // Auto-settle: the idle threshold, off by default.
-            content.push(
-                settings_card("Auto-settle", cx)
-                    .child(section_note(
-                        "Settle chats idle this many days on startup: the transcript folds, the worktree (if any) is reclaimed. Settling is always manual otherwise.",
-                    ))
-                    .child(
-                        h_flex().gap_1().children(
-                            [
-                                (None, "Off"),
-                                (Some(7u64), "7 days"),
-                                (Some(14), "14 days"),
-                                (Some(30), "30 days"),
-                            ]
-                            .map(|(days, label)| {
-                                let button = Button::new(SharedString::from(format!(
-                                    "settle-{label}"
-                                )))
-                                .label(label)
-                                .small();
-                                let button = if self.auto_settle_days == days {
-                                    button.primary()
-                                } else {
-                                    button.ghost()
-                                };
-                                button.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.auto_settle_days = days;
-                                    this.autosave(cx);
-                                }))
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-            );
-            // The workspace check (#40) with its command override.
-            content.push(
-                settings_card("Check before a turn ends", cx)
-                    .child(section_note(
-                        "The check gertie runs before an editing turn ends. Each workspace's inference (a Makefile, scripts/build.sh) wins when there is one; a command here overrides it everywhere.",
-                    ))
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        Switch::new("verify-switch")
-                            .label("Run the check")
-                            .small()
-                            .checked(self.verify_enabled)
-                            .tooltip("Off = no check, the turn ends when the model wraps up.")
-                            .on_click(move |checked, _, cx| {
-                                if let Some(panel) = panel.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.verify_enabled = *checked;
-                                        panel.autosave(cx);
-                                    });
-                                }
-                            })
-                    })
-                    .child(self.text_field(
-                            "verify-command",
-                            "e.g. ./scripts/build.sh check (empty = the workspace's inference)",
-                        "command override",
-                        _window,
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
-        }
-
-        if self.section == SettingsSection::Endpoints {
-            content.push(
-                settings_card("Endpoints", cx)
-                    .when(self.endpoints.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground)
-                                .child("no endpoints configured"),
-                        )
-                    })
-                    .children(self.endpoints.iter().enumerate().map(|(index, draft)| {
-                        let is_default =
-                            self.default_endpoint.as_deref() == Some(draft.name.as_str());
-                        let key_resolved = self
-                            .summary
-                            .endpoints
-                            .iter()
-                            .find(|info| info.name == draft.name)
-                            .map(|info| info.key_resolved);
-                        endpoint_row(index, draft, key_resolved, is_default, cx).into_any_element()
-                    }))
-                    .children(form)
-                    .when(self.form.is_none(), |col| {
-                        col.child(
-                            Button::new("add-endpoint")
-                                .label("Add endpoint")
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_form(None, window, cx);
-                                })),
-                        )
-                    })
-                    .into_any_element(),
-            );
-        }
-
-        if self.section == SettingsSection::Memory {
-            content.push(
-                settings_card("Memory", cx)
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        Switch::new("memory-switch")
-                            .label("Remember across sessions")
-                            .small()
-                            .checked(self.memory_enabled)
-                            .tooltip(concat!(
-                                "Restart to apply. Off disables the session-end extraction AND",
-                                " dreaming; the memory and search_memory tools stay available",
-                                " either way."
-                            ))
-                            .on_click(move |checked, _, cx| {
-                                if let Some(panel) = panel.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.memory_enabled = *checked;
-                                        panel.autosave(cx);
-                                    });
-                                }
-                            })
-                    })
-                    .child(origin_note(self.summary.memory_origin, cx))
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        Switch::new("dream-switch")
-                            .label(format!(
-                                "Consolidate memory every {} days",
-                                self.memory_dream_days
-                            ))
-                            .small()
-                            .checked(self.memory_enabled && self.memory_dream_days > 0)
-                            .tooltip(concat!(
-                                "Looks over overlapping, flagged and unused memories in a",
-                                " quiet moment and suggests merges and retirements on one",
-                                " card. A changelog lands in .gertie/memory/dreams/."
-                            ))
-                            .on_click(move |checked, _, cx| {
-                                if let Some(panel) = panel.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.memory_dream_days = if *checked { 7 } else { 0 };
-                                        panel.autosave(cx);
-                                    });
-                                }
-                            })
-                    })
-                    .child(self.text_field(
-                        "memory-index-budget",
-                        "tokens for the frozen index (empty = the default)",
-                        "index budget",
-                        _window,
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
-            // The search backend: config-only until now.
-            content.push(
-                settings_card("Web search", cx)
-                    .child(section_note(
-                        "web_search's backend. None leaves the tool explaining how to configure it instead of failing mysteriously. Applies on restart.",
-                    ))
-                    .child(
-                        h_flex().gap_1().children(
-                            [
-                                ("none", "None"),
-                                ("brave", "Brave"),
-                                ("searxng", "SearXNG"),
-                            ]
-                            .map(|(backend, label)| {
-                                let button = Button::new(SharedString::from(format!(
-                                    "search-{backend}"
-                                )))
-                                .label(label)
-                                .small();
-                                let button = if self.search_backend == backend {
-                                    button.primary()
-                                } else {
-                                    button.ghost()
-                                };
-                                button.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.search_backend = backend.to_string();
-                                    this.autosave(cx);
-                                }))
-                            }),
-                        ),
-                    )
-                    .when(
-                        self.search_backend == "searxng",
-                        |col| {
-                            col.child(self.text_field(
-                                "search-base-url",
-                                "https://searx.example (must allow format=json)",
-                                "instance base URL",
-                                _window,
-                                cx,
-                            ))
-                        },
-                    )
-                    .when(
-                        self.search_backend == "brave",
-                        |col| {
-                            col.child(self.text_field(
-                                "search-key-env",
-                                "env var holding the Brave API key (e.g. BRAVE_API_KEY)",
-                                "API key env var",
-                                _window,
-                                cx,
-                            ))
-                        },
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        if self.section == SettingsSection::Nostr {
-            content.push(self.render_nostr(_window, cx));
-        }
-
-        if self.section == SettingsSection::Tools {
-            // Sandbox, MCP servers, turn budgets, agents: what the
-            // model can reach and how much rope it gets.
-            content.push(
-                settings_card("Sandbox", cx)
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        Switch::new("sandbox-switch")
-                            .label("Landlock-isolate bash children")
-                            .small()
-                            .checked(self.sandbox)
-                            .tooltip(concat!(
-                                "Restart to apply. Your config sets this; while it doesn't, the",
-                                " repo's .gertie/config.toml wins, and that file may also write",
-                                " \"inherit\" to stand down."
-                            ))
-                            .on_click(move |checked, _, cx| {
-                                if let Some(panel) = panel.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.sandbox = *checked;
-                                        panel.autosave(cx);
-                                    });
-                                }
-                            })
-                    })
-                    .child(origin_note(self.summary.sandbox_origin, cx))
-                    .into_any_element(),
-            );
-            content.push(
-                settings_card("Turn budgets", cx)
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .px_1()
-                            .child(section_note(&format!(
-                                "Tool rounds before a wrap-up nudge, then grace rounds before \
-                                 the turn pauses (resumable). Defaults {} + {}; empty = the \
-                                 default. Long work (a wide sweep, a migration) wants more.",
-                                gertie_core::DEFAULT_MAX_TOOL_ROUNDS,
-                                gertie_core::DEFAULT_GRACE_ROUNDS
-                            )))
-                            .child(self.text_field(
-                                "turn-max-rounds",
-                                &format!("{} (default)", gertie_core::DEFAULT_MAX_TOOL_ROUNDS),
-                                "max tool rounds",
-                                _window,
-                                cx,
-                            ))
-                            .child(self.text_field(
-                                "turn-grace-rounds",
-                                &format!("{} (default)", gertie_core::DEFAULT_GRACE_ROUNDS),
-                                "grace rounds",
-                                _window,
-                                cx,
-                            )),
-                    )
-                    .into_any_element(),
-            );
-            content.push(
-                settings_card("MCP servers", cx)
-                    .when(self.mcp_servers.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground)
-                                .child("none configured"),
-                        )
-                    })
-                    .children(
-                        self.mcp_servers
-                            .iter()
-                            .enumerate()
-                            .map(|(index, draft)| mcp_row(index, draft, cx).into_any_element()),
-                    )
-                    .children(mcp_form)
-                    .when(self.mcp_form.is_none(), |col| {
-                        col.child(Button::new("add-mcp").label("Add server").small().on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_mcp_form(None, window, cx);
-                            }),
-                        ))
-                    })
-                    .into_any_element(),
-            );
-            content.push(
-                settings_card("Agents", cx)
-                    .when(self.agents.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(theme.muted_foreground)
-                                .child("none configured, the eight built-ins need none"),
-                        )
-                    })
-                    .children(
-                        self.agents
-                            .iter()
-                            .enumerate()
-                            .map(|(index, draft)| agent_row(index, draft, cx).into_any_element()),
-                    )
-                    .children(agent_form)
-                    .when(self.agent_form.is_none(), |col| {
-                        col.child(
-                            Button::new("add-agent")
-                                .label("Add agent")
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_agent_form(None, window, cx);
-                                })),
-                        )
-                    })
-                    .into_any_element(),
-            );
-            // The repo map: what the model sees of the workspace.
-            content.push(
-                settings_card("Repo map", cx)
-                    .child(section_note(&format!(
-                        "The ranked map of the workspace's code, sent at session start, and the repo_map tool. Budget {}/tokens frames it; empty = the default.",
-                        self.summary.repo_map_budget
-                    )))
-                    .child({
-                        let panel = cx.entity().downgrade();
-                        Switch::new("repo-map-switch")
-                            .label("Send the repo map")
-                            .small()
-                            .checked(self.repo_map_enabled)
-                            .tooltip("Off turns both the framing and the tool off.")
-                            .on_click(move |checked, _, cx| {
-                                if let Some(panel) = panel.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.repo_map_enabled = *checked;
-                                        panel.autosave(cx);
-                                    });
-                                }
-                            })
-                    })
-                    .child(self.text_field(
-                            "repo-map-budget",
-                            &format!("{} (default)", self.summary.repo_map_budget),
-                        "framing budget",
-                        _window,
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
-        }
-
-        // The dialog's right pane: the save status rides on top, the
-        // section's cards scroll under it, centered like the
-        // transcript's reading column.
         let content_column = v_flex()
             .id("settings-content")
             .test_support()
             .flex_1()
+            .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
-            .pt_3()
-            .pb_4()
-            .gap_3()
             .child(
-                // The dialog is the bounded width (760px), so the
-                // cards simply fill the pane right of the nav; no
-                // centering to engage, no void either side.
                 v_flex()
                     .id("settings-column")
                     .test_support()
                     .gap_3()
                     .px_6()
+                    .pb(px(18.))
                     .w_full()
                     .children(content),
-            )
-            .child(
-                // The config-file fact, once, at the pane's foot: a
-                // path, not a card, and not repeated per section.
-                div()
-                    .w_full()
-                    .px_6()
-                    .text_size(px(10.5))
-                    .text_color(theme.muted_foreground)
-                    .child(match &self.summary.config_path {
-                        Some(path) => format!(
-                            "Saved to {} as you make them; its comments and unknown keys are kept.",
-                            path.display()
-                        ),
-                        None => "no config file location".into(),
-                    }),
             );
 
-        // The dialog body: nav left, the right pane carries the save
-        // status over one section's scrolling content. The shell's
-        // modal card wraps this, so the body just fills it: a definite
-        // height here sizes the card. The ✕ rides in a header strip over
-        // the content pane, in flow: an absolute corner button painted
-        // under the pane's opaque background (the dot-in-the-corner
-        // screenshots), hover worked only because hit-testing ignores
-        // paint order.
+        // The config-file fact, once, at the pane's foot.
+        let foot = h_flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .px_6()
+            .pt(px(10.))
+            .pb(px(14.))
+            .text_size(px(10.5))
+            .text_color(pal.faint)
+            .map(|foot| match &self.summary.config_path {
+                Some(path) => foot
+                    .child("Saved to\u{a0}")
+                    .child(
+                        div()
+                            .font_family(crate::ink::MONO)
+                            .text_color(pal.text_muted)
+                            .child(crate::chat::tildify(path)),
+                    )
+                    .child("\u{a0}as you make them; its comments and unknown keys are kept."),
+                None => foot.child("no config file location"),
+            });
+
         let close = div()
             .id("settings-close")
             .test_support()
@@ -2209,28 +2476,27 @@ impl Render for SettingsPanelView {
             .justify_center()
             .size(px(24.))
             .rounded(px(6.))
-            .text_color(theme.muted_foreground)
+            .text_color(pal.text_muted)
             .cursor_pointer()
-            .hover(|style| style.bg(theme.secondary).text_color(theme.foreground))
+            .hover(|style| style.bg(pal.square_on).text_color(pal.text))
             .on_click(cx.listener(|_, _, _, cx| {
                 cx.emit(SettingsEvent::Dismissed);
             }))
             .tooltip(|window, cx| Tooltip::new("Close (esc)").build(window, cx))
-            .child(Icon::new(IconName::Close).with_size(px(14.)));
+            .child(Icon::new(IconName::Close).with_size(px(13.)));
         h_flex()
             .id("settings-panel")
             .test_support()
-            .w_full()
-            .h(px(680.))
+            .size_full()
+            .items_stretch()
+            .font_family(crate::ink::SANS)
             .child(nav)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .bg(theme.background)
-                    // The header: the ✕ at the top-right, in flow,
-                    // above everything that could paint over it.
+                    .bg(pal.sheet)
                     .child(
                         h_flex()
                             .h(px(36.))
@@ -2241,14 +2507,12 @@ impl Render for SettingsPanelView {
                             .child(close),
                     )
                     .child(status_line)
-                    .child(content_column),
+                    .child(content_column)
+                    .child(foot),
             )
     }
 }
 
-/// Where a switch's value comes from, under the switch: the label
-/// stays the setting, the provenance reads as a note. Shown only when
-/// it is not the built-in default.
 /// 32768 → "32,768".
 fn grouped(value: u64) -> String {
     let digits = value.to_string();
@@ -2269,7 +2533,7 @@ impl SettingsPanelView {
     /// The model finder under the model field (#68): its buttons, then
     /// what it is doing or what it found. A found model is a button
     /// that fills the form.
-    fn render_finder(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_finder(&self, buttons: bool, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let note = |text: String, warn: bool| {
             div()
@@ -2350,34 +2614,30 @@ impl SettingsPanelView {
         }
         v_flex()
             .gap_1()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("find-local-models")
-                            .label("Find local models")
-                            .xsmall()
-                            .outline()
-                            .tooltip("Look for model servers on this computer (127.0.0.1 only, no keys sent)")
-                            .on_click(cx.listener(|this, _, _, cx| this.find_local_models(cx))),
-                    )
-                    .child(
-                        Button::new("list-models")
-                            .label("List models")
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Ask the base url above for its models, with its key")
-                            .on_click(cx.listener(|this, _, _, cx| this.list_form_models(cx))),
-                    )
-                    .child(
-                        Button::new("check-window")
-                            .label("Check window")
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Ask the server what context window it loaded the model with")
-                            .on_click(cx.listener(|this, _, _, cx| this.check_form_window(cx))),
-                    ),
-            )
+            .when(buttons, |column| {
+                column.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("list-models")
+                                .label("List models")
+                                .xsmall()
+                                .ghost()
+                                .tooltip("Ask the base url above for its models, with its key")
+                                .on_click(cx.listener(|this, _, _, cx| this.list_form_models(cx))),
+                        )
+                        .child(
+                            Button::new("check-window")
+                                .label("Check window")
+                                .xsmall()
+                                .ghost()
+                                .tooltip(
+                                    "Ask the server what context window it loaded the model with",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.check_form_window(cx))),
+                        ),
+                )
+            })
             .child(body)
             .into_any_element()
     }
@@ -2420,16 +2680,6 @@ impl SettingsPanelView {
             .children(text)
             .into_any_element()
     }
-}
-
-fn origin_note(origin: crate::config::Origin, cx: &App) -> impl IntoElement {
-    div()
-        .pl(px(36.))
-        .text_size(px(10.5))
-        .text_color(cx.theme().muted_foreground)
-        .when(origin != crate::config::Origin::Default, |note| {
-            note.child(format!("set by your {}", origin.as_str()))
-        })
 }
 
 #[cfg(test)]

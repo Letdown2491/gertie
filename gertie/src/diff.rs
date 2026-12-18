@@ -113,6 +113,65 @@ pub fn lines(before: &str, after: &str) -> Patch {
     patch
 }
 
+/// One run of changes with the lines around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hunk {
+    /// Where it sits, as git writes it: "@@ -12,7 +12,9 @@".
+    pub header: String,
+    /// Its lines, as a range of the patch's.
+    pub lines: std::ops::Range<usize>,
+}
+
+/// The patch's changes as hunks, `context` unchanged lines kept around
+/// each. The patch's lines start at the file's first, so their numbers
+/// can be counted.
+pub fn hunks(lines: &[Line], context: usize) -> Vec<Hunk> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if matches!(line, Line::Same(_)) {
+            continue;
+        }
+        let start = at.saturating_sub(context);
+        let end = (at + context + 1).min(lines.len());
+        match ranges.last_mut() {
+            Some(last) if start <= last.end => last.end = end,
+            _ => ranges.push(start..end),
+        }
+    }
+    let (mut old, mut new, mut seen) = (1, 1, 0);
+    let count = |lines: &[Line]| {
+        let added = lines.iter().filter(|l| matches!(l, Line::Add(_))).count();
+        let removed = lines
+            .iter()
+            .filter(|l| matches!(l, Line::Remove(_)))
+            .count();
+        (lines.len() - added, lines.len() - removed)
+    };
+    ranges
+        .into_iter()
+        .map(|range| {
+            let (before_old, before_new) = count(&lines[seen..range.start]);
+            old += before_old;
+            new += before_new;
+            let (olds, news) = count(&lines[range.clone()]);
+            // An empty side names the line before it, as git does.
+            let first = |at: usize, count: usize| if count == 0 { at - 1 } else { at };
+            let header = format!(
+                "@@ -{},{olds} +{},{news} @@",
+                first(old, olds),
+                first(new, news)
+            );
+            old += olds;
+            new += news;
+            seen = range.end;
+            Hunk {
+                header,
+                lines: range,
+            }
+        })
+        .collect()
+}
+
 /// LCS table over the middle, walked back into ops. Called only when
 /// the cell count fits the budget.
 fn lcs_ops(before: &[&str], after: &[&str]) -> Vec<Line> {
@@ -225,5 +284,19 @@ mod tests {
         assert_eq!((patch.adds, patch.removes), (1001, 1001));
         assert_eq!(patch.lines.len(), super::MAX_LINES);
         assert_eq!(patch.omitted, 1001 + 1001 - super::MAX_LINES);
+    }
+
+    #[test]
+    fn hunks_say_where_they_are() {
+        let before: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
+        let mut after = before.clone();
+        after[1] = "changed".into();
+        after.insert(15, "added".into());
+        let patch = lines(&before.join("\n"), &after.join("\n"));
+        let found = hunks(&patch.lines, 2);
+        let headers: Vec<&str> = found.iter().map(|hunk| hunk.header.as_str()).collect();
+        assert_eq!(headers, ["@@ -1,4 +1,4 @@", "@@ -14,4 +14,5 @@"]);
+        let new = lines("", "a\nb");
+        assert_eq!(hunks(&new.lines, 3)[0].header, "@@ -0,0 +1,2 @@");
     }
 }

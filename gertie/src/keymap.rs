@@ -44,16 +44,20 @@ const WHEN_CONTEXTS: &[(&str, &str)] = &[
     ("settingsPanelFocus", "SettingsPanel"),
     // Focus is in the transcript's find bar.
     ("findBarFocus", "FindBar"),
+    // A call waits on your OK (the context renders only then).
+    ("approvalWaiting", "ApprovalWaiting"),
 ];
 
 /// Every command a rule may name, with its default binding. `none`
 /// is not here, it is valid in a rule but binds nothing.
 pub const COMMANDS: &[&str] = &[
     "palette",
+    "new-chat",
     "find-transcript",
     "find-close",
     "close-settings",
     "close-turn-diff",
+    "refuse-call",
     "undo-delete-session",
     "recall-up",
     "recall-down",
@@ -67,6 +71,9 @@ pub fn default_rules() -> Vec<Rule> {
     [
         ("ctrl-k", "palette", None),
         ("ctrl-f", "find-transcript", None),
+        // First, so the focused panel's own escape wins over it.
+        ("escape", "refuse-call", Some("approvalWaiting")),
+        ("ctrl-n", "new-chat", None),
         ("escape", "find-close", Some("findBarFocus")),
         ("escape", "close-settings", Some("settingsPanelFocus")),
         ("escape", "close-turn-diff", Some("turnDiffFocus")),
@@ -114,6 +121,8 @@ fn rule_action(rule: &Rule) -> Option<(Box<dyn Action>, Option<&'static str>)> {
         .map(|(_, context)| *context);
     let action: Box<dyn Action> = match rule.command.as_str() {
         "palette" => Box::new(crate::palette::OpenPalette),
+        "refuse-call" => Box::new(crate::chat::RefuseCall),
+        "new-chat" => Box::new(crate::chat::NewChat),
         "find-transcript" => Box::new(crate::chat::FindInTranscript),
         "find-close" => Box::new(crate::chat::FindClose),
         "close-turn-diff" => Box::new(crate::chat::CloseTurnDiff),
