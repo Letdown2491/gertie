@@ -25,6 +25,13 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.4.0" date="2026-12-17">
+      <description>
+        <p>A new look, and you can see what the agent makes. The whole window follows the redesign: the conversation first, the work folded at the side until you open it, and approvals asked right in the conversation.</p>
+        <p>Pictures show in the chat: your attachments, screenshots, and the charts and drawings the agent makes. A web page the agent builds shows as a mockup at desktop and phone width, and the agent can see its own drawings and pages to check its work.</p>
+        <p>Settings and permission modes apply at once, even to a running turn, and each chat keeps its own mode. A desktop notification says when a chat needs you while you're elsewhere. Reads the model asks for together run together, long work logs stay smooth, and sandboxed git commands read your git config.</p>
+      </description>
+    </release>
     <release version="2.3.1" date="2026-12-06">
       <description>
         <p>MCP servers work better. A screenshot or other image an MCP tool returns now reaches a model that can read images, and is named in the result for one that can't, instead of vanishing.</p>

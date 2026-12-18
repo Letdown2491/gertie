@@ -161,7 +161,7 @@ version of this whole list.
 
 ## Status
 
-**2.3.0**: memory that keeps itself honest. Every way a memory reaches the model is now logged, so corrections that sessions keep relying on become rule suggestions without anyone voting, an "evidence changed" mark clears itself when the change missed what the entry says, and `gertie doctor` shows what the weekly cleanup will look at. In auto mode a sandboxed command can no longer plant a git hook or other file that runs later. 2.2.0 brought faster turns and memory that looks after itself; 2.1.0 brought the work you can follow (each step live, numbered in the chat, one log per session) and nostr through your own signer; 2.0.0 brought the two-panes window. Feature-complete against [DESIGN.md](DESIGN.md), which records every decision and its rationale. New to Gertie? [The tour](docs/TOUR.md) walks the whole surface in ten minutes.
+**2.4.0**: a new look, and you can see what the agent makes. The window follows the redesign (the conversation first, the work folded at the side, approvals in the words), pictures and mockups show in the chat and the agent can see its own drawings and pages, settings and permission modes apply at once, and a notification says when a chat needs you. 2.3.0 brought memory that keeps itself honest; 2.2.0 brought faster turns and memory that looks after itself; 2.1.0 brought the work you can follow (each step live, numbered in the chat, one log per session) and nostr through your own signer; 2.0.0 brought the two-panes window. Feature-complete against [DESIGN.md](DESIGN.md), which records every decision and its rationale. New to Gertie? [The tour](docs/TOUR.md) walks the whole surface in ten minutes.
 
 ## License
 
