@@ -320,6 +320,15 @@ pub fn result_summary(name: &str, result: &str) -> String {
     }
 
     match name {
+        // "job 3: still running after 12s: `…`": the state, which a line
+        // count would hide.
+        "job" if result.starts_with("job ") => result
+            .lines()
+            .next()
+            .and_then(|head| head.split_once(": "))
+            .and_then(|(_, state)| state.split(": `").next())
+            .unwrap_or("done")
+            .to_string(),
         "read_file" => format!(
             "{line_count} line{}",
             if line_count == 1 { "" } else { "s" }
@@ -520,6 +529,10 @@ mod tests {
         assert_eq!(result_summary("grep", "(no matches)"), "no matches");
         assert_eq!(result_summary("glob", "one.rs\ntwo.rs"), "2 files");
         assert_eq!(result_summary("bash", "(no output)"), "done, no output");
+        assert_eq!(
+            result_summary("job", "job 3: FAILED, exit 2 after 1m04s: `make`\nboom"),
+            "FAILED, exit 2 after 1m04s"
+        );
     }
 
     #[test]

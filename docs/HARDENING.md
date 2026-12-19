@@ -278,6 +278,19 @@ A read-through of everything since 2.3.1 (16 commits, about 11,000 lines) for co
 
 Checked and left as they are: notification listener threads end when Gertie gets focus back, since every notification it posted is then withdrawn; the per-frame cost of choosing which pictures to draw is well under a millisecond on a long reply; parallel calls take the mode as it is when the batch starts, and the next call rereads it; sandboxed git reads only the user's own git config, and can't write it; a reply may show any local image to the user, which goes nowhere else. The config file stays private (0600). 18 `cargo audit` warnings remain, all unmaintained or unsound crates deep in the UI stack, unchanged in kind since 2.1.0.
 
+## Code audit for 2.5.0 (2026-12-19)
+
+A read-through of everything since 2.4.0 (15 commits, about 2,700 lines), focused on background jobs, image generation and retrying a reply with another model. Fixed in the audit itself:
+
+- A stopped command gets three seconds to clean up, but that time ended when its outer shell did. In `cd repo && ./build.sh` the shell goes first, so the script was killed before it could stop its container. The time now lasts until everything the command started is gone.
+- `generate_image` saved through `.gertie/images` even if that was a link out of the workspace. It goes through the same path gate as every other write now.
+- When an image server answers with a URL, gertie followed it anywhere. A server on the open web can now only point at the open web, redirects included. Image answers are also capped in size.
+- The approval card for a picture now shows the prompt and says it goes to your image model, which may charge for it. The card for a background command says it has no time limit.
+- A process that a background job left running (a server started with `&`) outlived the job and the app. The job's report names it, and stopping the job or quitting ends it. `gertie run` and the evals end their jobs when they exit, and at most 16 run at once.
+- A test run started in the background read as passed the moment it started, in the work log and in what memory learns. It counts as neither now.
+
+Known limits: if gertie is killed, or `gertie run` is stopped with Ctrl-C, background jobs keep running. `cargo audit` reports no vulnerabilities; the 18 warnings are unchanged from 2.4.0.
+
 ## Taken over for 2.2.1 (2026-12-04)
 
 Four audit pull requests from an outside contributor, mptfire (#3, #4, #7, #13), had waited since before 2.0. They were rebuilt on the current code, with the changes their reviews asked for, and credited in each commit:

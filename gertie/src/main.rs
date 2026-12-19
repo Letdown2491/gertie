@@ -15,7 +15,7 @@ fn main() {
             allow_dirty,
             config,
             ephemeral,
-        }) => std::process::exit(gertie::headless::run(
+        }) => quit(gertie::headless::run(
             prompt,
             yes,
             allow_dirty,
@@ -26,21 +26,21 @@ fn main() {
             config,
             clean_worktrees,
             check_updates,
-        }) => std::process::exit(gertie::doctor::run(config, clean_worktrees, check_updates)),
+        }) => quit(gertie::doctor::run(config, clean_worktrees, check_updates)),
         Ok(gertie::cli::Command::EvalNav { config, endpoints }) => {
-            std::process::exit(gertie::eval_nav::run(config, endpoints))
+            quit(gertie::eval_nav::run(config, endpoints))
         }
         Ok(gertie::cli::Command::EvalAgents { config, endpoints }) => {
-            std::process::exit(gertie::eval_agents::run(config, endpoints))
+            quit(gertie::eval_agents::run(config, endpoints))
         }
         Ok(gertie::cli::Command::EvalState { config, endpoints }) => {
-            std::process::exit(gertie::eval_state::run(config, endpoints))
+            quit(gertie::eval_state::run(config, endpoints))
         }
         Ok(gertie::cli::Command::EvalNostr { config, endpoints }) => {
-            std::process::exit(gertie::eval_nostr::run(config, endpoints))
+            quit(gertie::eval_nostr::run(config, endpoints))
         }
         Ok(gertie::cli::Command::EvalHandoff { config, endpoints }) => {
-            std::process::exit(gertie::eval_handoff::run(config, endpoints))
+            quit(gertie::eval_handoff::run(config, endpoints))
         }
         Ok(gertie::cli::Command::Eval {
             config,
@@ -48,7 +48,7 @@ fn main() {
             runs,
             endpoints,
             settings,
-        }) => std::process::exit(gertie::eval::run(
+        }) => quit(gertie::eval::run(
             config, endpoints, settings, baselines, runs,
         )),
         Err(error) => {
@@ -56,4 +56,11 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Leaves with `code`, ending the background jobs (#177) the run started:
+/// nothing is left to report on them.
+fn quit(code: i32) -> ! {
+    gertie_tools::jobs::stop_all();
+    std::process::exit(code)
 }

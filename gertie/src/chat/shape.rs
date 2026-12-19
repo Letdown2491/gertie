@@ -120,7 +120,8 @@ pub fn kind_of(name: &str, arguments: &str, verify: Option<&str>) -> Kind {
         },
         "bash" => {
             let command = command_of(arguments).unwrap_or_default();
-            if looks_like_check(&command, verify) {
+            // A background job only starts here: nothing is checked yet.
+            if looks_like_check(&command, verify) && !in_background(arguments) {
                 Kind::Check
             } else {
                 Kind::Run
@@ -132,6 +133,14 @@ pub fn kind_of(name: &str, arguments: &str, verify: Option<&str>) -> Kind {
         "nostr_post" | "generate_image" => Kind::Run,
         _ => Kind::Explore,
     }
+}
+
+/// Whether a bash call starts a background job.
+pub fn in_background(arguments: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(arguments)
+        .ok()
+        .and_then(|args| args.get("background")?.as_bool())
+        == Some(true)
 }
 
 /// Whether a shell command verifies the work: the project's own check,

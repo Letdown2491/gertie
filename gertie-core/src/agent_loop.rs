@@ -1677,6 +1677,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 /// listing, a grep) verifies nothing.
 fn verifying_command(arguments: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    // A background job has only started: its exit isn't known yet.
+    if value.get("background").and_then(|on| on.as_bool()) == Some(true) {
+        return None;
+    }
     let command = value.get("command")?.as_str()?;
     let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
     let words = [
@@ -5271,6 +5275,17 @@ mod tests {
             )]
         );
         assert_eq!(checked(&events), vec![true]);
+    }
+
+    /// A background run has not passed anything when its call returns.
+    #[test]
+    fn a_background_command_is_not_a_verifying_one() {
+        let verifying = |background: bool| {
+            let arguments = serde_json::json!({"command": "cargo test", "background": background});
+            verifying_command(&arguments.to_string())
+        };
+        assert_eq!(verifying(false).as_deref(), Some("cargo test"));
+        assert_eq!(verifying(true), None);
     }
 
     /// A failing check is no procedure.

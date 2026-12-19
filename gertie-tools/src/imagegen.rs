@@ -31,6 +31,11 @@ const GENERATE_TIMEOUT: Duration = Duration::from_secs(120);
 /// description, and the model was asked for a picture.
 const PROMPT_CAP: usize = 4000;
 
+/// The largest picture taken, and the largest answer carrying one
+/// (base64 grows it by a third, plus the JSON around it).
+const MAX_PICTURE: u64 = crate::images::MAX_IMAGE_BYTES;
+const MAX_ANSWER: u64 = MAX_PICTURE / 3 * 4 + 1024 * 1024;
+
 /// The endpoint the tool talks to, already resolved: plain fields,
 /// because `gertie-tools` does not depend on `gertie-providers`.
 #[derive(Clone, Debug)]
@@ -263,9 +268,8 @@ fn generate(
         format!("generate_image: request to {url} failed ({error}) [{context}]")
     })?;
     let status = response.status();
-    let text = response
-        .text()
-        .map_err(|error| format!("generate_image: reading the answer failed ({error})"))?;
+    let text = read_capped(response, MAX_ANSWER)?;
+    let text = String::from_utf8_lossy(&text);
     let parsed: Response = serde_json::from_str(&text).map_err(|error| {
         if status.is_success() {
             format!("generate_image: the answer did not parse ({error})")
@@ -302,13 +306,15 @@ fn generate(
                     format!("generate_image: the image data did not decode ({error})")
                 })?
         }
-        (None, Some(url)) => fetch_image(&client, &url)?,
+        (None, Some(url)) => fetch_image(&endpoint.base_url, &url)?,
         (None, None) => return Err("generate_image: the answer carried no image data".into()),
     };
 
-    let path = save(root, &bytes)?;
+    // Decoded before it is saved: an answer that isn't a picture leaves
+    // no file behind.
     let fitted = crate::images::fit(&bytes)
         .map_err(|error| format!("generate_image: the picture didn't decode ({error})"))?;
+    let path = save(root, &bytes)?;
     let mut text = format!(
         "Generated an image ({}).\n{SAVED}{}\n",
         fitted.describe(),
@@ -368,8 +374,11 @@ fn valid_size(size: &str) -> bool {
 
 /// Writes the picture under the workspace's `.gertie/images`, named by
 /// the clock, with the extension the bytes' own magic number asks for.
+/// Through the same gate as every other write: a `.gertie/images` that
+/// is a link out of the workspace is refused, not followed.
 fn save(root: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let dir = root.join(".gertie").join("images");
+    let dir = crate::resolve(root, ".gertie/images")
+        .map_err(|error| format!("generate_image: {error}"))?;
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("generate_image: can't create {} ({error})", dir.display()))?;
     let path = dir.join(format!(
@@ -377,12 +386,15 @@ fn save(root: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         crate::unique_stamp(),
         extension(bytes)
     ));
-    std::fs::write(&path, bytes).map_err(|error| {
-        format!(
-            "generate_image: writing {} failed ({error})",
-            path.display()
-        )
-    })?;
+    use std::io::Write as _;
+    crate::open_write_trunc_nofollow(&path, "generate_image")?
+        .write_all(bytes)
+        .map_err(|error| {
+            format!(
+                "generate_image: writing {} failed ({error})",
+                path.display()
+            )
+        })?;
     Ok(path)
 }
 
@@ -413,22 +425,55 @@ fn extension(bytes: &[u8]) -> &'static str {
 }
 
 /// Follows a `url` the endpoint returned (its own storage, not a
-/// model-chosen target): one GET, bounded, no redirects past one hop.
-fn fetch_image(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, String> {
+/// model-chosen target) with one GET, without the key. A server on the
+/// open web may only point at the open web, redirects included; one on
+/// this machine or network may point at its own.
+fn fetch_image(base_url: &str, url: &str) -> Result<Vec<u8>, String> {
+    let failed = |error: String| format!("generate_image: fetching the image failed ({error})");
+    let parse = |url: &str| {
+        url.parse::<reqwest::Url>()
+            .map_err(|e| failed(e.to_string()))
+    };
+    let target = parse(url)?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err(failed(format!("{}: is not a web address", target.scheme())));
+    }
+    let allow_private = crate::web::WebFetch::check_target(&parse(base_url)?, false).is_err();
+    crate::web::WebFetch::check_target(&target, allow_private).map_err(failed)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(GENERATE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(crate::web::redirect_hop))
+        .dns_resolver(std::sync::Arc::new(crate::web::PublicDnsOnly {
+            allow_private,
+        }))
+        .build()
+        .map_err(|error| failed(error.to_string()))?;
     let response = client
-        .get(url)
+        .get(target)
         .send()
-        .map_err(|error| format!("generate_image: fetching the image failed ({error})"))?;
+        .map_err(|error| failed(error.to_string()))?;
     if !response.status().is_success() {
+        return Err(failed(format!("HTTP {}", response.status())));
+    }
+    read_capped(response, MAX_PICTURE)
+}
+
+/// A body, refused once it passes `cap` bytes: a server can't fill the
+/// memory.
+fn read_capped(response: impl std::io::Read, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut body = Vec::new();
+    response
+        .take(cap + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| format!("generate_image: reading the answer failed ({error})"))?;
+    if body.len() as u64 > cap {
         return Err(format!(
-            "generate_image: fetching the image returned HTTP {}",
-            response.status()
+            "generate_image: the answer is over {} MB, the most taken",
+            cap / (1024 * 1024)
         ));
     }
-    response
-        .bytes()
-        .map(|bytes| bytes.to_vec())
-        .map_err(|error| format!("generate_image: reading the image failed ({error})"))
+    Ok(body)
 }
 
 /// A server error's message: `{"message": ...}`, else its JSON.
@@ -438,6 +483,9 @@ fn error_message(error: &serde_json::Value) -> String {
         .and_then(|message| message.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| error.to_string())
+        .chars()
+        .take(500)
+        .collect()
 }
 
 /// The first non-empty line of a body, for an error that isn't JSON.
@@ -465,6 +513,55 @@ mod tests {
 
         let other = http_error(500, "boom", "https://api.ppq.ai", "ctx");
         assert!(!other.contains("try base_url"));
+    }
+
+    /// A planted `.gertie/images` link can't carry the write out of the
+    /// workspace.
+    #[test]
+    fn a_picture_is_never_saved_through_a_link_out_of_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".gertie")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join(".gertie/images")).unwrap();
+        let error = save(root.path(), b"x").unwrap_err();
+        assert!(error.contains("escapes the workspace"), "{error}");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        let plain = tempfile::tempdir().unwrap();
+        assert!(save(plain.path(), b"x").unwrap().is_file());
+    }
+
+    /// A server on the web can't send gertie to this machine or its
+    /// network, and no server can send it to a file.
+    #[test]
+    fn an_image_url_stays_on_the_web() {
+        let web = "https://93.184.216.34/v1";
+        for url in [
+            "http://127.0.0.1:1/a.png",
+            "http://169.254.169.254/latest",
+            "http://localhost:1/a.png",
+        ] {
+            let error = fetch_image(web, url).unwrap_err();
+            assert!(error.contains("private-network"), "{url}: {error}");
+        }
+        assert!(
+            fetch_image(web, "file:///etc/passwd")
+                .unwrap_err()
+                .contains("not a web address")
+        );
+        // A local server's own address is dialed (nobody answers here).
+        let local = fetch_image("http://127.0.0.1:1/v1", "http://127.0.0.1:1/a.png").unwrap_err();
+        assert!(!local.contains("private-network"), "{local}");
+    }
+
+    #[test]
+    fn an_oversized_answer_is_refused() {
+        assert_eq!(read_capped(&b"1234"[..], 4).unwrap(), b"1234");
+        assert!(
+            read_capped(&b"12345"[..], 4)
+                .unwrap_err()
+                .contains("the most taken")
+        );
     }
 
     fn tool() -> GenerateImage {

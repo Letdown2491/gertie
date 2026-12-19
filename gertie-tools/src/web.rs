@@ -126,7 +126,7 @@ impl WebFetch {
     /// a public name over a private address is the same request
     /// wearing a disguise. The gate re-opens nothing on redirect:
     /// every hop dials through the same checked resolver.
-    fn check_target(url: &reqwest::Url, allow_private: bool) -> Result<(), String> {
+    pub(crate) fn check_target(url: &reqwest::Url, allow_private: bool) -> Result<(), String> {
         if allow_private {
             return Ok(());
         }
@@ -336,8 +336,8 @@ fn resolve_checked(host: &str, allow_private: bool) -> Result<Vec<std::net::Sock
 /// and every redirect hop, is re-checked at the moment it dials. The
 /// gap between "checked the name" and "dialed the address" has no
 /// room for a rebinding server to live in.
-struct PublicDnsOnly {
-    allow_private: bool,
+pub(crate) struct PublicDnsOnly {
+    pub(crate) allow_private: bool,
 }
 
 impl reqwest::dns::Resolve for PublicDnsOnly {
@@ -355,7 +355,7 @@ impl reqwest::dns::Resolve for PublicDnsOnly {
 /// Redirect hops stay http or https and stay bounded. Exotic schemes
 /// are refused rather than followed; every hop's address is checked
 /// by the resolver anyway.
-fn redirect_hop(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+pub(crate) fn redirect_hop(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
     let scheme = attempt.url().scheme().to_owned();
     if scheme != "http" && scheme != "https" {
         return attempt.error(format!(

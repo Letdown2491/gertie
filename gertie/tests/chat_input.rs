@@ -9635,3 +9635,67 @@ fn a_refused_reply_is_asked_again_of_the_other_model() {
     assert!(view_state(&mut fixture, ChatView::model_words_for_test).ends_with("model"));
     assert_eq!(view_state(&mut fixture, ChatView::mode_for_test), full);
 }
+
+/// #174: from the send until the first step or word, the words column
+/// says the model is thinking, with a count once its reasoning streams.
+/// The server here takes the request and never answers.
+#[test]
+fn the_first_think_shows_before_any_step() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "silent".into(),
+        base_url: format!("http://{}", silent.local_addr().expect("address")),
+        model: "m".into(),
+        api_key: None,
+        context_window: Some(100_000),
+        wire: gertie_providers::Wire::OpenAI,
+        vision: true,
+    };
+    let provider =
+        Arc::new(gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("provider"));
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        None,
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    fixture.act(|window, _| assert!(window.try_find("now-row").is_none()));
+    fixture.act(|window, cx| {
+        window.input("think hard", cx);
+        window.press("enter", cx);
+    });
+    pump(&mut fixture, 3);
+    fixture.act(|window, _| {
+        assert!(
+            window.try_find("now-row").is_some(),
+            "the row is drawn under the message"
+        )
+    });
+    let line = |fixture: &mut Fixture| view_state(fixture, ChatView::activity_line_for_test);
+    assert!(
+        line(&mut fixture).starts_with("Thinking…"),
+        "{}",
+        line(&mut fixture)
+    );
+
+    let view = fixture.view.clone();
+    fixture.act(|_, cx| {
+        view.upgrade().expect("view alive").update(cx, |chat, cx| {
+            chat.thinking_for_test(16_800);
+            cx.notify();
+        })
+    });
+    assert!(
+        line(&mut fixture).starts_with("Thinking… 4,200 tokens"),
+        "{}",
+        line(&mut fixture)
+    );
+    fixture.act(|window, _| assert!(window.try_find("now-row").is_some()));
+}

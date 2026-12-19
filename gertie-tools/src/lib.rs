@@ -290,15 +290,19 @@ pub(crate) fn kill_group(child: &mut std::process::Child) {
     unsafe {
         libc::killpg(group, libc::SIGTERM);
     }
+    // Until the whole group is gone, not just its shell: in
+    // `cd repo && ./build.sh` the shell dies at once, while the script
+    // is still stopping its container.
     let deadline = std::time::Instant::now() + KILL_GRACE;
     while std::time::Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
-            break;
+        // Reaps the shell, or its own zombie would keep the group.
+        let shell_gone = matches!(child.try_wait(), Ok(Some(_)));
+        // SAFETY: signal 0 only asks whether the group has anyone left.
+        if shell_gone && unsafe { libc::killpg(group, 0) } != 0 {
+            return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    // The leader may be gone while something it started still holds
-    // on: the group gets SIGKILL either way.
     // SAFETY: as above.
     unsafe {
         libc::killpg(group, libc::SIGKILL);
@@ -1837,6 +1841,25 @@ mod tests {
             ))
             .expect_err("the timeout fires");
         assert!(error.contains("cleaned-up"), "{error}");
+    }
+
+    /// The same for a command inside another: the shell that leads the
+    /// group dies at once, and the script it ran still gets its time.
+    #[test]
+    fn a_wrapped_command_cleans_up_too() {
+        let dir = workspace();
+        std::fs::write(
+            dir.path().join("inner.sh"),
+            "trap 'sleep 0.5; touch cleaned; exit 0' TERM\nsleep 30 & wait\n",
+        )
+        .unwrap();
+        let tool = Bash::new(dir.path().into());
+        await_sync(tool.run(r#"{"command": "cd . && sh inner.sh; true", "timeout": 1}"#))
+            .expect_err("the timeout fires");
+        assert!(
+            dir.path().join("cleaned").exists(),
+            "the script was cut off"
+        );
     }
 
     #[test]

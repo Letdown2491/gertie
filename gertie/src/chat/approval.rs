@@ -133,6 +133,7 @@ impl ChatView {
         let exact = super::shape::command_of(&call.arguments)
             .map(|command| (true, command))
             .or_else(|| super::shape::path_of(&call.arguments).map(|path| (false, path)))
+            .or_else(|| picture_prompt(call).map(|prompt| (false, prompt)))
             .map(|(command, text)| (command, gertie_core::strip_invisible(&text)));
         let em = if cx.theme().mode.is_dark() {
             pal.ink_em
@@ -179,12 +180,10 @@ impl ChatView {
                     .pt(px(6.))
                     .text_size(px(12.))
                     .text_color(pal.wait)
-                    .child(if call.name == "bash" {
-                        "This runs a shell command, your OK first."
-                    } else if post {
+                    .child(if post {
                         NOSTR_WARNING
                     } else {
-                        "This changes files in the workspace, your OK first."
+                        what_it_does(call)
                     }),
             )
             .children(exact.map(|(command, exact)| {
@@ -469,13 +468,56 @@ impl ChatView {
     }
 }
 
+/// What saying yes does, in one line.
+fn what_it_does(call: &ToolCall) -> &'static str {
+    match call.name.as_str() {
+        "bash" if super::shape::in_background(&call.arguments) => {
+            "This runs a shell command in the background with no time limit, your OK first."
+        }
+        "bash" => "This runs a shell command, your OK first.",
+        "generate_image" => {
+            "This sends the prompt to your image model, which may charge for it, your OK first."
+        }
+        _ => "This changes files in the workspace, your OK first.",
+    }
+}
+
+/// The words a picture is drawn from: what is sent is what is shown.
+fn picture_prompt(call: &ToolCall) -> Option<String> {
+    if call.name != "generate_image" {
+        return None;
+    }
+    let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+    Some(args.get("prompt")?.as_str()?.to_string())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test]
     fn a_label_gives_up_its_backticks_and_keeps_their_places() {
         let (text, spans) = super::spans_out("Running `cargo test` in `core`");
         assert_eq!(text, "Running cargo test in core");
         assert_eq!(&text[spans[0].clone()], "cargo test");
         assert_eq!(&text[spans[1].clone()], "core");
+    }
+
+    /// The card says what is different about a yes: no time limit, or a
+    /// prompt that leaves and may cost money.
+    #[test]
+    fn the_card_says_what_a_yes_does() {
+        let call = |name: &str, arguments: &str| ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        };
+        let plain = call("bash", r#"{"command": "ls"}"#);
+        assert!(!what_it_does(&plain).contains("background"));
+        let job = call("bash", r#"{"command": "ls", "background": true}"#);
+        assert!(what_it_does(&job).contains("no time limit"));
+        let picture = call("generate_image", r#"{"prompt": "a goat"}"#);
+        assert!(what_it_does(&picture).contains("may charge"));
+        assert_eq!(picture_prompt(&picture).as_deref(), Some("a goat"));
+        assert_eq!(picture_prompt(&plain), None);
     }
 }

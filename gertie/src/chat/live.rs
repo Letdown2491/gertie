@@ -939,6 +939,8 @@ impl ChatView {
             "Thinking…"
         };
         h_flex()
+            .id("now-row")
+            .test_support()
             .gap(px(6.))
             .items_center()
             .font_family(ink::SANS)
@@ -1670,6 +1672,10 @@ impl ChatView {
 /// one-line answer as it is, else how much it printed. The first line
 /// of a long output said little and often looked like noise.
 fn command_ending(kind: Kind, result: &str) -> String {
+    if let Some(rest) = result.strip_prefix(gertie_tools::jobs::STARTED) {
+        let id = rest.split_whitespace().next().unwrap_or_default();
+        return format!("job {id}, in the background");
+    }
     let failed = crate::tools_ui::result_failed(result);
     if kind == Kind::Check
         && let Some((passed, failures)) = super::panes::test_counts(result)
@@ -1737,6 +1743,23 @@ mod tests {
             super::now_words("Thinking… 1,200 tokens", Duration::from_secs(75)),
             "Thinking… 1,200 tokens · 1m 15s"
         );
+    }
+
+    /// A test run started in the background has not passed.
+    #[test]
+    fn a_background_run_never_reads_as_passed() {
+        use super::super::shape::kind_of;
+        let started = "Started job 7 in the background. Call the job tool with id 7 and a \
+                       wait (seconds) to wait for it and see its output.";
+        assert!(started.starts_with(gertie_tools::jobs::STARTED));
+        let run = r#"{"command": "cargo test", "background": true}"#;
+        assert_eq!(kind_of("bash", run, None), super::Kind::Run);
+        for kind in [super::Kind::Run, super::Kind::Check] {
+            assert_eq!(
+                super::command_ending(kind, started),
+                "job 7, in the background"
+            );
+        }
     }
 
     /// Drawings count as made, never as looks.

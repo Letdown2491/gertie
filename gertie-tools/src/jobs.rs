@@ -33,6 +33,14 @@ const TAIL_LINES: usize = 60;
 /// Finished jobs kept for reports. Running jobs are never dropped.
 const KEEP_FINISHED: usize = 20;
 
+/// Jobs that may run at once, across the app: a model that keeps
+/// starting builds is told to wait for one instead.
+const MAX_RUNNING: usize = 16;
+
+/// How a started job's result opens: the chat reads it to say the
+/// command is running, not that it passed.
+pub const STARTED: &str = "Started job ";
+
 struct Job {
     root: PathBuf,
     command: String,
@@ -45,25 +53,48 @@ struct Job {
 }
 
 impl Job {
-    /// The exit status, if it has ended. Reaps it on first sight.
+    /// The exit status, if it has ended. Looks without reaping: the
+    /// ended shell keeps its process group's number from being given to
+    /// anyone else, so a later stop can only reach this job's own.
     fn poll(&self) -> Option<std::process::ExitStatus> {
         let mut ended = self.ended.lock().unwrap();
         if ended.is_none()
-            && let Ok(Some(status)) = self.child.lock().unwrap().try_wait()
+            && let Some(status) = peek(&mut self.child.lock().unwrap())
         {
             *ended = Some((status, Instant::now()));
         }
         ended.map(|(status, _)| status)
     }
 
+    /// Whether the command ended but something it started lives on (a
+    /// server it left running with `&`).
+    fn left_running(&self) -> bool {
+        self.poll().is_some() && group_lives(self.child.lock().unwrap().id())
+    }
+
+    /// Ends the job and whatever it left running.
     fn stop(&self) {
         if self.poll().is_some() {
+            if self.left_running() {
+                kill_group(&mut self.child.lock().unwrap());
+            }
             return;
         }
         self.stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        kill_group(&mut self.child.lock().unwrap());
-        self.poll();
+        // The child's lock goes before `ended`'s is taken: `poll` takes
+        // them the other way round.
+        let status = {
+            let mut child = self.child.lock().unwrap();
+            kill_group(&mut child);
+            child.try_wait()
+        };
+        if let Ok(Some(status)) = status {
+            self.ended
+                .lock()
+                .unwrap()
+                .get_or_insert((status, Instant::now()));
+        }
     }
 
     fn report(&self, id: u32) -> String {
@@ -89,6 +120,11 @@ impl Job {
                 )
             }
         };
+        let head = if self.left_running() {
+            format!("{head}\n(something it started is still running; `stop: true` ends it)")
+        } else {
+            head
+        };
         let output = self.output.text();
         let lines: Vec<&str> = output.trim_end().lines().collect();
         if lines.is_empty() {
@@ -106,6 +142,56 @@ impl Job {
     }
 }
 
+/// How the child ended, left unreaped; None while it runs.
+fn peek(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    use std::os::unix::process::ExitStatusExt as _;
+    // SAFETY: waitid fills the zeroed struct for our own child; WNOWAIT
+    // leaves it waitable, so `Child` still reaps it later.
+    let info = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 {
+            // Already reaped (a stop did): `Child` kept the status.
+            return child.try_wait().ok().flatten();
+        }
+        info
+    };
+    // SAFETY: waitid wrote a child-status record, or left zeroes.
+    let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if pid == 0 {
+        return None;
+    }
+    Some(std::process::ExitStatus::from_raw(
+        if info.si_code == libc::CLD_EXITED {
+            (status & 0xff) << 8
+        } else {
+            status & 0x7f
+        },
+    ))
+}
+
+/// Whether the process group has a live member (zombies don't count).
+fn group_lives(group: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        // "pid (name) state ppid pgrp …": the name may hold anything,
+        // so read past its last parenthesis.
+        std::fs::read_to_string(entry.path().join("stat")).is_ok_and(|stat| {
+            let rest = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+            let mut fields = rest.split_whitespace();
+            let state = fields.next();
+            let pgrp = fields.nth(1).and_then(|field| field.parse::<u32>().ok());
+            pgrp == Some(group) && !matches!(state, Some("Z" | "X"))
+        })
+    })
+}
+
 static JOBS: LazyLock<Mutex<BTreeMap<u32, Arc<Job>>>> = LazyLock::new(Default::default);
 static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -116,6 +202,18 @@ pub(crate) fn start(
     sandbox: Option<&crate::sandbox::Sandbox>,
     command: &str,
 ) -> ToolResult {
+    let running = JOBS
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|job| job.poll().is_none())
+        .count();
+    if running >= MAX_RUNNING {
+        return Err(format!(
+            "bash: {running} background jobs are already running, the most at once. Wait \
+             for one or stop it with the job tool."
+        ));
+    }
     let script = format!("exec 2>&1\n{command}");
     let mut child = spawn_shell(root, sandbox, &script, false)?;
     let output = Drain::start(child.stdout.take());
@@ -133,34 +231,44 @@ pub(crate) fn start(
     jobs.insert(id, job);
     prune(&mut jobs);
     Ok(format!(
-        "Started job {id} in the background. Call the job tool with id {id} and a \
+        "{STARTED}{id} in the background. Call the job tool with id {id} and a \
          wait (seconds) to wait for it and see its output; it has no timeout, and \
          `stop: true` ends it."
     ))
 }
 
-/// Drops the oldest finished jobs past [`KEEP_FINISHED`].
+/// Drops the oldest finished jobs past [`KEEP_FINISHED`], but never one
+/// that left something running: quitting must still end that.
 fn prune(jobs: &mut BTreeMap<u32, Arc<Job>>) {
     let finished: Vec<u32> = jobs
         .iter()
         .filter(|(_, job)| job.poll().is_some())
         .map(|(id, _)| *id)
         .collect();
+    if finished.len() <= KEEP_FINISHED {
+        return;
+    }
+    let finished: Vec<u32> = finished
+        .into_iter()
+        .filter(|id| !jobs[id].left_running())
+        .collect();
     for id in finished
         .iter()
         .take(finished.len().saturating_sub(KEEP_FINISHED))
     {
-        jobs.remove(id);
+        if let Some(job) = jobs.remove(id) {
+            // Ended already, so this only clears its zombie.
+            let _ = job.child.lock().unwrap().try_wait();
+        }
     }
 }
 
-/// Stops every running job: the app is quitting, and a job must not
+/// Stops every job and what it left running: the app is quitting, and a job must not
 /// outlive the app that can report on it.
 pub fn stop_all() {
     let jobs: Vec<Arc<Job>> = JOBS.lock().unwrap().values().cloned().collect();
     let handles: Vec<_> = jobs
         .into_iter()
-        .filter(|job| job.poll().is_none())
         .map(|job| std::thread::spawn(move || job.stop()))
         .collect();
     for handle in handles {
@@ -390,6 +498,36 @@ mod tests {
         assert!(stopped.contains("stopped"), "{stopped}");
         std::thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "a job's child outlived the stop");
+    }
+
+    /// A server left behind with `&` is named in the report, and a stop
+    /// ends it although the command itself is long done.
+    #[test]
+    fn what_a_finished_job_left_running_is_said_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived");
+        let bash = crate::Bash::new(dir.path().into());
+        let jobs = JobTool::new(dir.path());
+        let command = format!(
+            "(sleep 3 && touch {}) >/dev/null 2>&1 & exit 4",
+            marker.display()
+        );
+        let id = started_id(
+            &run(
+                &bash,
+                serde_json::json!({"command": command, "background": true}),
+            )
+            .unwrap(),
+        );
+        let report = run(&jobs, serde_json::json!({"id": id, "wait": 30})).unwrap();
+        assert!(report.contains("FAILED, exit 4"), "{report}");
+        assert!(report.contains("still running; `stop"), "{report}");
+
+        let stopped = run(&jobs, serde_json::json!({"id": id, "stop": true})).unwrap();
+        assert!(!stopped.contains("still running"), "{stopped}");
+        assert!(stopped.contains("FAILED, exit 4"), "{stopped}");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "it outlived the stop");
     }
 
     /// Jobs are per workspace: another root can't see or stop them.
