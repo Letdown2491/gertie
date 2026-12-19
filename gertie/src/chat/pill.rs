@@ -26,8 +26,18 @@ fn split_model_label(label: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// The model's own name, as the composer shows it: without the maker a
+/// router puts in front ("deepseek/deepseek-v4.1-flash"). The card keeps
+/// the full id. A label with no provider is a note, not a model, and
+/// stays whole.
 fn model_name(label: &str) -> &str {
-    split_model_label(label).1
+    match split_model_label(label) {
+        (Some(_), model) => match model.rsplit_once('/') {
+            Some((_, name)) if !name.is_empty() => name,
+            _ => model,
+        },
+        (None, note) => note,
+    }
 }
 
 /// The room to think as a small ring: the faint whole circle, and the
@@ -755,5 +765,30 @@ impl ChatView {
             .hover(|style| style.bg(pal.paper))
             .child(body)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_name;
+
+    #[test]
+    fn the_input_shows_the_model_without_its_maker() {
+        assert_eq!(
+            model_name("ppq · deepseek/deepseek-v4.1-flash"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(model_name("local · a/b/model-x"), "model-x");
+        assert_eq!(model_name("ppq · glm-5.3-flash"), "glm-5.3-flash");
+        assert_eq!(model_name("ppq · odd/"), "odd/");
+        // A note is not a model: a path in it stays whole.
+        assert_eq!(
+            model_name("config error, /home/me/config.toml: bad line"),
+            "config error, /home/me/config.toml: bad line"
+        );
+        assert_eq!(
+            model_name("no endpoint configured"),
+            "no endpoint configured"
+        );
     }
 }
