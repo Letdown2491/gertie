@@ -25,6 +25,13 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.5.0" date="2026-12-19">
+      <description>
+        <p>Give Gertie an image model and the agent can draw pictures, save them into your project and show them in the chat.</p>
+        <p>Long builds and test suites run as background jobs the agent can wait for, check and stop, instead of being cut off after five minutes. A stopped build gets time to clean up after itself.</p>
+        <p>Retry the latest reply with another of your models, for when the first one refuses, and keep a model out of the automatic fallbacks. A long think now shows that it is still working, with a rising count.</p>
+      </description>
+    </release>
     <release version="2.4.0" date="2026-12-17">
       <description>
         <p>A new look, and you can see what the agent makes. The whole window follows the redesign: the conversation first, the work folded at the side until you open it, and approvals asked right in the conversation.</p>

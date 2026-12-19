@@ -55,6 +55,9 @@ Whichever model you pick, the harness does the parts weaker models skip:
 - **Replies that admit they're incomplete.** A reply cut off by the output limit or a dropped connection says so, and its tool calls don't run. A server that goes silent shows as stalled rather than thinking forever. A request too big for the model is compacted and sent again, once.
 - **A nudge out of loops.** The same call failing the same way again gets a note to change course, and errors the model has since fixed fold away in the history it sees.
 - **Patient with busy servers.** A rate-limited request waits as long as the server asks (up to a minute) and tries again, a few times, before the turn gives up and says why. Each endpoint can set `reasoning_effort`, how long its model thinks before answering, under Settings, Endpoints.
+- **Retry with another model.** With a second chat model set up, a link under the latest reply asks that model the same thing, for when the first one refuses. Its reply replaces the one before, files stay as they are, and it asks before every change whatever the chat's mode. The next message goes back to your own model.
+- **Fallbacks you choose.** Another chat model takes over on its own when the default fails before it answers. Turn off **fallback** on an endpoint (or set `fallback = false`) for a model you only want on purpose.
+- **Long commands in the background.** A command stops after five minutes at most, so the agent runs a cold build or a full test suite as a background job, which it can wait for, check and stop. Jobs end when you quit.
 - **Local models, found.** **Find local models** under Settings, Endpoints looks for model servers on this computer (127.0.0.1 only, no keys sent) and reads each model's context window.
 - **Eyes on the work.** `screenshot` renders a page (your dev server, or an HTML file in
   the project) in headless Chromium, light or dark, viewport-sized or the full page, or
