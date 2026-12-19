@@ -33,6 +33,10 @@ api_key_env = "MY_API_KEY"
 #                            # answers a turn and never joins the fallback
 #                            # chain; the generate_image tool is its only
 #                            # caller. Add one to let gertie draw.
+# fallback = false           # never take over on its own when the default
+#                            # endpoint fails. Unset = it may. It still
+#                            # answers as the default, or for an agent that
+#                            # names it
 
 # An image model: gertie calls it only through generate_image, saves
 # the picture into the workspace and shows it to you.

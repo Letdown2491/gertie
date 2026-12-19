@@ -495,6 +495,12 @@ pub struct EndpointConfig {
     /// the same config without ever answering a turn.
     #[serde(default)]
     pub output: Option<String>,
+    /// Whether this endpoint may take over a chat reply when the one
+    /// before it fails. Absent: yes. `fallback = false` keeps a model
+    /// you only want on purpose out of the chain: it still answers as
+    /// the default, or for an agent, scout or eval that names it.
+    #[serde(default)]
+    pub fallback: Option<bool>,
     /// Which wire protocol to speak: `openai` (default) or `anthropic`.
     #[serde(default)]
     pub wire: Option<String>,
@@ -768,6 +774,12 @@ impl ConfigEdits {
             }
             if let Some(secs) = endpoint.stall_timeout_secs {
                 table.insert("stall_timeout_secs", toml_edit::value(secs as i64));
+            }
+            if let Some(output) = &endpoint.output {
+                table.insert("output", toml_edit::value(output.clone()));
+            }
+            if let Some(fallback) = endpoint.fallback {
+                table.insert("fallback", toml_edit::value(fallback));
             }
             endpoints.push(table);
         }
@@ -1573,12 +1585,11 @@ impl Config {
         Some(chosen.resolve())
     }
 
-    /// Every configured endpoint, keys resolved, in fallback order: the
-    /// selected one first, then the rest in listed order. When an
-    /// endpoint dies before producing content, the provider walks this
-    /// list. Image-output endpoints are left out: they generate
-    /// pictures, they never answer a turn, so they must never join the
-    /// chain the provider falls back through.
+    /// Every configured chat endpoint, keys resolved: the selected one
+    /// first, then the rest in listed order. Image-output endpoints are
+    /// left out: they generate pictures, they never answer a turn. The
+    /// provider falls back through [`chat_chain`](Self::chat_chain),
+    /// which is this list without the endpoints kept out of it.
     pub fn resolved_endpoints(&self) -> Vec<gertie_providers::Endpoint> {
         let mut ordered = Vec::new();
         if let Some(first) = self.selected_endpoint() {
@@ -1597,6 +1608,23 @@ impl Config {
             }
         }
         ordered
+    }
+
+    /// The chat chain: the selected endpoint, then the ones allowed to
+    /// take over for it. `fallback = false` leaves an endpoint out
+    /// unless it is the selected one.
+    pub fn chat_chain(&self) -> Vec<gertie_providers::Endpoint> {
+        let barred = |name: &str| {
+            self.endpoints
+                .iter()
+                .any(|endpoint| endpoint.name == name && endpoint.fallback == Some(false))
+        };
+        self.resolved_endpoints()
+            .into_iter()
+            .enumerate()
+            .filter(|(at, endpoint)| *at == 0 || !barred(&endpoint.name))
+            .map(|(_, endpoint)| endpoint)
+            .collect()
     }
 
     /// The endpoint `generate_image` talks to: the first image-output
@@ -1785,6 +1813,7 @@ mod tests {
     fn endpoint(name: &str, model: &str) -> EndpointConfig {
         EndpointConfig {
             stall_timeout_secs: None,
+            fallback: None,
             reasoning_effort: None,
             name: name.into(),
             base_url: format!("https://{name}.example.com/v1"),
@@ -1856,6 +1885,29 @@ mod tests {
         assert_eq!(chain, vec!["chat".to_string()]);
         // The tool's own target is the image model.
         assert_eq!(config.resolve_image_endpoint().unwrap().name, "images");
+    }
+
+    /// `fallback = false` keeps an endpoint out of the chat chain, but
+    /// it is still listed, and still answers when it is the default.
+    #[test]
+    fn an_endpoint_kept_out_of_the_chain_only_answers_as_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let body = "[[endpoints]]\nname = \"main\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\n\
+             [[endpoints]]\nname = \"asked\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
+             fallback = false\n\n\
+             [[endpoints]]\nname = \"spare\"\nbase_url = \"http://x\"\nmodel = \"m\"\n";
+        let chain = |text: String| -> Vec<String> {
+            std::fs::write(&path, text).unwrap();
+            let config = Config::load_from(&path).unwrap();
+            assert_eq!(config.resolved_endpoints().len(), 3);
+            config.chat_chain().into_iter().map(|e| e.name).collect()
+        };
+        assert_eq!(chain(body.to_string()), ["main", "spare"]);
+        assert_eq!(
+            chain(format!("default_endpoint = \"asked\"\n\n{body}")),
+            ["asked", "main", "spare"]
+        );
     }
 
     /// With no image endpoint the tool has no target, and the config
@@ -2288,7 +2340,8 @@ default_mode = "full_access"
             &path,
             "[[endpoints]]\nname = \"ppq\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
              reasoning_effort = \"low\"\nmemory_writes = true\ntool_guidance = \"terse\"\n\
-             vision = false\nworkspace_state = false\nstall_timeout_secs = 600\n\n\
+             vision = false\nworkspace_state = false\nstall_timeout_secs = 600\n\
+             output = \"text\"\nfallback = false\n\n\
              [[endpoints]]\nname = \"typo\"\nbase_url = \"http://x\"\nmodel = \"m\"\n\
              reasoning_effort = \"loww\"\n",
         )
@@ -2308,6 +2361,8 @@ default_mode = "full_access"
         assert_eq!(ppq.vision, Some(false));
         assert_eq!(ppq.workspace_state, Some(false));
         assert_eq!(ppq.stall_timeout_secs, Some(600));
+        assert_eq!(ppq.output.as_deref(), Some("text"));
+        assert_eq!(ppq.fallback, Some(false));
         assert_eq!(
             ppq.resolve().reasoning_effort,
             Some(gertie_providers::Effort::Low)
@@ -2667,6 +2722,7 @@ default_mode = "full_access"
         let mut config = Config::default();
         config.endpoints.push(EndpointConfig {
             stall_timeout_secs: None,
+            fallback: None,
             reasoning_effort: None,
             name: "ppq".into(),
             base_url: "https://api.ppq.ai/v1".into(),

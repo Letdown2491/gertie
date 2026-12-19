@@ -271,6 +271,7 @@ impl ChatView {
             api_key_env: from_environment.map(str::to_string),
             context_window: None,
             stall_timeout_secs: None,
+            fallback: None,
             reasoning_effort: None,
             memory_writes: None,
             tool_guidance: None,

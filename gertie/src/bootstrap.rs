@@ -1292,7 +1292,7 @@ fn join_instructions(global: Option<&str>, project: Option<&str>) -> Option<Stri
 fn provider_chain(
     config: &crate::config::Config,
 ) -> (Option<Arc<AnyProvider>>, Option<gertie_providers::Endpoint>) {
-    let all_endpoints = config.resolved_endpoints();
+    let all_endpoints = config.chat_chain();
     let agent_endpoint = all_endpoints.first().cloned();
     let selected_wire = all_endpoints
         .first()
@@ -1735,6 +1735,7 @@ mod tests {
         let mut config = crate::config::Config::default();
         config.endpoints.push(crate::config::EndpointConfig {
             stall_timeout_secs: None,
+            fallback: None,
             reasoning_effort: None,
             name: "anthropic".into(),
             base_url: "https://api.anthropic.com".into(),

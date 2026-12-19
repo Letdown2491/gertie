@@ -64,6 +64,8 @@ struct EndpointDraft {
     /// offered on the form, so a save can't turn a picture model into
     /// a chat one by dropping the field.
     output: Option<String>,
+    /// `Some(false)` keeps the endpoint out of the chat's fallbacks.
+    fallback: Option<bool>,
 }
 
 impl EndpointDraft {
@@ -83,6 +85,7 @@ impl EndpointDraft {
             workspace_state: endpoint.workspace_state,
             stall_timeout_secs: endpoint.stall_timeout_secs,
             output: endpoint.output.clone(),
+            fallback: endpoint.fallback,
         }
     }
 
@@ -103,6 +106,7 @@ impl EndpointDraft {
             vision: self.vision,
             workspace_state: self.workspace_state,
             output: self.output.clone(),
+            fallback: self.fallback,
         }
     }
 }
@@ -270,6 +274,8 @@ struct EndpointForm {
     /// The "image model" switch: form-local, written on Save. On means
     /// the endpoint carries `output = "image"`.
     output_image: bool,
+    /// The "fallback" switch: off writes `fallback = false`.
+    fallback: bool,
 }
 
 /// The MCP form's text fields, created when the form opens (#166).
@@ -642,6 +648,7 @@ impl SettingsPanelView {
             .map(|i| self.endpoints[i].clone())
             .unwrap_or(EndpointDraft {
                 stall_timeout_secs: None,
+                fallback: None,
                 name: String::new(),
                 base_url: "https://".into(),
                 model: String::new(),
@@ -696,6 +703,7 @@ impl SettingsPanelView {
                 false,
             ),
             output_image: marks_image(draft.output.as_deref()),
+            fallback: draft.fallback.unwrap_or(true),
         });
         cx.notify();
     }
@@ -728,6 +736,7 @@ impl SettingsPanelView {
         (!base_url.is_empty()).then(|| {
             EndpointConfig {
                 stall_timeout_secs: None,
+                fallback: None,
                 name: read(&form.name),
                 base_url,
                 model: read(&form.model),
@@ -924,6 +933,8 @@ impl SettingsPanelView {
                 .and_then(|index| self.endpoints.get(index))
                 .and_then(|endpoint| endpoint.workspace_state),
             output: form.output_image.then(|| "image".to_string()),
+            // On is the default, so only off is written.
+            fallback: (!form.fallback).then_some(false),
         };
         match form.editing {
             Some(index) => self.endpoints[index] = draft,
@@ -1473,6 +1484,10 @@ fn endpoint_row(
                 .as_deref()
                 .is_some_and(|output| output.eq_ignore_ascii_case("image"))
                 .then(|| chip("image · generate_image only".to_string(), pal.text_muted)),
+        )
+        .children(
+            (draft.fallback == Some(false) && !marks_image(draft.output.as_deref()))
+                .then(|| chip("not a fallback".to_string(), pal.text_muted)),
         )
         .child(
             trash_button(format!("remove-endpoint-{index}")).on_click(cx.listener(
@@ -2056,6 +2071,22 @@ impl SettingsPanelView {
                     cx,
                 ),
             );
+            if !form.output_image {
+                rows.push(
+                    self.form_switch_row(
+                        "endpoint-fallback-switch",
+                        "fallback",
+                        Some(
+                            "Takes over on its own when the default endpoint fails before it \
+                         answers. Off: used only where you choose it."
+                                .into(),
+                        ),
+                        form.fallback,
+                        |form, on| form.fallback = on,
+                        cx,
+                    ),
+                );
+            }
             if more {
                 rows.push(field_row("wire", &form.wire, cx));
                 rows.push(field_row(
@@ -2858,6 +2889,7 @@ mod endpoint_form_tests {
             vision: None,
             workspace_state: None,
             stall_timeout_secs: None,
+            fallback: None,
             reasoning_effort: None,
         };
         assert_eq!(

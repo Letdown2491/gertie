@@ -233,6 +233,7 @@ and a dead connection falls through to the next connection, never to a different
 same connection and never across `output`. A chat turn that loses its endpoint must not be
 answered by an image model. Models are addressed by name, not queued for fallback. The chain
 also dedups and compares by `name`, so a model entry must never join it under a bare name.
+`fallback = false` on an endpoint keeps it out of the chain (`chat_chain()`), for a model you only want on purpose; it still answers as the default or where an agent names it.
 
 `output` is the one new model field, `"text"` (default) or `"image"`. It says which models can
 make a picture, so an image tool is offered only when such a model is configured.

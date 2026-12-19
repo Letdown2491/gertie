@@ -97,7 +97,7 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
     };
 
     // Endpoints and the key.
-    let endpoints = config.resolved_endpoints();
+    let endpoints = config.chat_chain();
     if endpoints.is_empty() {
         println!("endpoint    ✗ none configured");
         ready = false;
@@ -144,6 +144,15 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
             .collect();
         if !fallbacks.is_empty() {
             println!("fallbacks   {}", fallbacks.join(", "));
+        }
+        let on_purpose: Vec<String> = config
+            .resolved_endpoints()
+            .into_iter()
+            .map(|endpoint| endpoint.name)
+            .filter(|name| !endpoints.iter().any(|endpoint| &endpoint.name == name))
+            .collect();
+        if !on_purpose.is_empty() {
+            println!("never used as a fallback: {}", on_purpose.join(", "));
         }
     }
 
@@ -672,6 +681,7 @@ mod tests {
                 vision: None,
                 workspace_state: None,
                 stall_timeout_secs: None,
+                fallback: None,
                 output: output.map(str::to_string),
             };
         let chat = endpoint("ppq", "glm-5.3", None, Some("k"));
