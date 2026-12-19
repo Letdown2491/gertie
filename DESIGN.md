@@ -235,7 +235,7 @@ answered by an image model. Models are addressed by name, not queued for fallbac
 also dedups and compares by `name`, so a model entry must never join it under a bare name.
 `fallback = false` on an endpoint keeps it out of the chain (`chat_chain()`), for a model you only want on purpose; it still answers as the default or where an agent names it.
 
-**Retry with another model.** Under the latest reply, "Retry with {model}" asks one other chat endpoint (`retry_endpoint()`: the first with `fallback = false`, else the next one listed) the same message. The reply it replaces leaves the chat and the history, files stay as they are. That request runs supervised whatever the chat's mode, unless you pick a mode by hand, and the model button and mode chip say so while it runs. The next message goes back to the chat's own model. It is a click, never automatic: a refusal is ordinary text and can't be told apart reliably.
+**Retry with another model.** Under the latest reply, "Retry with {name}" (the endpoint's name in the config) asks one other chat endpoint (`retry_endpoint()`: the first with `fallback = false`, else the next one listed) the same message. The reply it replaces leaves the chat and the history, files stay as they are. That request runs supervised whatever the chat's mode, unless you pick a mode by hand, and the model button and mode chip say so while it runs. The next message goes back to the chat's own model. It is a click, never automatic: a refusal is ordinary text and can't be told apart reliably.
 
 `output` is the one new model field, `"text"` (default) or `"image"`. It says which models can
 make a picture, so an image tool is offered only when such a model is configured.

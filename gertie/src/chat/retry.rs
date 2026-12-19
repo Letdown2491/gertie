@@ -54,6 +54,29 @@ impl ChatView {
             .map_or(self.endpoint_label.as_str(), |retry| retry.label.as_str())
     }
 
+    /// The model button's words: the chat's model by its own name, a
+    /// retry's by the name you gave it, as its link said.
+    pub(super) fn shown_model_name(&self) -> &str {
+        match &self.retry {
+            Some(retry) => retry
+                .label
+                .split_once(" · ")
+                .map_or(retry.label.as_str(), |(name, _)| name),
+            None => super::pill::model_name(&self.endpoint_label),
+        }
+    }
+
+    /// The link's words, for tests.
+    pub fn retry_words_for_test(&self) -> Option<String> {
+        self.retry_words()
+    }
+
+    fn retry_words(&self) -> Option<String> {
+        // The name you gave it: the link offers one of your models.
+        let endpoint = self.retry_endpoint.as_ref()?;
+        Some(format!("Retry with {}", endpoint.name))
+    }
+
     /// The latest reply and the saved message it answers, when that
     /// message can be asked of the other model.
     fn retry_target(&self) -> Option<(usize, usize, MessageId)> {
@@ -89,9 +112,7 @@ impl ChatView {
             return None;
         }
         let pal = crate::ink::palette(cx);
-        let endpoint = self.retry_endpoint.as_ref()?;
-        let label = format!("{} · {}", endpoint.name, endpoint.model);
-        let words = format!("Retry with {}", super::pill::model_name(&label));
+        let words = self.retry_words()?;
         Some(
             h_flex()
                 .pt(px(8.))

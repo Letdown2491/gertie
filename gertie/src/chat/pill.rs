@@ -179,14 +179,14 @@ impl ChatView {
                     .max_w(px(180.))
                     .truncate()
                     .whitespace_nowrap()
-                    .child(model_name(self.shown_model()).to_string()),
+                    .child(self.shown_model_name().to_string()),
             )
             .into_any_element()
     }
 
     /// The model button's words, for tests.
     pub fn model_words_for_test(&self) -> String {
-        let name = model_name(self.shown_model());
+        let name = self.shown_model_name();
         match self.room_left() {
             Some(left) => format!("{left}% left · {name}"),
             None => name.to_string(),

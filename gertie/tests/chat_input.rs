@@ -9530,7 +9530,7 @@ fn a_refused_reply_is_asked_again_of_the_other_model() {
     let endpoint = |model: &str| gertie_providers::Endpoint {
         stall_timeout: None,
         reasoning_effort: None,
-        name: "replay".into(),
+        name: format!("my {model}"),
         base_url: scenarios.path().to_string_lossy().into_owned(),
         model: model.into(),
         api_key: None,
@@ -9576,13 +9576,18 @@ fn a_refused_reply_is_asked_again_of_the_other_model() {
         view.set_retry_endpoint(Some(endpoint("other")));
         cx.notify();
     });
+    assert_eq!(
+        view_state(&mut fixture, ChatView::retry_words_for_test).as_deref(),
+        Some("Retry with my other"),
+        "the name from the config, not the model's id"
+    );
     fixture.act(|window, cx| window.click("retry-with", cx));
     pump_until_asked(&mut fixture);
     assert!(
         !workspace.path().join("made.txt").exists(),
         "a retry asks first, even in full access"
     );
-    assert!(view_state(&mut fixture, ChatView::model_words_for_test).ends_with("other"));
+    assert!(view_state(&mut fixture, ChatView::model_words_for_test).ends_with("my other"));
     let card = view_state(&mut fixture, |view| {
         view.pending_card_index_for_test("write_file")
     })
