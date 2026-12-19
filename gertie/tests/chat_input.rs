@@ -9505,3 +9505,128 @@ fn a_live_run_says_what_it_is_doing_after_a_step_ends() {
         ChatView::show_activity_row_for_test
     ));
 }
+
+/// Retry with another model: the link under a refusal asks that model
+/// the same message in place of the refusal, it asks before a change
+/// even in full access, and the next message goes back to the chat's
+/// own model and mode.
+#[test]
+fn a_refused_reply_is_asked_again_of_the_other_model() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let write = |name: &str, steps: &str| {
+        std::fs::write(scenarios.path().join(name), steps).expect("scenario file");
+    };
+    write(
+        "main.toml",
+        "[[steps]]\ntext = 'No.'\n\n[[steps]]\ntext = 'Back.'\n",
+    );
+    write(
+        "other.toml",
+        "[[steps]]\ntext = 'Sure.'\n[[steps.tool_calls]]\nname = 'write_file'\n\
+         arguments = '{\"path\": \"made.txt\", \"content\": \"x\"}'\n\n\
+         [[steps]]\ntext = 'Made it.'\n",
+    );
+    let endpoint = |model: &str| gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: model.into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint("main")])
+            .expect("replay provider"),
+    );
+    let store = Arc::new(memory_store());
+    let mut fixture = fixture_built(
+        store.clone(),
+        None,
+        Some(workspace.path().to_path_buf()),
+        None,
+        Some(provider),
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    let view = fixture.view.clone();
+    let update = |fixture: &mut Fixture, change: &dyn Fn(&mut ChatView, &mut Context<ChatView>)| {
+        fixture.act(|_, cx| {
+            view.upgrade()
+                .expect("view alive")
+                .update(cx, |view, cx| change(view, cx));
+        });
+    };
+    let full = gertie_core::PermissionMode::FullAccess;
+    update(&mut fixture, &|view, cx| view.set_mode_for_test(full, cx));
+    fixture.act(|window, cx| {
+        window.input("make it", cx);
+        window.press("enter", cx);
+    });
+    pump_until_done(&mut fixture);
+    // One model: nothing to retry with.
+    fixture.act(|window, _| assert!(window.try_find("retry-with").is_none()));
+
+    update(&mut fixture, &|view, cx| {
+        view.set_retry_endpoint(Some(endpoint("other")));
+        cx.notify();
+    });
+    fixture.act(|window, cx| window.click("retry-with", cx));
+    pump_until_asked(&mut fixture);
+    assert!(
+        !workspace.path().join("made.txt").exists(),
+        "a retry asks first, even in full access"
+    );
+    assert!(view_state(&mut fixture, ChatView::model_words_for_test).ends_with("other"));
+    let card = view_state(&mut fixture, |view| {
+        view.pending_card_index_for_test("write_file")
+    })
+    .expect("a card waits");
+    fixture.act(|window, cx| window.click(format!("approve-{card}"), cx));
+    pump_until_done(&mut fixture);
+    assert!(workspace.path().join("made.txt").exists());
+
+    let session = view_state(&mut fixture, ChatView::session_id).expect("session");
+    let texts = |role: gertie_core::Role| -> Vec<String> {
+        store
+            .load_messages(session)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.role == role)
+            .map(|row| row.content)
+            .collect()
+    };
+    assert_eq!(
+        texts(gertie_core::Role::Assistant),
+        ["Sure.", "Made it."],
+        "the refusal left the chat"
+    );
+    fixture.act(|window, _| assert!(window.try_find("retry-with").is_none()));
+
+    // The next message: the chat's own model, in its own mode.
+    fixture.act(|window, cx| {
+        let composer = view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .composer_focus_for_test(cx);
+        window.focus(&composer, cx);
+    });
+    fixture.act(|window, cx| {
+        window.input("and now", cx);
+        window.press("enter", cx);
+    });
+    pump_until_done(&mut fixture);
+    assert_eq!(
+        texts(gertie_core::Role::Assistant),
+        ["Sure.", "Made it.", "Back."]
+    );
+    assert_eq!(texts(gertie_core::Role::User).len(), 2, "asked once each");
+    assert!(view_state(&mut fixture, ChatView::model_words_for_test).ends_with("model"));
+    assert_eq!(view_state(&mut fixture, ChatView::mode_for_test), full);
+}

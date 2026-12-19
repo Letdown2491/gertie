@@ -649,6 +649,8 @@ impl WorkspaceView {
                 cx,
             )
         });
+        let retry = self.boot.live_config().retry_endpoint();
+        view.update(cx, |view, _| view.set_retry_endpoint(retry));
         // Wiring needs &mut self, the caller does it (push_view).
         view
     }

@@ -1410,7 +1410,7 @@ impl ChatView {
                     fill: stage.fill().max(0.04),
                     live: true,
                     verb: "no reply",
-                    detail: format!("{}, {}", self.endpoint_label, clock(quiet)),
+                    detail: format!("{}, {}", self.shown_model(), clock(quiet)),
                 };
             }
             let mood = match running_kind.map(Kind::stage).unwrap_or(stage) {

@@ -1627,6 +1627,22 @@ impl Config {
             .collect()
     }
 
+    /// The model a reply can be asked of again: a chat endpoint other
+    /// than the selected one, first of all one kept out of the
+    /// fallbacks (`fallback = false`), a model held back for this.
+    pub fn retry_endpoint(&self) -> Option<gertie_providers::Endpoint> {
+        let selected = self.selected_endpoint()?.name;
+        let others = || {
+            self.endpoints
+                .iter()
+                .filter(|endpoint| !endpoint.is_image_output() && endpoint.name != selected)
+        };
+        others()
+            .find(|endpoint| endpoint.fallback == Some(false))
+            .or_else(|| others().next())
+            .map(|endpoint| endpoint.resolve())
+    }
+
     /// The endpoint `generate_image` talks to: the first image-output
     /// endpoint with a key resolved, else the first image-output one
     /// (its missing key is then the tool's own clear error). None when
@@ -1907,6 +1923,22 @@ mod tests {
         assert_eq!(
             chain(format!("default_endpoint = \"asked\"\n\n{body}")),
             ["asked", "main", "spare"]
+        );
+        // A reply is asked again of the one held back, else of another
+        // chat model, else of none.
+        let retry = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let config = Config::load_from(&path).unwrap();
+            config.retry_endpoint().map(|endpoint| endpoint.name)
+        };
+        assert_eq!(retry(body).as_deref(), Some("asked"));
+        assert_eq!(
+            retry(&body.replace("fallback = false\n", "output = \"image\"\n")).as_deref(),
+            Some("spare")
+        );
+        assert_eq!(
+            retry("[[endpoints]]\nname = \"main\"\nbase_url = \"http://x\"\nmodel = \"m\"\n"),
+            None
         );
     }
 

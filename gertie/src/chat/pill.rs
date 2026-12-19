@@ -30,7 +30,7 @@ fn split_model_label(label: &str) -> (Option<&str>, &str) {
 /// router puts in front ("deepseek/deepseek-v4.1-flash"). The card keeps
 /// the full id. A label with no provider is a note, not a model, and
 /// stays whole.
-fn model_name(label: &str) -> &str {
+pub(super) fn model_name(label: &str) -> &str {
     match split_model_label(label) {
         (Some(_), model) => match model.rsplit_once('/') {
             Some((_, name)) if !name.is_empty() => name,
@@ -101,8 +101,8 @@ impl ChatView {
     /// Click opens the mode menu; full access reads in red.
     pub(super) fn render_pill_posture(&self, cx: &Context<Self>) -> AnyElement {
         let pal = ink::palette(cx);
-        let full = self.mode == PermissionMode::FullAccess;
-        let tip = mode_tooltip(self.mode);
+        let full = self.shown_mode() == PermissionMode::FullAccess;
+        let tip = mode_tooltip(self.shown_mode());
         let color = if full { pal.danger } else { pal.text_muted };
         h_flex()
             .id("mode-chip")
@@ -127,7 +127,7 @@ impl ChatView {
             })
             .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx)))
             .child(div().size(px(6.)).rounded_full().bg(color))
-            .child(posture_words(self.mode))
+            .child(posture_words(self.shown_mode()))
             .test_support()
             .children(self.mode_menu.then(|| self.render_mode_menu(cx)))
             .into_any_element()
@@ -179,14 +179,14 @@ impl ChatView {
                     .max_w(px(180.))
                     .truncate()
                     .whitespace_nowrap()
-                    .child(model_name(&self.endpoint_label).to_string()),
+                    .child(model_name(self.shown_model()).to_string()),
             )
             .into_any_element()
     }
 
     /// The model button's words, for tests.
     pub fn model_words_for_test(&self) -> String {
-        let name = model_name(&self.endpoint_label);
+        let name = model_name(self.shown_model());
         match self.room_left() {
             Some(left) => format!("{left}% left · {name}"),
             None => name.to_string(),
@@ -225,7 +225,7 @@ impl ChatView {
             return None;
         }
         let pal = ink::palette(cx);
-        let (provider, name) = split_model_label(&self.endpoint_label);
+        let (provider, name) = split_model_label(self.shown_model());
         let small = |text: String| {
             div()
                 .font_family(ink::SANS)

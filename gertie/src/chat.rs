@@ -10,6 +10,7 @@ pub(crate) mod media;
 pub mod memory_panel;
 pub mod panes;
 pub mod pill;
+mod retry;
 pub mod sent_view;
 pub mod shape;
 pub mod sidebar;
@@ -462,6 +463,10 @@ pub struct ChatView {
     snapshots: Option<Arc<SnapshotStore>>,
     tools: ToolRegistry,
     endpoint_label: String,
+    /// The other model a reply can be asked of again, when there is one.
+    retry_endpoint: Option<gertie_providers::Endpoint>,
+    /// The latest request, when it was asked again of that model.
+    retry: Option<retry::Retry>,
     /// Per-turn request framing (identity, policy, skill index). Not
     /// part of history: the DB stays canonical.
     system_prompt: Option<String>,
@@ -1483,6 +1488,8 @@ impl ChatView {
             stale_calls: std::collections::HashSet::new(),
             recall: None,
             pending_rewind: None,
+            retry_endpoint: None,
+            retry: None,
             live_elsewhere,
             switch,
             branch_naming,
@@ -1637,6 +1644,11 @@ impl ChatView {
     pub fn switch_workspace_for_test(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
         let switched = (self.switch)(root, &self.scopes()).expect("test switch should succeed");
         self.apply_switch(switched, cx)
+    }
+
+    /// The composer's focus, for tests.
+    pub fn composer_focus_for_test(&self, cx: &App) -> gpui_kit::FocusHandle {
+        self.input.read(cx).focus_handle(cx)
     }
 
     /// The composer's current text, for tests.
@@ -2292,6 +2304,7 @@ impl ChatView {
         // A rewind confirm names turns of THIS transcript, switching
         // sessions invalidates the question.
         self.pending_rewind = None;
+        self.retry = None;
         self.recall = None;
         self.streaming = false;
         self.writing.clear();
@@ -2546,7 +2559,7 @@ impl ChatView {
     fn pick_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
         self.mode_menu = false;
         if mode == PermissionMode::FullAccess {
-            if self.mode != PermissionMode::FullAccess {
+            if self.shown_mode() != PermissionMode::FullAccess {
                 self.full_access_confirm(cx);
             }
             return;
@@ -2558,7 +2571,7 @@ impl ChatView {
     /// that removes every guardrail. A confirm card states exactly
     /// what it removes; approve applies (next turn), deny dismisses.
     pub fn full_access_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.mode == PermissionMode::FullAccess {
+        if self.shown_mode() == PermissionMode::FullAccess {
             return;
         }
         let call = gertie_core::ToolCall {
@@ -2585,6 +2598,10 @@ impl ChatView {
 
     fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
         self.mode = mode;
+        // Chosen by hand, it holds for a retry too.
+        if let Some(retry) = &mut self.retry {
+            retry.asks = false;
+        }
         self.mode_menu = false;
         // At once: the running turn and its workers read this before
         // their next call.
@@ -2659,8 +2676,7 @@ impl ChatView {
         }
         self.live.set(gertie_core::LiveState {
             provider: self
-                .provider
-                .clone()
+                .turn_provider()
                 .map(|provider| provider as Arc<dyn gertie_core::Provider>),
             tools: self.tools.clone(),
             sandbox_bash: self.sandbox_bash,
@@ -2727,6 +2743,7 @@ impl ChatView {
         self.session_id = None;
         self.pending_project = None;
         self.session_scope.set(None);
+        self.retry = None;
         // A fresh chat starts at the configured posture again.
         self.mode = self.default_mode;
         self.usage = (0, 0, 0);
@@ -3551,7 +3568,7 @@ impl ChatView {
     /// what it is: the chip's menu, not a panel.
     fn render_mode_menu(&self, cx: &Context<Self>) -> AnyElement {
         let pal = crate::ink::palette(cx);
-        let rows = mode_menu_rows(self.mode)
+        let rows = mode_menu_rows(self.shown_mode())
             .into_iter()
             .map(|(mode, meaning, current)| {
                 div()
@@ -7074,6 +7091,7 @@ impl ChatView {
     /// send (a running turn keeps the provider it started with).
     pub fn apply_provider(&mut self, update: Reloaded, cx: &mut Context<Self>) {
         self.provider = update.provider;
+        self.retry_endpoint = update.config.retry_endpoint();
         self.publish_live();
         self.endpoint_label = update.model_label;
         self.refresh_window(cx);

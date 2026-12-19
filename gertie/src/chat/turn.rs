@@ -17,7 +17,12 @@ impl ChatView {
         user_attachments: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(provider) = self.provider.clone() else {
+        // A new message goes back to the chat's own model; a resume
+        // carries on with whichever was answering.
+        if user_text.is_some() {
+            self.retry = None;
+        }
+        let Some(provider) = self.turn_provider() else {
             self.turns.push(Turn::Message {
                 role: Role::Assistant,
                 text: NO_ENDPOINT_NOTICE.into(),
@@ -42,7 +47,8 @@ impl ChatView {
         let turn_token = self.broker.next_turn_token();
         // The mode and settings as they are now: the turn reads both
         // live, so the chip and a settings save reach it mid-turn.
-        self.mode_scope.set(self.mode);
+        let mode = self.turn_mode();
+        self.mode_scope.set(mode);
         self.turn_root = Some(self.workspace_root.clone());
         self.publish_live();
         // Steering: the channel lives exactly as long as the turn,
@@ -67,7 +73,7 @@ impl ChatView {
             context_window,
             steer: Some(steer_rx),
             permission_broker: Some(self.broker.clone()),
-            permission_mode: self.mode,
+            permission_mode: mode,
             sandbox_bash: self.sandbox_bash,
             mode_live: Some(self.mode_scope.clone()),
             live: Some(self.live.clone()),

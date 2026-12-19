@@ -349,6 +349,14 @@ impl ChatView {
         } else {
             inner.into_any_element()
         };
+        let inner = match self.render_retry(index, cx) {
+            Some(link) => v_flex()
+                .w_full()
+                .child(inner)
+                .child(link)
+                .into_any_element(),
+            None => inner,
+        };
         // Turn rhythm: the boundary between turns must read stronger
         // than the paragraph gaps inside a turn, or the transcript
         // reads as one continuous column (the screenshot showed the
