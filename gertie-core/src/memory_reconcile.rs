@@ -525,7 +525,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            check_shape("Martin rejected my drafts as flat and said the work was on VOICE.md"),
+            check_shape("The user rejected my drafts as flat and said the work was on VOICE.md"),
             Some(Shape::Narration(_))
         ));
     }
