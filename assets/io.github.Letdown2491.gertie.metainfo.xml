@@ -25,6 +25,12 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.5.1" date="2026-12-19">
+      <description>
+        <p>A first run now leaves a voice file beside your config, a starting point for how the writing skill should sound when it drafts your docs, READMEs and commit messages. Edit it to match your own writing, or delete it; either way it is never written back over.</p>
+        <p>The deb and rpm name the project's GitHub account as maintainer instead of a personal address.</p>
+      </description>
+    </release>
     <release version="2.5.0" date="2026-12-19">
       <description>
         <p>Give Gertie an image model and the agent can draw pictures, save them into your project and show them in the chat.</p>

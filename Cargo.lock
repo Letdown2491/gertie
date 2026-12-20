@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "gertie"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "gertie-core"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "gertie-providers"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "bytes",
  "futures-core",
@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "gertie-tools"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "base64 0.22.1",
  "futures-core",
