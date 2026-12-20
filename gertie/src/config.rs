@@ -1742,13 +1742,42 @@ impl Config {
     /// exist, write a starter and return the message to surface in
     /// the status line. The starter names nothing, no endpoint,
     /// provider, model, or key is built in; the comments point at the
-    /// in-app settings and a generic shape. Never called for an
-    /// explicit `--config` path, an override pointing at nothing
-    /// means the user knows what they're doing.
+    /// in-app settings and a generic shape. A starter voice sample
+    /// (`voice.md`) lands beside it on the same first run. Never
+    /// called for an explicit `--config` path, an override pointing
+    /// at nothing means the user knows what they're doing.
     pub fn ensure_skeleton(path: &std::path::Path) -> Option<String> {
         if path.exists() {
             return None;
         }
+        // The starter voice: written once beside a first-run config,
+        // the user's to edit or delete, never re-seeded. It gives the
+        // writing skill a sample to match from the first kept
+        // document. The always-on chat rules live in the system prompt
+        // (bootstrap's VOICE_SECTION), so this file stays about voice,
+        // not about chat behavior.
+        const STARTER_VOICE: &str = r#"# Voice
+
+How you like to be written to. The writing skill reads this file before it
+drafts or edits anything you keep, and matches its sentence length, word choice,
+punctuation, and how much doubt it admits. Edit it to sound like you; it is a
+starting point, not a rule.
+
+- No em dashes. Not in prose, not in lists, not in commit messages. A period,
+  comma, colon, or parentheses does the same job.
+- Go easy on colons. They are for lists and labels, not for joining two halves
+  of a sentence. A colon-heavy draft reads like a spec, so prefer a period or a
+  comma.
+- Write like a person. Vary sentence length and let a short sentence sit next to
+  a long one. Say the thing plainly and skip the filler.
+- Vary the shape of consecutive paragraphs, not only sentence length. Paragraphs
+  that open the same way in a row ("First... Then... Third...") read like a
+  machine filling a template. Let the rhythm break between them.
+- Reach for one concrete detail where an abstract claim would do. "We use tabs
+  here" lands; "it remembers your preferences" does not.
+- Avoid the stock AI vocabulary: delve, leverage, seamless, robust, testament,
+  ever-evolving, and the rest. A plain word does the same job.
+"#;
         let skeleton = r#"# Gertie's config. Nothing here is pre-configured: endpoints, models,
 # and keys are all yours to name. The easiest path is in the app,
 # type /settings in the composer (the settings panel owns endpoints
@@ -1771,6 +1800,15 @@ impl Config {
                 "could not create starter config: {error}, config dir {}",
                 parent.display()
             ));
+        }
+        // Seed the starter voice beside the config on the same first
+        // run. Never re-seeded: a user who edits or deletes it keeps
+        // that decision. A failure here is not worth failing the run
+        // over, the config is what matters.
+        if let Some(voice) = path.parent().map(|parent| parent.join("voice.md"))
+            && !voice.exists()
+        {
+            let _ = std::fs::write(&voice, STARTER_VOICE);
         }
         match write_private(path, skeleton) {
             Ok(()) => Some(format!(
@@ -2742,11 +2780,30 @@ default_mode = "full_access"
             "skeleton carries no provider or model"
         );
 
-        // Second run: silence, the user's edits are untouchable.
+        // The starter voice rides along on the same first run, and
+        // obeys its own rules (no em dashes, no personal voice).
+        let voice = dir.path().join("voice.md");
+        assert!(voice.exists(), "starter voice seeded beside the config");
+        let voice_first = std::fs::read_to_string(&voice).unwrap();
+        assert!(voice_first.contains("# Voice"));
+        assert!(
+            !voice_first.contains('\u{2014}'),
+            "no em dashes in the starter voice"
+        );
+        assert!(!voice_first.contains("Geek"), "no personal voice shipped");
+
+        // Second run: silence, the user's edits are untouchable, and a
+        // user's voice is left as they wrote it.
         std::fs::write(&path, "[[endpoints]]\nname = \"mine\"").unwrap();
+        std::fs::write(&voice, "mine").unwrap();
         assert!(Config::ensure_skeleton(&path).is_none());
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("mine"), "skeleton must not overwrite");
+        assert_eq!(
+            std::fs::read_to_string(&voice).unwrap(),
+            "mine",
+            "the starter voice must not overwrite a user's edit"
+        );
     }
 
     #[test]

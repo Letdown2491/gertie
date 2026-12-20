@@ -128,6 +128,11 @@ repo. A skill is a name, a description of when to use it, and instructions. The
 `writing` skill shapes kept prose; `council` runs multi-model review. Write your own
 for your team's conventions.
 
+The writing skill matches a voice sample: a `voice.md` beside your config, seeded on
+first run and yours to edit, or `.gertie/voice.md` to give one project its own. It
+sets the sentence length, word choice and punctuation the agent uses for anything you
+keep. With neither file, it falls back to the writing skill's own rules.
+
 ## Memory
 
 The agent remembers across sessions, and you control every entry. Facts it proposes arrive as a seal in the words, after a few turns while you work or when you settle the session; keep, edit, or let them go. Links between memories you already have apply on their own, on a seal whose **let it go** undoes them. Once a week, in a quiet moment, the model looks over memories that overlap, are flagged or have never been used and suggests merges and retirements on one seal; it writes what it did to `dreams/` beside your memories. Entries cite the files they

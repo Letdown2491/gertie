@@ -61,6 +61,7 @@ fronts, nothing shared over the network.
   The composer holds the permission level, the room left to think and the model; it stays one slim line until your
   prompt wraps, then gives the text the full width.
 - **Memory that looks after itself**: Gertie keeps the facts worth keeping as plain markdown in your repo, each traced to the session it came from and the files that support it. It suggests new ones between turns, links related ones on its own (each link can be undone), and once a week looks over overlapping, outdated and unused entries and suggests what to merge or retire. You keep or let go every suggestion. `gertie doctor` shows the store's health.
+- **A voice you set once**: a `voice.md` beside your config (seeded on first run, yours to edit) tells the writing skill how you like to be written to, so the docs, READMEs and commit messages it drafts come out sounding like you, not the model. A project overrides it with `.gertie/voice.md`. Point it at a sample of your own writing and it matches your sentences, not a house style.
 - **Any endpoint**: speaks the OpenAI-compatible wire (ppq.ai, OpenRouter, Ollama,
   vLLM, Gemini's compat endpoint) plus a native Anthropic adapter. Fallback chains: when
   an endpoint dies before producing content, the next one takes over invisibly. Each endpoint can set how long its model thinks (`reasoning_effort`), and a rate-limited request waits as the server asks and tries again instead of failing the turn.
