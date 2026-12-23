@@ -786,6 +786,9 @@ impl AgentTool {
         Box::pin(async move {
             let args: DispatchArgs = serde_json::from_str(arguments)
                 .map_err(|error| format!("bad dispatch arguments: {error}"))?;
+            // Only the harness sends the brief itself: a critique, which
+            // the user waits for at the end of a turn.
+            let critique = args.brief.is_some();
             let brief = match args.brief {
                 Some(brief) => brief,
                 None if args.brief_path.is_empty() => {
@@ -849,8 +852,12 @@ impl AgentTool {
                     .collect(),
                 // The worker's budget is its own safety valve, the
                 // same defaults as the leader's.
-                max_tool_rounds: Some(crate::DEFAULT_MAX_TOOL_ROUNDS),
-                grace_rounds: None,
+                max_tool_rounds: Some(if critique {
+                    crate::design::CRITIQUE_ROUNDS
+                } else {
+                    crate::DEFAULT_MAX_TOOL_ROUNDS
+                }),
+                grace_rounds: critique.then_some(crate::design::CRITIQUE_GRACE),
                 max_tokens: None,
                 // Depth one is structural: a worker has no agent tools
                 // (its registry stripped them), so nothing ever writes
@@ -942,7 +949,8 @@ impl AgentTool {
                         break;
                     }
                     // A worker whose reply was cut off has no finished
-                    // report to hand back: the leader hears why.
+                    // report to hand back: the leader hears why. The loop
+                    // has asked again by now, if it was the output limit.
                     LoopEvent::CutOff { reason } => {
                         failure = Some(reason.describe());
                         break;
@@ -1263,6 +1271,129 @@ mod tests {
         assert!(
             progress.get("w1").is_none(),
             "the worker's own call id never leaks through"
+        );
+    }
+
+    /// Replies scripted by request number.
+    struct ByNumber {
+        seen: std::sync::Mutex<Vec<crate::Request>>,
+        reply: fn(usize) -> Vec<crate::Event>,
+    }
+
+    impl crate::Provider for ByNumber {
+        fn stream(&self, request: crate::Request) -> BoxStream<'static, crate::Event> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(request);
+            Box::pin(futures_util::stream::iter((self.reply)(seen.len())))
+        }
+    }
+
+    /// Runs one harness brief against a script: the result, and every
+    /// request the worker made.
+    fn scripted(reply: fn(usize) -> Vec<crate::Event>) -> (ToolResult, Vec<crate::Request>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ByNumber {
+            seen: Default::default(),
+            reply,
+        });
+        let tool = AgentTool::new(
+            AgentType {
+                name: "design".into(),
+                description: "looks".into(),
+                system_prompt: "look hard".into(),
+                tools: None,
+            },
+            provider.clone(),
+            &worker_registry(&Arc::new(Default::default()), None),
+            None,
+            Arc::new(PermissionBroker::new()),
+            None,
+            tmp.path().to_path_buf(),
+            None,
+            crate::SessionScope::new(),
+            ModeScope::new(),
+            false,
+        );
+        let result = crate::testing::block_on(
+            tool.run(r#"{"brief": "Look.", "pictures": ["data:image/png;base64,AA"]}"#),
+        );
+        let seen = std::mem::take(&mut *provider.seen.lock().unwrap());
+        (result, seen)
+    }
+
+    fn look(n: usize) -> Vec<crate::Event> {
+        vec![
+            crate::Event::ToolCall {
+                id: format!("c{n}"),
+                name: "look".into(),
+                arguments: format!(r#"{{"at": {n}}}"#),
+            },
+            crate::Event::Done,
+        ]
+    }
+
+    fn out_of_room() -> Vec<crate::Event> {
+        vec![
+            crate::Event::CutOff {
+                reason: crate::CutOff::OutputLimit,
+            },
+            crate::Event::Done,
+        ]
+    }
+
+    /// 2.6.0: a critic thought through its whole output limit after 25
+    /// rounds of work, and all of it was thrown away.
+    #[test]
+    fn a_worker_out_of_room_is_asked_for_its_report_once() {
+        let (result, seen) = scripted(|n| match n {
+            1 => look(n),
+            2 => out_of_room(),
+            _ => vec![
+                crate::Event::Token {
+                    delta: "STATUS: done".into(),
+                },
+                crate::Event::Done,
+            ],
+        });
+        assert_eq!(result.as_deref(), Ok("STATUS: done"));
+        assert_eq!(seen.len(), 3);
+        let last = &seen[2].messages;
+        assert!(
+            last.iter().any(|message| !message.attachments.is_empty()),
+            "the pictures are still there"
+        );
+        let asked = last.last().unwrap().content.as_deref().unwrap();
+        assert!(asked.contains("Write your report now"), "{asked}");
+
+        let (result, seen) = scripted(|_| out_of_room());
+        assert!(result.unwrap_err().contains("output limit"));
+        assert_eq!(seen.len(), 2, "once, not forever");
+    }
+
+    /// The same in its last wrap-up round: there is still room to ask.
+    #[test]
+    fn a_worker_out_of_room_at_the_very_end_is_still_asked() {
+        const LAST: usize = crate::design::CRITIQUE_ROUNDS + crate::design::CRITIQUE_GRACE;
+        let (result, _) = scripted(|n| match n {
+            LAST => out_of_room(),
+            n if n < LAST => look(n),
+            _ => vec![
+                crate::Event::Token {
+                    delta: "STATUS: done".into(),
+                },
+                crate::Event::Done,
+            ],
+        });
+        assert_eq!(result.as_deref(), Ok("STATUS: done"));
+    }
+
+    #[test]
+    fn a_critique_wraps_up_early() {
+        let (result, seen) = scripted(look);
+        assert!(result.is_err());
+        assert_eq!(
+            seen.len(),
+            crate::design::CRITIQUE_ROUNDS + crate::design::CRITIQUE_GRACE
         );
     }
 

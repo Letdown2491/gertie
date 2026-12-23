@@ -699,6 +699,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         let mut failures = crate::failures::Guard::default();
         let mut progress = crate::progress::Progress::default();
         let mut spent = 0u64;
+        // A worker cut off by its output limit was asked for its report.
+        let mut report_asked = false;
         // The repo map (#41): the session's first turn renders it from
         // what the session holds so far (the user's words, files already
         // touched, files live memory cites); later turns reuse the
@@ -1140,6 +1142,19 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         }
                         text.push_str(&reason.note());
                         history.lock().await.push(WireMessage::assistant(text));
+                        // A worker's run is worth its report: one that spent a
+                        // whole reply thinking is asked for it once more, with
+                        // everything it read still there.
+                        if reason == crate::CutOff::OutputLimit
+                            && prompt_source == crate::PromptSource::Worker
+                            && !report_asked
+                        {
+                            report_asked = true;
+                            max_tool_rounds = round + REPORT_ROUNDS;
+                            grace_rounds = grace_rounds.min(1);
+                            history.lock().await.push(WireMessage::user(REPORT_NOW));
+                            continue;
+                        }
                         yield LoopEvent::CutOff { reason };
                         return;
                     }
@@ -2110,6 +2125,13 @@ const KEPT_REQUEST: usize = 16_000;
 const ORIGINAL_REQUEST: &str = "[user, the original request]";
 const DIGEST_HEAD: &str = "### Earlier history, selected from the record, not summarized";
 const DIGEST_FOOT: &str = "\n\nContext was compacted to fit the window.";
+/// What a worker hears after a reply that ran into its output limit.
+const REPORT_NOW: &str = "[gertie: your last reply hit the model's output limit before you \
+     finished it, so none of it arrived. Write your report now, in the format you were given, \
+     from what you already have. Keep your thinking short, make no more tool calls, and say in \
+     one line what you didn't get to.]";
+/// The rounds it has left for that: enough for an edit's project check.
+const REPORT_ROUNDS: usize = 3;
 const BUDGET_NUDGE: &str = "You have reached the tool-round budget for this turn.";
 
 /// Tokens held back for instructions, tools, and the work that follows

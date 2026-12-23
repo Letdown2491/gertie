@@ -72,6 +72,11 @@ pub(crate) struct Picture {
     pub data: String,
 }
 
+/// The rounds a critique the harness asked for gets, and how many more
+/// to write it up: the user is waiting for the turn to end.
+pub(crate) const CRITIQUE_ROUNDS: usize = 12;
+pub(crate) const CRITIQUE_GRACE: usize = 3;
+
 /// The most of the chat's pictures one critique gets, the newest.
 const MAX_PICTURES: usize = 6;
 
@@ -380,7 +385,8 @@ pub(crate) fn critique_brief(
          Then read the changed files for the states the pictures don't show (loading, empty, \
          error, disabled). Your P1 findings go straight back to the builder, so keep P1 for what \
          blocks a task or hides a required action, and give each a fix they can apply as \
-         written.",
+         written. The user is waiting: read what the change touches, a few files at a time, and \
+         report within {CRITIQUE_ROUNDS} replies.",
         looks.join("\n")
     ))
 }
@@ -424,7 +430,15 @@ impl CritiqueOutcome {
     /// the step itself.
     pub fn notice(&self) -> Option<String> {
         if let Some(error) = &self.failed {
-            return Some(format!("The design critique didn't finish: {error}"));
+            let advice = if error.contains(&crate::CutOff::OutputLimit.describe()) {
+                " It was asked again for a short report and ran out again. Another model may do \
+                 better: pick one in Settings, Design."
+            } else {
+                ""
+            };
+            return Some(format!(
+                "The design critique didn't finish: {error}{advice}"
+            ));
         }
         if self.reported.is_empty() {
             return None;
@@ -690,7 +704,14 @@ mod tests {
 
         let (_, outcome) = settle_critique("error: worker failed: no key", usage, 1);
         assert_eq!(outcome.failed.as_deref(), Some("worker failed: no key"));
-        assert!(outcome.notice().unwrap().contains("no key"));
+        let notice = outcome.notice().unwrap();
+        assert!(notice.contains("no key") && !notice.contains("Another model"));
+        let error = format!(
+            "error: worker failed: {}",
+            crate::CutOff::OutputLimit.describe()
+        );
+        let (_, outcome) = settle_critique(&error, usage, 1);
+        assert!(outcome.notice().unwrap().contains("Another model"));
         assert_eq!(outcome.blocking, 0);
     }
 
