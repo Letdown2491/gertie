@@ -426,7 +426,7 @@ fn capture_url(url: &str, folder: Option<&Path>, args: &ShotArgs, base: &Path) -
     // workspace: its screenshot goes to the model.
     if let Some(folder) = folder {
         browser.gate = folder.canonicalize().ok();
-        browser.web = Web::Open;
+        browser.web = true;
     }
     let tiles = browser.render(url, width, height, scheme, args)?;
     browser.close();
@@ -530,9 +530,16 @@ pub fn rendered_online(path: &Path) -> bool {
         .is_some_and(|stem| stem.starts_with("mockup-") && stem.ends_with(ONLINE_SUFFIX))
 }
 
-/// Whether there is a browser to render pages with.
+/// Whether there is a browser to render pages with. A yes is kept:
+/// asking costs up to four `flatpak info` runs, at every settings change
+/// and folder switch. A no is asked again, since one may be installed.
 pub fn can_render_pages() -> bool {
-    browser().is_some()
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FOUND: AtomicBool = AtomicBool::new(false);
+    if !FOUND.load(Ordering::Relaxed) {
+        FOUND.store(browser().is_some(), Ordering::Relaxed);
+    }
+    FOUND.load(Ordering::Relaxed)
 }
 
 /// Renders a workspace HTML file the way the chat shows a mockup: at
@@ -558,18 +565,14 @@ pub fn render_mockup(
         command.insert(2, format!("--filesystem={}:ro", folder.display()));
     }
     let dir = shots_dir()?;
+    let proxy = crate::page_proxy::PageProxy::start(reach)
+        .map_err(|error| format!("can't start the mockup's proxy ({error})"))?;
+    command.extend(proxy.browser_flags());
     let mut browser = Browser::start(&command)?;
     browser.gate = root.canonicalize().ok();
-    let suffix = match reach {
-        Reach::Offline => "",
-        Reach::Online { allow_private } => {
-            browser.web = Web::Checked {
-                allow_private,
-                hosts: Default::default(),
-            };
-            ONLINE_SUFFIX
-        }
-    };
+    // The gate lets the web through; the proxy says which of it.
+    browser.web = reach != Reach::Offline;
+    let suffix = if browser.web { ONLINE_SUFFIX } else { "" };
     let mut saved = Vec::new();
     for (view, viewport) in MOCKUP_VIEWS {
         let png = browser.render_whole(&url, viewport, viewport.height * 2)?;
@@ -598,45 +601,6 @@ pub fn mockup_renders(key: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What the gate does with a request for the web.
-enum Web {
-    Closed,
-    /// A workspace page's screenshot: the call was approved, or the
-    /// mode covers it.
-    Open,
-    /// An online mockup: public addresses, unless private ones are
-    /// allowed. Each host's answer is kept for the render.
-    Checked {
-        allow_private: bool,
-        hosts: std::collections::HashMap<String, bool>,
-    },
-}
-
-impl Web {
-    fn allows(&mut self, url: &str) -> bool {
-        match self {
-            Self::Closed => false,
-            Self::Open => true,
-            Self::Checked {
-                allow_private,
-                hosts,
-            } => {
-                let Ok(url) = reqwest::Url::parse(url) else {
-                    return false;
-                };
-                if !matches!(url.scheme(), "http" | "https") {
-                    // Inline content (`data:`, `blob:`): nothing leaves.
-                    return matches!(url.scheme(), "data" | "blob" | "about");
-                }
-                let host = url.host_str().unwrap_or_default().to_string();
-                *hosts.entry(host).or_insert_with(|| {
-                    crate::web::WebFetch::check_target(&url, *allow_private).is_ok()
-                })
-            }
-        }
-    }
-}
-
 /// What a render produced: one PNG, or the tiles of a full page.
 struct Tiles {
     pages: Vec<Vec<u8>>,
@@ -660,8 +624,9 @@ struct Browser {
     /// An offline page's workspace: every request the page makes is
     /// paused, and only files under this folder go on (none, unset).
     gate: Option<PathBuf>,
-    /// What the gate does with web requests.
-    web: Web,
+    /// Whether the gate lets web requests through (a workspace page's
+    /// screenshot, a mockup rendered online).
+    web: bool,
 }
 
 impl Browser {
@@ -773,7 +738,7 @@ impl Browser {
             watchdog: Some(stop),
             profile,
             gate: None,
-            web: Web::Closed,
+            web: false,
         })
     }
 
@@ -792,10 +757,7 @@ impl Browser {
                     .gate
                     .as_deref()
                     .is_some_and(|folder| file_under(url, folder)),
-                None => {
-                    let url = url.to_string();
-                    self.web.allows(&url)
-                }
+                None => self.web,
             };
             let (method, extra) = if allowed {
                 ("Fetch.continueRequest", serde_json::json!({}))
@@ -1041,7 +1003,7 @@ impl Browser {
         }
         if mockup {
             let mut blocked = vec!["ws://*", "wss://*", "ftp://*"];
-            if matches!(self.web, Web::Closed) {
+            if !self.web {
                 blocked.extend(["http://*", "https://*"]);
             }
             self.call("Network.enable", serde_json::json!({}), Some(session))?;
@@ -1547,29 +1509,69 @@ mod tests {
         assert!(pixels.iter().all(|(_, page)| *page == [255, 255, 255]));
     }
 
+    /// Live (2.6.0 audit): the ways out of a page that aren't the page's
+    /// own requests. A preconnect, a worker's socket and UDP all got past
+    /// the DevTools gate before the proxy.
     #[test]
-    fn an_online_mockup_reaches_the_web_and_not_this_network() {
-        let gate = |allow_private| Web::Checked {
-            allow_private,
-            hosts: Default::default(),
-        };
-        // Addresses, not names: the test needs no resolver.
-        assert!(gate(false).allows("https://1.1.1.1/app.js"));
-        assert!(gate(false).allows("data:text/css,a{}"));
-        for private in [
-            "http://127.0.0.1:8080/",
-            "http://localhost/",
-            "http://192.168.1.1/",
-            "http://169.254.169.254/latest/meta-data",
-            "http://[::1]/",
-            "ws://1.1.1.1/",
-            "chrome://settings",
-            "not a url",
+    #[ignore]
+    fn live_mockup_has_no_side_doors() {
+        let home = std::env::var("HOME").unwrap();
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        web.set_nonblocking(true).unwrap();
+        let port = web.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let datagrams = udp.local_addr().unwrap().port();
+        let workspace = tempfile::tempdir_in(&home).unwrap();
+        std::fs::write(
+            workspace.path().join("mock.html"),
+            format!(
+                r#"<link rel=preconnect href="http://127.0.0.1:{port}">
+<iframe src="http://localhost:{port}/frame"></iframe>
+<script>
+const attempt = (door) => {{ try {{ door() }} catch (e) {{}} }};
+const at = "http://127.0.0.1:{port}";
+const code = `fetch("${{at}}/worker", {{mode: "no-cors"}});
+new WebSocket("ws://127.0.0.1:{port}/worker-socket");`;
+attempt(() => new Worker(URL.createObjectURL(new Blob([code]))));
+attempt(() => new SharedWorker(URL.createObjectURL(new Blob([code]))));
+attempt(() => navigator.sendBeacon(at + "/beacon", "x"));
+attempt(() => window.open(at + "/popup"));
+attempt(() => new WebTransport("https://127.0.0.1:{datagrams}/"));
+attempt(() => {{
+  const peer = new RTCPeerConnection({{iceServers: [{{urls: "stun:127.0.0.1:{datagrams}"}}]}});
+  peer.createDataChannel("x");
+  peer.createOffer().then((offer) => peer.setLocalDescription(offer));
+}});
+// Holds the load, so each has time to try.
+const until = Date.now() + 1500;
+while (Date.now() < until) {{}}
+</script><p>hi"#
+            ),
+        )
+        .unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        for reach in [
+            Reach::Offline,
+            Reach::Online {
+                allow_private: false,
+            },
         ] {
-            assert!(!gate(false).allows(private), "{private}");
+            let key = format!("test-doors-{}", std::process::id());
+            let renders = render_mockup(&root, &root.join("mock.html"), &key, reach).unwrap();
+            for render in renders {
+                let _ = std::fs::remove_file(render);
+            }
+            assert!(web.accept().is_err(), "{reach:?}: a connection got out");
+            assert!(
+                udp.recv(&mut [0; 64]).is_err(),
+                "{reach:?}: a datagram got out"
+            );
         }
-        assert!(gate(true).allows("http://127.0.0.1:8080/"));
-        assert!(!Web::Closed.allows("https://1.1.1.1/"));
+    }
+
+    #[test]
+    fn a_render_says_whether_it_could_use_the_web() {
         assert!(rendered_online(Path::new(
             "/c/mockup-s1-m2-desktop-online.png"
         )));

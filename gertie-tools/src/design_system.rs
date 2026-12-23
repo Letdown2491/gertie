@@ -9,9 +9,13 @@ use std::path::Path;
 /// Files the walk considers before it stops.
 const MAX_FILES: usize = 20_000;
 
-/// Candidates opened. A design system is a handful of files; past this
-/// the names are coincidence.
+/// Token candidates opened. A design system is a handful of files; past
+/// this the names are coincidence.
 const MAX_READS: usize = 60;
+
+/// Manifests opened, counted apart: a monorepo's many `package.json`
+/// files must not use up the look for its tokens.
+const MAX_MANIFESTS: usize = 40;
 
 /// The most of a candidate that is read: past this it is generated.
 const MAX_BYTES: u64 = 256 * 1024;
@@ -67,7 +71,7 @@ pub fn describe(root: &Path) -> Option<String> {
             components.push(name);
         }
     };
-    let mut reads = 0;
+    let (mut reads, mut manifests) = (0, 0);
     for entry in crate::walk::files(root, false).take(MAX_FILES) {
         let Some(relative) = crate::walk::relative(root, entry.path()) else {
             continue;
@@ -80,13 +84,19 @@ pub fn describe(root: &Path) -> Option<String> {
         let Some(kind) = Candidate::of(name) else {
             continue;
         };
-        if reads == MAX_READS || entry.metadata().map_or(true, |meta| meta.len() > MAX_BYTES) {
+        let (opened, most) = match kind {
+            Candidate::Stylesheet | Candidate::Theme => (&mut reads, MAX_READS),
+            Candidate::Shadcn | Candidate::Npm | Candidate::Cargo => {
+                (&mut manifests, MAX_MANIFESTS)
+            }
+        };
+        if *opened == most || entry.metadata().map_or(true, |meta| meta.len() > MAX_BYTES) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else {
             continue;
         };
-        reads += 1;
+        *opened += 1;
         match kind {
             Candidate::Stylesheet => {
                 let defined = custom_properties(&text);
@@ -327,6 +337,19 @@ mod tests {
             describe(root).unwrap(),
             "tokens: ui/theme.rs; components: egui"
         );
+    }
+
+    /// 2.6.0 audit: a monorepo's manifests, read first, once left no
+    /// reads for its stylesheet.
+    #[test]
+    fn many_manifests_do_not_hide_the_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..MAX_READS + 5 {
+            let path = format!("packages/p{index}/package.json");
+            write(dir.path(), &path, "{}");
+        }
+        write(dir.path(), "web/app.css", "@theme { --a: 1 }");
+        assert_eq!(describe(dir.path()).as_deref(), Some("tokens: web/app.css"));
     }
 
     #[test]

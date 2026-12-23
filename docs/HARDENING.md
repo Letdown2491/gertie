@@ -291,6 +291,19 @@ A read-through of everything since 2.4.0 (15 commits, about 2,700 lines), focuse
 
 Known limits: if gertie is killed, or `gertie run` is stopped with Ctrl-C, background jobs keep running. `cargo audit` reports no vulnerabilities; the 18 warnings are unchanged from 2.4.0.
 
+## Code audit for 2.6.0 (2026-12-22)
+
+A read-through of everything since 2.5.0 (about 3,300 lines), focused on online mockups, the critique before a turn ends, and the search for a project's design system. Fixed in the audit itself:
+
+- **Mockups were not fully offline, since 2.4.0.** The gate held the page's own requests, but a preconnect, a WebSocket opened by a worker, and WebRTC went around it. A page the model wrote could reach this computer, the local network or the web without a card. The browser now has no network of its own: it is given a proxy that lives as long as the render, refuses everything offline, and online connects only to the public address it checked. Tested live against each of those ways out.
+- Chromium renamed the flag that keeps WebRTC behind the proxy and ignores the old name without a word. Both names are passed now.
+- In a repo with many packages, reading their manifests used up the search for the design system before it reached the stylesheets. The two are counted apart.
+- Looking for the page that uses an edited stylesheet could read every page in a folder of generated docs while the turn waited. It opens at most 50.
+- Checking for a browser ran up to four `flatpak info` commands on every settings change while the critique was on. A found browser is remembered.
+- Any tool whose output opened like a critique's was summed up as one in the work log. Only the design agent's is now.
+
+Checked and left as they are: a repo's config can't turn the critique or online mockups on, or send the critic off this machine; the critic's own tool calls still ask as any worker's do; a critique runs at most once a turn, and its cost counts once. `cargo audit` reports no vulnerabilities, and the 18 warnings are unchanged from 2.5.0.
+
 ## Taken over for 2.2.1 (2026-12-04)
 
 Four audit pull requests from an outside contributor, mptfire (#3, #4, #7, #13), had waited since before 2.0. They were rebuilt on the current code, with the changes their reviews asked for, and credited in each commit:

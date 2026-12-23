@@ -126,7 +126,6 @@ impl WebFetch {
     /// a public name over a private address is the same request
     /// wearing a disguise. The gate re-opens nothing on redirect:
     /// every hop dials through the same checked resolver.
-    /// The mockup gate (#175) asks it the same question.
     pub(crate) fn check_target(url: &reqwest::Url, allow_private: bool) -> Result<(), String> {
         if allow_private {
             return Ok(());
@@ -134,30 +133,41 @@ impl WebFetch {
         let host = url
             .host_str()
             .ok_or_else(|| "web_fetch: the URL names no host".to_string())?;
-        // IPv6 literals arrive bracketed; parse the address, not the
-        // punctuation.
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let reason = |what: &str| {
-            format!(
-                "web_fetch refuses {host}: {what}, the open web only, \
+        checked_addresses(host, false).map(|_| ())
+    }
+}
+
+/// Where `host` (a URL's: a name, or an address, IPv6 in brackets) may be
+/// dialed. The mockups' proxy (#175) connects to exactly these.
+pub(crate) fn checked_addresses(
+    host: &str,
+    allow_private: bool,
+) -> Result<Vec<std::net::IpAddr>, String> {
+    // IPv6 literals arrive bracketed; parse the address, not the
+    // punctuation.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let reason = |what: &str| {
+        format!(
+            "web_fetch refuses {host}: {what}, the open web only, \
                  unless your config sets security.allow_private_fetch = true"
-            )
-        };
-        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-            if !publicly_fetchable(ip) {
-                return Err(reason("a private-network address"));
-            }
-        } else if host == "localhost"
+        )
+    };
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if !allow_private && !publicly_fetchable(ip) {
+            return Err(reason("a private-network address"));
+        }
+        return Ok(vec![ip]);
+    }
+    if !allow_private
+        && (host == "localhost"
             || host.ends_with(".localhost")
             || host.ends_with(".local")
-            || host.ends_with(".home.arpa")
-        {
-            return Err(reason("a private-network name"));
-        } else {
-            resolve_checked(host, false)?;
-        }
-        Ok(())
+            || host.ends_with(".home.arpa"))
+    {
+        return Err(reason("a private-network name"));
     }
+    let addresses = resolve_checked(host, allow_private)?;
+    Ok(addresses.iter().map(|address| address.ip()).collect())
 }
 
 impl Tool for WebFetch {

@@ -185,7 +185,10 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
     // seat on a missing endpoint is skipped at bootstrap; doctor is
     // where that's spelled out, not at dispatch time.
     if config.agents.is_empty() {
-        println!("agents      eight built-ins (no custom types)");
+        println!(
+            "agents      {} built-ins (no custom types)",
+            gertie_core::builtin_agent_types().len()
+        );
     } else {
         for agent in &config.agents {
             match (&agent.endpoint, &agent.model) {

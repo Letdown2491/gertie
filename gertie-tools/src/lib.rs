@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod memory;
 pub mod nostr;
+mod page_proxy;
 pub mod repo_map;
 pub mod sandbox;
 pub mod screenshot;

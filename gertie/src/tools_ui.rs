@@ -316,7 +316,10 @@ pub fn result_summary(name: &str, result: &str) -> String {
         return summary;
     }
 
-    if let Some(summary) = gertie_core::design::critique_summary(result) {
+    // By name too: any tool can return text that opens the same way.
+    if name == gertie_core::design::CRITIC
+        && let Some(summary) = gertie_core::design::critique_summary(result)
+    {
         return summary;
     }
     if let Some(agent) = name.strip_prefix("agent_") {
@@ -541,6 +544,13 @@ mod tests {
         assert_eq!(result_summary("grep", "a:1: x"), "1 match");
         assert_eq!(result_summary("grep", "(no matches)"), "no matches");
         assert_eq!(result_summary("glob", "one.rs\ntwo.rs"), "2 files");
+        let critique = "[gertie asked for a design critique before ending the turn: 9 tokens \
+                        in, 1 out, 2s]\nP1 a.css:1 | x";
+        assert_eq!(
+            result_summary("agent_design", critique),
+            "1 blocking, 0 smaller · 9 tokens in, 1 out, 2s"
+        );
+        assert!(!result_summary("web_fetch", critique).contains("blocking,"));
         assert_eq!(result_summary("bash", "(no output)"), "done, no output");
         assert_eq!(
             result_summary("job", "job 3: FAILED, exit 2 after 1m04s: `make`\nboom"),

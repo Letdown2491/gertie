@@ -240,6 +240,10 @@ pub fn lens(design_system: Option<&str>) -> String {
 /// The most pages one critique looks at: each is two pictures.
 const MAX_PAGES: usize = 3;
 
+/// The most pages opened to find those: a folder of generated docs can
+/// hold thousands, and this runs between the turn's rounds.
+const MAX_SCANNED: usize = 50;
+
 /// The workspace pages that show what `edited` changed: the edited pages
 /// themselves, and for a stylesheet or script, the pages beside or above
 /// it that name it.
@@ -250,6 +254,7 @@ fn pages_showing(root: &Path, edited: &[String]) -> Vec<String> {
         .filter(|path| is_page(path) && root.join(path).is_file())
         .cloned()
         .collect();
+    let mut scans = MAX_SCANNED;
     for path in edited.iter().filter(|path| !is_page(path)) {
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut directory = Path::new(path).parent();
@@ -263,6 +268,8 @@ fn pages_showing(root: &Path, edited: &[String]) -> Vec<String> {
                 .filter(|page| is_page(page) && !pages.contains(page))
                 .collect();
             beside.sort();
+            beside.truncate(scans);
+            scans -= beside.len();
             pages.extend(beside.into_iter().filter(|page| {
                 read_capped(&root.join(page)).is_some_and(|text| text.contains(name))
             }));
@@ -577,5 +584,21 @@ mod tests {
         assert_eq!(outcome.failed.as_deref(), Some("worker failed: no key"));
         assert!(outcome.notice().unwrap().contains("no key"));
         assert_eq!(outcome.blocking, 0);
+    }
+
+    /// 2.6.0 audit: a folder of generated pages isn't read whole.
+    #[test]
+    fn the_search_for_a_stylesheets_page_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..MAX_SCANNED {
+            std::fs::write(dir.path().join(format!("a{index:03}.html")), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("z.html"), "main.css").unwrap();
+        assert!(pages_showing(dir.path(), &["main.css".to_string()]).is_empty());
+        std::fs::remove_file(dir.path().join("a000.html")).unwrap();
+        assert_eq!(
+            pages_showing(dir.path(), &["main.css".to_string()]),
+            ["z.html"]
+        );
     }
 }
