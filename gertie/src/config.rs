@@ -86,6 +86,11 @@ pub struct DesignConfig {
     /// spends money on every UI turn.
     #[serde(default)]
     pub critique: Option<String>,
+    /// The endpoint the built-in design agent runs on, for when the
+    /// chat's model doesn't read images. Absent = the chat's. An
+    /// `[[agents]]` entry named design replaces the agent, this and all.
+    #[serde(default)]
+    pub critic: Option<String>,
     /// Per-workspace answers, keyed by the workspace's absolute path.
     #[serde(default)]
     pub workspaces: std::collections::BTreeMap<String, DesignWorkspace>,
@@ -116,6 +121,170 @@ pub struct MockupsConfig {
     /// Per workspace, over `network`: `"/home/me/site" = true`.
     #[serde(default)]
     pub workspaces: std::collections::BTreeMap<String, bool>,
+}
+
+/// Where an off-by-default setting is on: what Settings offers for the
+/// critique and for online mockups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Off,
+    Here,
+    Everywhere,
+}
+
+impl Scope {
+    /// Your global answer and the one for this workspace, which wins.
+    fn of(everywhere: bool, here: Option<bool>) -> Self {
+        match (everywhere, here) {
+            (_, Some(false)) | (false, None) => Self::Off,
+            (true, _) => Self::Everywhere,
+            (false, Some(true)) => Self::Here,
+        }
+    }
+}
+
+impl DesignConfig {
+    pub fn critique_scope(&self, workspace: &Path) -> Scope {
+        let on = |value: &Option<String>| value.as_deref().map(|value| value == AFTER_UI_TURNS);
+        Scope::of(
+            on(&self.critique) == Some(true),
+            on(&self.here(workspace).critique),
+        )
+    }
+
+    /// This workspace's own answers.
+    pub fn here(&self, workspace: &Path) -> DesignWorkspace {
+        self.workspaces
+            .get(workspace_key(workspace).as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl MockupsConfig {
+    pub fn scope(&self, workspace: &Path) -> Scope {
+        Scope::of(
+            self.network == Some(true),
+            self.workspaces
+                .get(workspace_key(workspace).as_str())
+                .copied(),
+        )
+    }
+}
+
+/// What Settings' Design page changed. None leaves the file's key alone,
+/// so another page's save never touches these.
+#[derive(Debug, Default, Clone)]
+pub struct DesignEdits {
+    /// The workspace the `Here` answers and the two addresses are for.
+    pub workspace: Option<PathBuf>,
+    pub lens: Option<bool>,
+    pub critique: Option<Scope>,
+    pub critic: Option<Option<String>>,
+    pub mockups: Option<Scope>,
+    pub dev_url: Option<Option<String>>,
+    pub window: Option<Option<String>>,
+}
+
+impl DesignEdits {
+    fn apply(&self, root: &mut toml_edit::Table) {
+        use toml_edit::value;
+        let key = self.workspace.as_deref().map(workspace_key);
+        if let Some(lens) = self.lens {
+            // On is the default, so the key goes.
+            Self::set(root, &["design"], "lens", (!lens).then(|| value(false)));
+        }
+        if let Some(critic) = &self.critic {
+            Self::set(root, &["design"], "critic", critic.clone().map(value));
+        }
+        if let Some(scope) = self.critique {
+            let on = || value(AFTER_UI_TURNS);
+            Self::set(
+                root,
+                &["design"],
+                "critique",
+                (scope == Scope::Everywhere).then(on),
+            );
+            if let Some(key) = &key {
+                Self::set(
+                    root,
+                    &["design", "workspaces", key],
+                    "critique",
+                    (scope == Scope::Here).then(on),
+                );
+            }
+        }
+        if let Some(scope) = self.mockups {
+            Self::set(
+                root,
+                &["mockups"],
+                "network",
+                (scope == Scope::Everywhere).then(|| value(true)),
+            );
+            if let Some(key) = &key {
+                Self::set(
+                    root,
+                    &["mockups", "workspaces"],
+                    key,
+                    (scope == Scope::Here).then(|| value(true)),
+                );
+            }
+        }
+        if let Some(key) = &key {
+            for (name, edit) in [("dev_url", &self.dev_url), ("window", &self.window)] {
+                if let Some(edit) = edit {
+                    let at = ["design", "workspaces", key];
+                    Self::set(root, &at, name, edit.clone().map(value));
+                }
+            }
+        }
+    }
+
+    /// Sets `key` in the table at `path`, or removes it with None. The
+    /// tables on the way are made when there is something to write, and
+    /// one a removal empties goes too.
+    fn set(
+        table: &mut dyn toml_edit::TableLike,
+        path: &[&str],
+        key: &str,
+        to: Option<toml_edit::Item>,
+    ) {
+        let Some((first, rest)) = path.split_first() else {
+            match to {
+                Some(item) => {
+                    table.insert(key, item);
+                }
+                None => {
+                    table.remove(key);
+                }
+            }
+            return;
+        };
+        let there = table
+            .get(first)
+            .is_some_and(|item| item.as_table_like().is_some());
+        if !there {
+            if to.is_none() {
+                return;
+            }
+            let mut made = toml_edit::Table::new();
+            // `[design.workspaces."/path"]` alone, with no bare header
+            // for the tables that only hold it.
+            made.set_implicit(!rest.is_empty());
+            table.insert(first, toml_edit::Item::Table(made));
+        }
+        let removing = to.is_none();
+        let Some(inner) = table
+            .get_mut(first)
+            .and_then(|item| item.as_table_like_mut())
+        else {
+            return;
+        };
+        Self::set(inner, rest, key, to);
+        if removing && inner.is_empty() {
+            table.remove(first);
+        }
+    }
 }
 
 /// The one value that turns the critique on.
@@ -801,6 +970,8 @@ pub struct ConfigEdits {
     pub search_base_url: Option<String>,
     /// Brave's key env var, touched only when the backend is brave.
     pub search_api_key_env: Option<String>,
+    /// The Design page's changes, when it made any.
+    pub design: DesignEdits,
 }
 
 impl ConfigEdits {
@@ -1072,6 +1243,8 @@ impl ConfigEdits {
                 }
             }
         }
+
+        self.design.apply(root);
 
         // MCP servers: same whole-array replacement as endpoints.
         let mut servers = toml_edit::ArrayOfTables::new();
@@ -1682,11 +1855,7 @@ impl Config {
     ) -> gertie_core::DesignSettings {
         use gertie_core::{Critique, LookAt};
         let design = self.design.clone().unwrap_or_default();
-        let here = design
-            .workspaces
-            .get(workspace_key(workspace).as_str())
-            .cloned()
-            .unwrap_or_default();
+        let here = design.here(workspace);
         let project = overlay.and_then(|overlay| overlay.design.as_ref());
         let lens = (design.lens != Some(false)).then(|| {
             let root = workspace.to_path_buf();
@@ -1714,8 +1883,8 @@ impl Config {
             Some(AFTER_UI_TURNS) => match critic {
                 None => off("there is no design agent to ask.".into()),
                 Some(critic) if !critic.vision => off(format!(
-                    "the design agent's model ({}) doesn't read images. Give a [[agents]] entry \
-                     named design an endpoint that does.",
+                    "the design agent's model ({}) doesn't read images. Pick one that does in \
+                     Settings, Design.",
                     critic.model
                 )),
                 Some(_) if look.window.is_none() && !can_render() => off(
@@ -2664,6 +2833,80 @@ default_mode = "full_access"
         assert_eq!(config.endpoints[0].name, "other");
         assert_eq!(config.default_endpoint.as_deref(), Some("other"));
         assert_eq!(config.security.sandbox_bash, Some(true));
+    }
+
+    /// Settings' Design page writes what it says, leaves every other
+    /// workspace's answers and comments alone, and cleans up after
+    /// itself; a save from another page changes none of it.
+    #[test]
+    fn the_design_page_writes_its_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let root = Path::new("/home/me/app");
+        let before = "# mine\n[design]\nui_files = [\"*.templ\"]\n\n\
+                      [design.workspaces.\"/home/me/other\"]\ncritique = \"after-ui-turns\"\n";
+        std::fs::write(&path, before).unwrap();
+        let save = |design: DesignEdits| {
+            ConfigEdits {
+                design: DesignEdits {
+                    workspace: Some(root.into()),
+                    ..design
+                },
+                ..Default::default()
+            }
+            .save(&path)
+            .unwrap();
+            let config = Config::load_from(&path).unwrap();
+            let design = config.design.clone().unwrap();
+            assert_eq!(design.ui_files, ["*.templ"]);
+            assert_eq!(
+                design.critique_scope(Path::new("/home/me/other")),
+                if design.critique.is_some() {
+                    Scope::Everywhere
+                } else {
+                    Scope::Here
+                }
+            );
+            (design, config.mockups.clone().unwrap_or_default())
+        };
+        for scope in [Scope::Here, Scope::Everywhere, Scope::Off, Scope::Here] {
+            let (design, mockups) = save(DesignEdits {
+                critique: Some(scope),
+                mockups: Some(scope),
+                ..Default::default()
+            });
+            assert_eq!(design.critique_scope(root), scope);
+            assert_eq!(mockups.scope(root), scope);
+        }
+        let (design, _) = save(DesignEdits {
+            lens: Some(false),
+            critic: Some(Some("eyes".into())),
+            dev_url: Some(Some("http://localhost:5173".into())),
+            ..Default::default()
+        });
+        assert_eq!(design.lens, Some(false));
+        assert_eq!(design.critic.as_deref(), Some("eyes"));
+        let here = design.here(root);
+        assert_eq!(here.dev_url.as_deref(), Some("http://localhost:5173"));
+        // Another page's save: nothing moves.
+        let (design, mockups) = save(DesignEdits::default());
+        assert_eq!(design.critique_scope(root), Scope::Here);
+        assert_eq!(mockups.scope(root), Scope::Here);
+        assert!(design.here(root).dev_url.is_some());
+        save(DesignEdits {
+            lens: Some(true),
+            critic: Some(None),
+            critique: Some(Scope::Off),
+            mockups: Some(Scope::Off),
+            dev_url: Some(None),
+            ..Default::default()
+        });
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(before.trim_end()), "{raw}");
+        assert!(
+            !raw.contains("/home/me/app") && !raw.contains("[mockups"),
+            "{raw}"
+        );
     }
 
     /// The [turn] table: the panel owns two keys, mutates in place

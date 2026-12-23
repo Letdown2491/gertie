@@ -302,6 +302,9 @@ A read-through of everything since 2.5.0 (about 3,300 lines), focused on online 
 - Checking for a browser ran up to four `flatpak info` commands on every settings change while the critique was on. A found browser is remembered.
 - Any tool whose output opened like a critique's was summed up as one in the work log. Only the design agent's is now.
 
+- Pointing the critic at another model through an `[[agents]]` entry dropped its read-only tool list. `[design] critic` moves the built-in agent whole.
+- With `--config`, Settings saved to the default config file rather than the one that was loaded.
+
 Checked and left as they are: a repo's config can't turn the critique or online mockups on, or send the critic off this machine; the critic's own tool calls still ask as any worker's do; a critique runs at most once a turn, and its cost counts once. `cargo audit` reports no vulnerabilities, and the 18 warnings are unchanged from 2.5.0.
 
 ## Taken over for 2.2.1 (2026-12-04)

@@ -434,6 +434,10 @@ impl Bootstrap {
         settings.memory_enabled = config.memory_enabled();
         settings.memory_dream_days = config.memory_dream_days();
         settings.skills = self.skill_count;
+        // A save goes to the file that was loaded (`--config`).
+        if self.config_path.is_some() {
+            settings.config_path = self.config_path.clone();
+        }
         *self.reloaded.write().unwrap() = Reloaded {
             config: Arc::new(config),
             provider,
@@ -943,6 +947,9 @@ impl Bootstrap {
         // The settings panel's snapshot of the effective config.
         let mut settings = crate::settings::SettingsSummary::from_config(&config);
         settings.skills = skills.len();
+        if let Some(path) = config_path {
+            settings.config_path = Some(path.to_path_buf());
+        }
         let live_config = Arc::new(config.clone());
         // What every chat carries: the root-independent tools, minus
         // the one that reads a chat's own session (each chat builds
@@ -1440,6 +1447,29 @@ fn agent_types(
         }
     }
     warnings.extend(config.scout_warning());
+    // The critic's own endpoint (#172): the built-in agent, elsewhere.
+    if let Some(name) = config
+        .design
+        .as_ref()
+        .and_then(|design| design.critic.as_ref())
+    {
+        let named = config
+            .endpoints
+            .iter()
+            .find(|endpoint| &endpoint.name == name && !endpoint.is_image_output());
+        match named {
+            Some(endpoint) => {
+                for target in &mut types {
+                    if target.agent_type.name == "design" {
+                        target.endpoint = Some(endpoint.resolve());
+                    }
+                }
+            }
+            None => warnings.push(format!(
+                "[design] critic {name:?} is not a configured chat endpoint, using the chat's model"
+            )),
+        }
+    }
     for agent in &config.agents {
         if agent.invocation == crate::config::Invocation::User {
             // Registered later, when UI dispatch exists.
@@ -1976,6 +2006,27 @@ mod tests {
                 .iter()
                 .all(|target| target.endpoint.is_none() && !target.scout)
         );
+
+        // The critic (#172) moves the design agent whole: its own
+        // prompt and its read-only tools come along.
+        let (types, warnings) = agent_types(&config("[design]\ncritic = \"cheap\"", ""), &leader);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(pinned(&types, "design").0.as_deref(), Some("small"));
+        assert!(pinned(&types, "explore").0.is_none());
+        let critic = types
+            .iter()
+            .find(|target| target.agent_type.name == "design")
+            .unwrap();
+        assert!(critic.agent_type.system_prompt.contains("Your report"));
+        let tools = critic.agent_type.tools.as_ref().unwrap();
+        assert!(!tools.iter().any(|tool| tool == "edit_file"));
+        let (types, warnings) = agent_types(&config("[design]\ncritic = \"gone\"", ""), &leader);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("critic \"gone\""))
+        );
+        assert!(pinned(&types, "design").0.is_none());
 
         // A scout that names nothing: a warning, and no routing.
         let (types, warnings) =

@@ -2095,6 +2095,11 @@ impl ChatView {
         }
     }
 
+    /// Whether a critique runs here, and whether mockups go online.
+    pub fn design_for_test(&self) -> &crate::bootstrap::RootDesign {
+        &self.design
+    }
+
     /// The text of the transcript's notice rows, for tests.
     pub fn notice_texts_for_test(&self) -> Vec<String> {
         self.turns
@@ -2739,6 +2744,7 @@ impl ChatView {
         self.repo_map_budget = settings.repo_map_budget;
         self.settle_command = settings.settle_command;
         self.default_mode = settings.default_mode;
+        self.tell_settings_project(cx);
         self.publish_live();
         // Turning the sandbox on can make Auto cover a card waiting now.
         self.settle_cards_the_mode_covers(cx);
@@ -3565,9 +3571,18 @@ impl ChatView {
             self.settings_panel.update(cx, |panel, cx| {
                 panel.show_section(SettingsSection::Chat, cx)
             });
+            self.tell_settings_project(cx);
             cx.notify();
         }
         window.focus(&self.side_focus, cx);
+    }
+
+    /// The Design page is about this chat's folder: where it is, and
+    /// what the critique and mockups come to there.
+    fn tell_settings_project(&self, cx: &mut Context<Self>) {
+        let (root, design) = (self.workspace_root.clone(), self.design.clone());
+        self.settings_panel
+            .update(cx, |panel, cx| panel.set_project(root, design, cx));
     }
 
     /// Closes the settings dialog, focus going back to the composer.
@@ -5032,6 +5047,7 @@ impl ChatView {
         self.verify = switched.verify;
         self.design = switched.design;
         self.memory_store = switched.memory;
+        self.tell_settings_project(cx);
         self.publish_live();
         for warning in switched.warnings {
             self.push_notice(warning, cx);

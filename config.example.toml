@@ -144,14 +144,15 @@ api_key_env = "MY_API_KEY"
 # agent looks at the page and reviews it. What blocks a user (P1) goes
 # back to be fixed, one round at most; the rest is listed for you. It
 # costs a worker's run on each such turn, so it is off by default, and
-# it needs a model that reads images. To use another model for it, add an
-# [[agents]] entry named design with its own endpoint.
+# it needs a model that reads images: name an endpoint under critic when
+# the chat's own model doesn't. All of this is in Settings, Design.
 # A repo's .gertie/config.toml may set ui_files and a dev_url on this
 # machine under its own [design]; it can't turn the critique on.
 # [design]
 # lens = false                        # no checklist
 # ui_files = ["*.templ", "!emails/*"] # add to what counts as UI, or take away
 # critique = "after-ui-turns"         # default "off"
+# critic = "mine"                     # the endpoint that critiques
 # [design.workspaces."/home/me/src/app"]
 # critique = "after-ui-turns"         # this project only
 # dev_url = "http://localhost:5173"   # where the running app is

@@ -69,7 +69,7 @@ Whichever model you pick, the harness does the parts weaker models skip:
   endpoint and a note in place of each picture.
 - **Pictures in the chat.** Anything there is to see shows inline: the images you attach, screenshots, charts and SVGs the agent makes, and local images its reply links. Click one to see it full size; the arrow keys walk the conversation's pictures and Escape closes. The agent can put a file in front of you with `show`.
 - **Pictures it draws itself.** Give an endpoint an image model (`output = "image"`, see the example config) and the agent can make a new picture with `generate_image`: it writes the prompt, gertie calls that model, saves the image into the project and shows it in the chat. An image model answers no turn and never joins the fallback chain; chat stays on your text models.
-- **Mockups.** An HTML page the agent creates renders as a mockup at desktop and phone width (offline, so a page styled from a CDN shows unstyled unless you set `[mockups] network = true`; the caption says which it was), and renders again when it changes. Open live opens the real page in your browser. `show` on a page renders it on request, and the agent sees the renders too.
+- **Mockups.** An HTML page the agent creates renders as a mockup at desktop and phone width (offline, so a page styled from a CDN shows unstyled unless you turn on **Load from the web** in Settings, Design; the caption says which it was), and renders again when it changes. Open live opens the real page in your browser. `show` on a page renders it on request, and the agent sees the renders too.
 
 `gertie eval memory` and `gertie eval nav` measure each configured model (memory use, and how much faster the map finds code) and suggest settings for it. `gertie eval memory` runs each model with memory, with the files alone and with nothing, so you see what memory adds, and `--runs 3` repeats it to show rates instead of one lucky run. `gertie eval design` builds one page without the design checklist, with it, and with the critique, and shows what each covers and costs. `gertie eval agents`, `state`, `handoff` and `nostr` check the built-in agents' reports, answers about the workspace, long hands-off tasks, and posting only when asked.
 
@@ -119,7 +119,7 @@ themselves; anything worth keeping goes in their report, and the main agent deci
 A worker that edits code runs the project's check before it reports back. Workers
 talk only to the main agent, which passes along what one learned to the next.
 
-The design agent can also look at every UI change for you. With `critique = "after-ui-turns"` under `[design]`, a turn that edited UI ends with a critique: it opens the page (or your dev server, or the app's window), sends anything that blocks a user back to be fixed once, and lists the rest for you to decide on. It is its own step in the work log, with what it cost. It needs a browser or a window to look at and a model that reads images, and it is off until you turn it on.
+The design agent can also look at every UI change for you. Turn it on in Settings, Design, for this project or every one, and a turn that edited UI ends with a critique: it opens the page (or your dev server, or the app's window), sends anything that blocks a user back to be fixed once, and lists the rest for you to decide on. It is its own step in the work log, with what it cost. It needs a browser or a window to look at and a model that reads images (pick one on the same page if your chat's doesn't), and it is off until you turn it on.
 
 Define your own in `config.toml` (`[[agents]]`), pinned to any endpoint: put a
 cheap model on `explore` and a strong one on `review`, or run a council of three
@@ -172,8 +172,8 @@ The rail on the window's left edge puts live chats first: one square per chat th
 ## Settings
 
 Settings opens as a modal over the whole window, from the gear on the rail, `/settings`
-in the composer, or the palette (`ctrl-k`, `>settings`): five sections in a left nav
-(Chat, Endpoints, Memory, Tools & agents, Nostr), and every open lands on Chat. Every change
+in the composer, or the palette (`ctrl-k`, `>settings`): six sections in a left nav
+(Chat, Endpoints, Memory, Tools & agents, Design, Nostr), and every open lands on Chat. Every change
 saves the moment you make it, into your `config.toml` with its comments kept; MCP servers'
 `args` and `env` pass through untouched. Every change applies right away, to a turn that is
 already running too, and no restart is needed. Escape closes it, so does the ✕ in its corner.

@@ -9411,6 +9411,108 @@ fn chats_keep_their_own_modes_and_a_save_reaches_them_all() {
     .expect("window");
 }
 
+/// Settings, Design, clicked for real: each choice lands in the config
+/// file that was loaded, reaches the open chat at once, and a critique
+/// that can't run says why on the page.
+#[test]
+fn the_design_page_turns_on_the_critique_and_online_mockups() {
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[[endpoints]]\nname = \"blind\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+         model = \"words\"\nvision = false\n\n\
+         [[endpoints]]\nname = \"eyes\"\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+         model = \"sees\"\n",
+    )
+    .expect("config");
+    let boot = Arc::new(gertie::bootstrap::Bootstrap::load(Some(&config_path), true));
+    boot.store
+        .set_store_flag("sidebar_expanded", true)
+        .expect("sidebar flag");
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::Assets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gertie::chat::bind_chat_keys(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    let shell: std::sync::Mutex<Option<gpui_kit::Entity<gertie::tabs::WorkspaceView>>> =
+        std::sync::Mutex::new(None);
+    let window = cx
+        .open_window(size(px(1200.), px(800.)), |window, cx| {
+            let view = cx.new(|cx| gertie::tabs::WorkspaceView::new(boot.clone(), window, cx));
+            *shell.lock().unwrap() = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .expect("window");
+    let shell = shell.lock().unwrap().clone().expect("shell");
+    settle(&mut cx, window.into());
+    let mut click = |id: &'static str| {
+        cx.update_window(window.into(), |_, window, cx| window.click(id, cx))
+            .expect("click");
+        settle(&mut cx, window.into());
+        cx.update_window(window.into(), |_, window, cx| {
+            let column = window.try_find("settings-column").map(|it| it.bounds());
+            // Every choice on the page stays inside its column.
+            if let Some(column) = column {
+                for id in ["critique-everywhere", "mockups-everywhere"] {
+                    if let Some(choice) = window.try_find(id) {
+                        assert!(choice.bounds().right() <= column.right(), "{id}");
+                    }
+                }
+            }
+            let design = shell.read(cx).views_for_test()[0]
+                .read(cx)
+                .design_for_test()
+                .clone();
+            (
+                design,
+                window.try_find("critique-blocked").is_some(),
+                gertie::config::Config::load_from(&config_path).expect("the saved config"),
+            )
+        })
+        .expect("read back")
+    };
+    click("toggle-settings");
+    let (design, blocked, _) = click("nav-design");
+    assert_eq!(design.settings.critique, gertie_core::Critique::Off);
+    assert!(!blocked);
+
+    let (design, blocked, config) = click("critique-here");
+    assert!(
+        matches!(&design.settings.critique, gertie_core::Critique::Unavailable(why)
+            if why.contains("Settings, Design")),
+        "{:?}",
+        design.settings.critique
+    );
+    assert!(blocked, "the page says why it can't run");
+    assert_eq!(
+        config.design.unwrap().critique_scope(&boot.workspace_root),
+        gertie::config::Scope::Here
+    );
+
+    // Picking a model that sees clears that reason, whatever browser
+    // this machine has.
+    let (design, _, config) = click("critic-eyes");
+    assert_eq!(config.design.unwrap().critic.as_deref(), Some("eyes"));
+    if let gertie_core::Critique::Unavailable(why) = &design.settings.critique {
+        assert!(why.contains("browser"), "{why}");
+    }
+
+    let (design, _, _) = click("mockups-everywhere");
+    assert_ne!(
+        design.mockups,
+        gertie_tools::screenshot::Reach::Offline,
+        "the open chat has it now"
+    );
+    let (design, _, config) = click("critique-off");
+    assert_eq!(design.settings.critique, gertie_core::Critique::Off);
+    assert_eq!(config.endpoints.len(), 2, "the rest of the file stands");
+}
+
 #[test]
 fn a_card_waiting_while_unfocused_notifies_once_and_focus_withdraws_it() {
     use gertie::notices::{Desk, Notice};
