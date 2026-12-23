@@ -214,8 +214,12 @@ pub(crate) fn drive_turn(
         // One-shot prompt mode: no steering, nothing queues.
         steer: None,
         user_attachments: Vec::new(),
-        max_tool_rounds: boot.max_tool_rounds(),
+        // Nobody watches a headless turn: it keeps a round budget.
+        max_tool_rounds: boot
+            .max_tool_rounds()
+            .or(Some(gertie_core::DEFAULT_MAX_TOOL_ROUNDS)),
         grace_rounds: boot.grace_rounds(),
+        max_tokens: boot.max_turn_tokens(),
         worker_progress: gertie_core::WorkerProgress::default(),
         verify: boot.verify_command(),
         design: boot.design().settings,
@@ -398,7 +402,7 @@ pub(crate) fn pump(
                 // One-shot prompt mode cannot steer, no stdin to speak
                 // of, so the event cannot fire; the arm is completeness.
                 LoopEvent::Steered { .. } => {}
-                LoopEvent::Nudged => {}
+                LoopEvent::Nudged { .. } => {}
                 LoopEvent::Checked { passed } => {
                     eprintln!(
                         "· project check {}",

@@ -160,6 +160,7 @@ fn fixture_full(
                         memory_extract_provider: None,
                         max_tool_rounds: None,
                         grace_rounds: None,
+                        max_turn_tokens: None,
                         templates: Vec::new(),
                         workspace_root: root.clone(),
                         settle_command,
@@ -2590,6 +2591,7 @@ fn markdown_and_tool_rows_draw_clean() {
                         memory_extract_provider: None,
                         max_tool_rounds: None,
                         grace_rounds: None,
+                        max_turn_tokens: None,
                         templates: Vec::new(),
                         workspace_root: Path::new(".").to_path_buf(),
                         settle_command: None,
@@ -4808,6 +4810,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                         memory_extract_provider: None,
                         max_tool_rounds: None,
                         grace_rounds: None,
+                        max_turn_tokens: None,
                         templates: Vec::new(),
                         workspace_root: Path::new(".").to_path_buf(),
                         settle_command: None,
@@ -8741,6 +8744,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                             memory_extract_provider: None,
                             max_tool_rounds: None,
                             grace_rounds: None,
+                            max_turn_tokens: None,
                             templates: Vec::new(),
                             // The fixture turn's workspace: resume picks
                             // its newest unsettled session, and the
@@ -9558,6 +9562,65 @@ fn the_design_page_turns_on_the_critique_and_online_mockups() {
     let (design, _, config) = click("critique-off");
     assert_eq!(design.settings.critique, gertie_core::Critique::Off);
     assert_eq!(config.endpoints.len(), 2, "the rest of the file stands");
+}
+
+/// #179: the token limit is typed in Settings the way people write it,
+/// reaches the open chat, and an emptied field takes the key away.
+#[test]
+fn the_token_limit_is_set_and_cleared_in_settings() {
+    let config_dir = tempfile::tempdir().expect("config dir");
+    let config_path = config_dir.path().join("config.toml");
+    std::fs::write(&config_path, "[turn]\ncompact_at_tokens = 64000\n").expect("config");
+    let boot = Arc::new(gertie::bootstrap::Bootstrap::load(Some(&config_path), true));
+    boot.store
+        .set_store_flag("sidebar_expanded", true)
+        .expect("sidebar flag");
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::Assets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gertie::chat::bind_chat_keys(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    let window = cx
+        .open_window(size(px(1200.), px(800.)), |window, cx| {
+            let view = cx.new(|cx| gertie::tabs::WorkspaceView::new(boot.clone(), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .expect("window");
+    settle(&mut cx, window.into());
+    for id in ["toggle-settings", "nav-tools"] {
+        cx.update_window(window.into(), |_, window, cx| window.click(id, cx))
+            .expect("click");
+        settle(&mut cx, window.into());
+    }
+    let mut enter = |typed: &'static str| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("turn-max-tokens", cx);
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+            if !typed.is_empty() {
+                window.input(typed, cx);
+            }
+            window.press("enter", cx);
+        })
+        .expect("type");
+        settle(&mut cx, window.into());
+        (
+            boot.max_turn_tokens(),
+            std::fs::read_to_string(&config_path).expect("saved"),
+        )
+    };
+    let (limit, raw) = enter("2M");
+    assert_eq!(limit, Some(2_000_000), "{raw}");
+    let (limit, raw) = enter("");
+    assert_eq!(limit, None);
+    assert!(
+        !raw.contains("max_tokens") && raw.contains("64000"),
+        "{raw}"
+    );
 }
 
 #[test]

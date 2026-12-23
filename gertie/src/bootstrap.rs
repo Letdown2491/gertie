@@ -347,6 +347,11 @@ impl Bootstrap {
         self.live_config().repo_map_budget()
     }
 
+    /// The most tokens one turn may spend, None for no limit.
+    pub fn max_turn_tokens(&self) -> Option<u64> {
+        self.live_config().resolve_max_turn_tokens()
+    }
+
     pub fn grace_rounds(&self) -> Option<usize> {
         self.live_config().resolve_grace_rounds()
     }

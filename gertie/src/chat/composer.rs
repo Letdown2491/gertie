@@ -112,6 +112,16 @@ impl ChatView {
         // Send, the same as Enter (which steers a running turn). While
         // a turn runs with nothing typed, the button stops it; typing
         // turns it back into send (a steer).
+        let spend = self.turn_spend_words().map(|words| {
+            div()
+                .id("turn-spend")
+                .test_support()
+                .flex_shrink_0()
+                .font_family(crate::ink::MONO)
+                .text_size(px(11.))
+                .text_color(crate::ink::palette(cx).text_muted)
+                .child(words)
+        });
         let send = {
             let empty = self.input.read(cx).value().trim().is_empty();
             if self.streaming && empty {
@@ -175,6 +185,7 @@ impl ChatView {
                         .child(posture)
                         .child(div().flex_1())
                         .child(trailing)
+                        .children(spend)
                         .child(send),
                 )
         } else {
@@ -196,6 +207,7 @@ impl ChatView {
                         .child(text),
                 )
                 .child(trailing)
+                .children(spend)
                 .child(send)
         };
         div()

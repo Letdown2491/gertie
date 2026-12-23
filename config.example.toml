@@ -260,15 +260,19 @@ api_key_env = "MY_API_KEY"
 ## in memory), or "off". Changes to an existing memory always ask.
 #auto_apply = "links"
 
-# Turn budgets. A turn that loops this many tool rounds without
-# finishing gets a wrap-up nudge, then this many grace rounds to land
-# it before the turn pauses (resumable, history intact). Defaults:
-# 60 + 10. Raise max_tool_rounds further for especially long work;
-# the pause still stops runaway loops. Empty settings fields show
-# the defaults as placeholders.
+# Long work. A chat turn goes on for as long as it makes progress: when
+# most of its recent calls only repeat earlier ones, the model is asked
+# to change approach, and the turn pauses if that doesn't help. A paused
+# turn can resume. All three are in Settings, Tools & agents.
 #[turn]
-#max_tool_rounds = 60
-#grace_rounds = 10
+#max_tokens = 2000000    # pause a turn that has used this many tokens,
+#                        # sent and received, subagents included; default
+#                        # no limit. Every round sends the chat again, so
+#                        # a long turn runs into the millions
+#max_tool_rounds = 200   # wrap up after this many rounds, progress or
+#                        # not; default no fixed number (gertie run and
+#                        # subagents: 60)
+#grace_rounds = 10       # after that, before the turn pauses
 # Compact when the context passes this many tokens, whatever the
 # model advertises: a 1M window otherwise grows a session to 800k
 # before its first compaction, every request re-sending all of it

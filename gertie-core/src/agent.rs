@@ -844,8 +844,9 @@ impl AgentTool {
                 user_attachments: args.pictures,
                 // The worker's budget is its own safety valve, the
                 // same defaults as the leader's.
-                max_tool_rounds: None,
+                max_tool_rounds: Some(crate::DEFAULT_MAX_TOOL_ROUNDS),
                 grace_rounds: None,
+                max_tokens: None,
                 // Depth one is structural: a worker has no agent tools
                 // (its registry stripped them), so nothing ever writes
                 // this handle; it exists to satisfy the spec.

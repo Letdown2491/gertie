@@ -337,6 +337,7 @@ pub struct SettingsPanelView {
     /// own the key (the file's value and the default read through).
     max_tool_rounds_draft: String,
     grace_rounds_draft: String,
+    max_tokens_draft: String,
     mcp_servers: Vec<McpDraft>,
     agents: Vec<AgentDraft>,
     /// The Design page: the config's own answers, the chat's folder and
@@ -359,6 +360,7 @@ pub struct SettingsPanelView {
     /// The turn budget fields' inputs, created once.
     max_tool_rounds_input: Option<Entity<InputState>>,
     grace_rounds_input: Option<Entity<InputState>>,
+    max_tokens_input: Option<Entity<InputState>>,
     /// The MCP add form's fields, when open.
     mcp_form: Option<McpForm>,
     /// Last save result: (message, is_error).
@@ -468,6 +470,7 @@ impl SettingsPanelView {
             search_key_env_input: None,
             max_tool_rounds_draft: String::new(),
             grace_rounds_draft: String::new(),
+            max_tokens_draft: String::new(),
             mcp_servers: Vec::new(),
             agents: Vec::new(),
             design: Default::default(),
@@ -478,6 +481,7 @@ impl SettingsPanelView {
             agent_form: None,
             max_tool_rounds_input: None,
             grace_rounds_input: None,
+            max_tokens_input: None,
             mcp_form: None,
             status: None,
             section: SettingsSection::Endpoints,
@@ -530,6 +534,7 @@ impl SettingsPanelView {
             "search-base-url" => (&mut self.search_base_url_input, &self.search_base_url_draft),
             "search-key-env" => (&mut self.search_key_env_input, &self.search_key_env_draft),
             "turn-max-rounds" => (&mut self.max_tool_rounds_input, &self.max_tool_rounds_draft),
+            "turn-max-tokens" => (&mut self.max_tokens_input, &self.max_tokens_draft),
             "turn-grace-rounds" => (&mut self.grace_rounds_input, &self.grace_rounds_draft),
             _ => unreachable!("unregistered text field {id}"),
         };
@@ -555,6 +560,7 @@ impl SettingsPanelView {
         }
         div()
             .id(id)
+            .test_support()
             .w_full()
             .child(well(&input, cx).w_full())
             .into_any_element()
@@ -658,6 +664,11 @@ impl SettingsPanelView {
         // new drafts rather than keeping a stale save's text.
         self.max_tool_rounds_input = None;
         self.grace_rounds_input = None;
+        self.max_tokens_input = None;
+        self.max_tokens_draft = config
+            .resolve_max_turn_tokens()
+            .map(|tokens| tokens.to_string())
+            .unwrap_or_default();
         self.max_tool_rounds_draft = config
             .turn
             .as_ref()
@@ -1268,13 +1279,12 @@ impl SettingsPanelView {
     /// Writes the panel's state through toml_edit and emits Saved so
     /// the workspace reloads the bootstrap live.
     fn save(&mut self, cx: &mut Context<Self>) {
-        // The budgets: parsed from the drafts, an empty or unparseable
-        // field means "the panel doesn't own this key" (None = the
-        // file's value and the built-in default read through).
+        // The budgets: parsed from the drafts. An empty field is 0,
+        // which takes the key out of the file.
         let parse_rounds = |text: &str| -> Result<Option<usize>, String> {
             let text = text.trim();
             if text.is_empty() {
-                return Ok(None);
+                return Ok(Some(0));
             }
             text.parse::<usize>()
                 .map(Some)
@@ -1297,7 +1307,18 @@ impl SettingsPanelView {
             .unwrap_or_else(|| self.grace_rounds_draft.clone());
         let max_parsed = parse_rounds(&max_text);
         let grace_parsed = parse_rounds(&grace_text);
-        if let Err(error) = max_parsed.as_ref().or(grace_parsed.as_ref()) {
+        let tokens_text = self
+            .max_tokens_input
+            .as_ref()
+            .map(|entity| entity.read(cx).value().trim().to_string())
+            .unwrap_or_else(|| self.max_tokens_draft.clone());
+        let tokens_parsed = token_count(&tokens_text);
+        let bad = [
+            max_parsed.as_ref().err(),
+            grace_parsed.as_ref().err(),
+            tokens_parsed.as_ref().err(),
+        ];
+        if let Some(error) = bad.into_iter().flatten().next() {
             self.status = Some((error.clone(), true));
             cx.notify();
             return;
@@ -1320,6 +1341,7 @@ impl SettingsPanelView {
             agents: self.agents.iter().map(|d| d.to_config()).collect(),
             max_tool_rounds: max_parsed.unwrap_or(None),
             grace_rounds: grace_parsed.unwrap_or(None),
+            max_turn_tokens: tokens_parsed.ok(),
             // The chat section's choices: always owned by the panel, so
             // they write through every save (the mode as Some(choice),
             // settle as Some(days-or-off), check and map per their
@@ -1661,6 +1683,27 @@ fn lined(rows: Vec<AnyElement>, cx: &App) -> gpui_kit::Div {
         );
     }
     column
+}
+
+/// A token count as people write it: 2000000, 2,000,000, 500k, 1.5M.
+/// Empty is 0, no limit.
+fn token_count(text: &str) -> Result<u64, String> {
+    let plain = text.trim().replace([',', '_', ' '], "").to_lowercase();
+    if plain.is_empty() {
+        return Ok(0);
+    }
+    let (number, unit) = match plain.strip_suffix(['k', 'm']) {
+        Some(number) if plain.ends_with('k') => (number, 1e3),
+        Some(number) => (number, 1e6),
+        None => (plain.as_str(), 1.),
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .map(|number| number * unit)
+        .filter(|count| (0. ..1e15).contains(count))
+        .map(|count| count.round() as u64)
+        .ok_or_else(|| format!("{text:?} is not a token count, try 2M or 500k"))
 }
 
 /// Whether an endpoint's `output` marks it an image model. Matches
@@ -2488,12 +2531,9 @@ impl SettingsPanelView {
             |panel, on| panel.sandbox = on,
             cx,
         );
-        let rounds = self.text_field(
-            "turn-max-rounds",
-            &format!("{} (default)", gertie_core::DEFAULT_MAX_TOOL_ROUNDS),
-            window,
-            cx,
-        );
+        let rounds = self.text_field("turn-max-rounds", "no fixed number", window, cx);
+        let tokens = self.text_field("turn-max-tokens", "no limit", window, cx);
+        let fixed = !self.max_tool_rounds_draft.trim().is_empty();
         let grace = self.text_field(
             "turn-grace-rounds",
             &format!("{} (default)", gertie_core::DEFAULT_GRACE_ROUNDS),
@@ -2519,24 +2559,45 @@ impl SettingsPanelView {
             settings_card("Sandbox", cx)
                 .child(sandbox)
                 .into_any_element(),
-            settings_card("Turn budgets", cx)
+            settings_card("Long work", cx)
+                .child(section_note(
+                    "Gertie keeps going while it makes progress, and pauses when it starts going \
+                     in circles. You can stop it any time, and a paused turn can resume.",
+                    cx,
+                ))
                 .child(lined(
-                    vec![
+                    std::iter::once(
+                        setting_row(
+                            "Token limit",
+                            Some(
+                                "Pause a turn that has used this many, subagents included. 2M or \
+                                 500k."
+                                    .into(),
+                            ),
+                            narrow(tokens),
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                    .chain(std::iter::once(
                         setting_row(
                             "Tool rounds",
-                            Some("Before Gertie is asked to wrap up. Long work wants more.".into()),
+                            Some("Wrap up after this many, progress or not.".into()),
                             narrow(rounds),
                             cx,
                         )
                         .into_any_element(),
+                    ))
+                    .chain(fixed.then(|| {
                         setting_row(
                             "Grace rounds",
-                            Some("After that, before the turn pauses. It can resume.".into()),
+                            Some("After that, before the turn pauses.".into()),
                             narrow(grace),
                             cx,
                         )
-                        .into_any_element(),
-                    ],
+                        .into_any_element()
+                    }))
+                    .collect(),
                     cx,
                 ))
                 .into_any_element(),
@@ -3084,6 +3145,19 @@ mod endpoint_form_tests {
 
     /// The switch reads "image" the way the config does, any case, and
     /// nothing else.
+    #[test]
+    fn a_token_count_reads_as_people_write_it() {
+        for (text, count) in [
+            ("", 0),
+            ("2,000,000", 2_000_000),
+            ("500k", 500_000),
+            ("1.5M", 1_500_000),
+        ] {
+            assert_eq!(token_count(text), Ok(count));
+        }
+        assert!(token_count("lots").is_err() && token_count("-5").is_err());
+    }
+
     #[test]
     fn the_image_switch_reads_only_image() {
         assert!(marks_image(Some("image")));

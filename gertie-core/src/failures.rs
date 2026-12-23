@@ -16,6 +16,11 @@ pub const NOTE_AT: usize = 3;
 /// The fifth pauses the turn.
 pub const PAUSE_AT: usize = 5;
 
+/// The same successful call with the same result, nothing new between:
+/// told at the fourth, paused at the eighth.
+pub const REPEAT_NOTE_AT: usize = 4;
+pub const REPEAT_PAUSE_AT: usize = 8;
+
 /// How a stuck pause's message opens: the chat reads it to say so.
 pub const STUCK_OPENING: &str = "Gertie is stuck on ";
 
@@ -74,10 +79,17 @@ pub fn describe(call: &ToolCall) -> String {
     format!("{} {}", call.name, crate::text::prefix_chars(&key, 80))
 }
 
-/// Counts failures in one turn.
+/// Counts failures and repeats in one turn.
 #[derive(Default)]
 pub struct Guard {
     counts: HashMap<(String, String, String), usize>,
+    /// Calls that worked, by arguments, and since the last new one, by
+    /// result too.
+    made: std::collections::HashSet<u64>,
+    repeats: HashMap<u64, usize>,
+    /// Edits that worked, by arguments. The same one twice means it was
+    /// undone in between.
+    edits: HashMap<u64, usize>,
     stuck: Option<String>,
 }
 
@@ -92,7 +104,10 @@ impl Guard {
             .or_insert(0);
         *count += 1;
         if *count >= PAUSE_AT && self.stuck.is_none() {
-            self.stuck = Some(describe(call));
+            self.stuck = Some(format!(
+                "{}: it failed {PAUSE_AT} times the same way",
+                describe(call)
+            ));
         }
         (*count == NOTE_AT).then(|| {
             format!(
@@ -102,7 +117,59 @@ impl Guard {
         })
     }
 
-    /// The call the turn is stuck on, once one failed `PAUSE_AT` times.
+    /// Records a call that worked (#179): an edit made, undone and made
+    /// again, or a call that keeps answering the same with nothing new
+    /// tried in between. Waiting on something is neither.
+    pub fn record_success(&mut self, call: &ToolCall, result: &str, edit: bool) -> Option<String> {
+        if failure_line(result).is_some() || crate::progress::waits(call) {
+            return None;
+        }
+        let made = crate::progress::fingerprint(&[&call.name, &call.arguments]);
+        let new = self.made.insert(made);
+        if edit {
+            let count = self.edits.entry(made).or_insert(0);
+            *count += 1;
+            if *count >= PAUSE_AT && self.stuck.is_none() {
+                self.stuck = Some(format!(
+                    "{}: it made the same edit {PAUSE_AT} times, undoing it in between",
+                    describe(call)
+                ));
+            }
+            return (*count == NOTE_AT).then(|| {
+                format!(
+                    "\n\n[gertie: you have made this exact edit {NOTE_AT} times this turn, \
+                     undoing it in between. Decide which version is right and why, or ask the \
+                     user.]"
+                )
+            });
+        }
+        if new {
+            self.repeats.clear();
+        }
+        let count = self
+            .repeats
+            .entry(crate::progress::fingerprint(&[
+                &call.name,
+                &call.arguments,
+                result,
+            ]))
+            .or_insert(0);
+        *count += 1;
+        if *count >= REPEAT_PAUSE_AT && self.stuck.is_none() {
+            self.stuck = Some(format!(
+                "{}: it gave the same answer {REPEAT_PAUSE_AT} times",
+                describe(call)
+            ));
+        }
+        (*count == REPEAT_NOTE_AT).then(|| {
+            format!(
+                "\n\n[gertie: this call has given the same answer {REPEAT_NOTE_AT} times. You \
+                 already have it: use it, or try something else.]"
+            )
+        })
+    }
+
+    /// What the turn is stuck on, and how it shows.
     pub fn stuck(&self) -> Option<&str> {
         self.stuck.as_deref()
     }
@@ -226,11 +293,56 @@ mod tests {
         assert_eq!(guard.record(&call, failed), None);
         assert!(guard.stuck().is_none());
         guard.record(&call, failed);
-        assert_eq!(guard.stuck(), Some("bash cargo test"));
+        assert_eq!(
+            guard.stuck(),
+            Some("bash cargo test: it failed 5 times the same way")
+        );
         // A different error is a different failure.
         let mut other = Guard::default();
         for line in ["exit 1:\nA", "exit 1:\nB", "exit 1:\nC"] {
             assert_eq!(other.record(&call, line), None);
         }
+    }
+
+    #[test]
+    fn the_same_answer_and_the_same_edit_are_loops_too() {
+        let mut guard = Guard::default();
+        let status = bash("git status");
+        let notes: Vec<bool> = (0..7)
+            .map(|_| guard.record_success(&status, "clean", false).is_some())
+            .collect();
+        assert_eq!(notes, [false, false, false, true, false, false, false]);
+        assert!(guard.stuck().is_none());
+        guard.record_success(&status, "clean", false);
+        assert!(guard.stuck().unwrap().contains("same answer 8 times"));
+
+        // Something new in between, another answer, or a wait: no loop.
+        let mut guard = Guard::default();
+        for n in 0..20 {
+            guard.record_success(&status, "clean", false);
+            guard.record_success(&bash(&format!("make step{n}")), "ok", false);
+            guard.record_success(&bash("date"), &n.to_string(), false);
+            guard.record_success(&bash("sleep 30; gh run list"), "queued", false);
+        }
+        assert!(guard.stuck().is_none());
+
+        // An edit made, undone, and made again.
+        let mut guard = Guard::default();
+        let edit = |old: &str, new: &str| ToolCall {
+            id: "e".into(),
+            name: "edit_file".into(),
+            arguments: serde_json::json!({"path": "a.rs", "old": old, "new": new}).to_string(),
+        };
+        let mut noted = 0;
+        for _ in 0..5 {
+            noted += usize::from(
+                guard
+                    .record_success(&edit("a", "b"), "edited", true)
+                    .is_some(),
+            );
+            guard.record_success(&edit("b", "a"), "edited", true);
+        }
+        assert_eq!(noted, 1);
+        assert!(guard.stuck().unwrap().contains("same edit 5 times"));
     }
 }

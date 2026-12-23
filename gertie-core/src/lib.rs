@@ -16,6 +16,7 @@ pub mod memory_recall;
 pub mod memory_reconcile;
 pub mod memory_turn;
 pub mod permissions;
+pub mod progress;
 pub mod projects;
 pub mod provider;
 pub mod prune;

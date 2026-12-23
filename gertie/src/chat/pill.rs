@@ -184,6 +184,15 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// What the running turn has used (#179), once it is long enough to
+    /// wonder about.
+    pub fn turn_spend_words(&self) -> Option<String> {
+        const WORTH_SAYING: usize = 10;
+        let (rounds, tokens) = self.turn_spend;
+        (self.streaming && rounds >= WORTH_SAYING)
+            .then(|| format!("{rounds} rounds · {}", human_tokens(tokens)))
+    }
+
     /// The model button's words, for tests.
     pub fn model_words_for_test(&self) -> String {
         let name = self.shown_model_name();

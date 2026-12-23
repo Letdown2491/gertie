@@ -273,6 +273,7 @@ pub struct ChatSettings {
     pub memory_enabled: bool,
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
+    pub max_turn_tokens: Option<u64>,
     pub tool_guidance: gertie_core::ToolGuidance,
     pub workspace_state: bool,
     pub compact_at: Option<u64>,
@@ -530,6 +531,10 @@ pub struct ChatView {
     /// the loop's built-in defaults). Every TurnSpec carries them.
     max_tool_rounds: Option<usize>,
     grace_rounds: Option<usize>,
+    max_turn_tokens: Option<u64>,
+    /// The running turn's requests and tokens so far, its workers'
+    /// included (#179): shown beside Stop.
+    turn_spend: (usize, u64),
     /// Proposals awaiting their card's answer: the call id routes the
     /// decision to the store apply (approve) or the consumed mark (deny).
     /// The memory card being answered was answered with Edit (#49):
@@ -1048,6 +1053,7 @@ pub struct ChatViewConfig {
     pub memory_extract_provider: Option<Arc<dyn gertie_core::Provider>>,
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
+    pub max_turn_tokens: Option<u64>,
     pub templates: Vec<gertie_tools::templates::Template>,
     // The folder the agent's tools run in, shown in the footer.
     pub workspace_root: std::path::PathBuf,
@@ -1116,6 +1122,7 @@ impl ChatView {
             memory_extract_provider,
             max_tool_rounds,
             grace_rounds,
+            max_turn_tokens,
             templates,
             workspace_root,
             settle_command,
@@ -1352,6 +1359,7 @@ impl ChatView {
             sandbox_bash,
             max_tool_rounds,
             grace_rounds,
+            max_tokens: max_turn_tokens,
             verify: verify.clone(),
             design: design.settings.clone(),
             tool_guidance,
@@ -1388,6 +1396,8 @@ impl ChatView {
             memory_extract_provider,
             max_tool_rounds,
             grace_rounds,
+            max_turn_tokens,
+            turn_spend: (0, 0),
             last_memory_extract: std::collections::HashMap::new(),
             turn_extract: None,
             extract_marks: std::collections::HashMap::new(),
@@ -2703,6 +2713,7 @@ impl ChatView {
             sandbox_bash: self.sandbox_bash,
             max_tool_rounds: self.max_tool_rounds,
             grace_rounds: self.grace_rounds,
+            max_tokens: self.max_turn_tokens,
             verify: self.verify.clone(),
             design: self.design.settings.clone(),
             tool_guidance: self.tool_guidance,
@@ -2738,6 +2749,7 @@ impl ChatView {
         self.memory_enabled = settings.memory_enabled;
         self.max_tool_rounds = settings.max_tool_rounds;
         self.grace_rounds = settings.grace_rounds;
+        self.max_turn_tokens = settings.max_turn_tokens;
         self.tool_guidance = settings.tool_guidance;
         self.workspace_state = settings.workspace_state;
         self.compact_at = settings.compact_at;

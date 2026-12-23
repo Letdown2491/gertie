@@ -32,6 +32,7 @@ impl ChatView {
             return;
         };
 
+        self.turn_spend = (0, 0);
         let context_window =
             gertie_core::agent_loop::compaction_window(provider.context_window(), self.compact_at);
         self.context_window = context_window;
@@ -67,6 +68,7 @@ impl ChatView {
             user_attachments,
             max_tool_rounds: self.max_tool_rounds,
             grace_rounds: self.grace_rounds,
+            max_tokens: self.max_turn_tokens,
             snapshots: self.snapshots.clone(),
             checkpoint_session: self.session_id,
             workspace_root: Some(self.workspace_root.clone()),
@@ -256,6 +258,8 @@ impl ChatView {
                             this.on_sent_usage(input_tokens, cached_input_tokens);
                             this.usage.0 += input_tokens;
                             this.usage.1 += output_tokens;
+                            this.turn_spend.0 += 1;
+                            this.turn_spend.1 += input_tokens + output_tokens;
                             // The last request's prompt + completion is
                             // the context the next request carries, the
                             // live number the compaction check watches.
@@ -334,15 +338,10 @@ impl ChatView {
                     LoopEvent::Limited { message } => {
                         let _ = this.update(cx, |this, cx| this.on_limited(&message, cx));
                     }
-                    LoopEvent::Nudged => {
-                        // The wrap-up nudge entered history; the human
-                        // hears it too, quietly, local notice only.
-                        let _ = this.update(cx, |this, cx| {
-                            this.push_notice(
-                                "Tool-round budget reached, the model is wrapping up.",
-                                cx,
-                            )
-                        });
+                    LoopEvent::Nudged { notice } => {
+                        // The nudge entered history; the human hears it
+                        // too, quietly, local notice only.
+                        let _ = this.update(cx, |this, cx| this.push_notice(notice, cx));
                     }
                     LoopEvent::Budgeted { message } => {
                         let _ = this.update(cx, |this, cx| this.on_budgeted(&message, cx));
@@ -726,6 +725,8 @@ impl ChatView {
             // The worker's run is over: its steps leave the progress
             // map, the line belongs to the leader again.
             self.active_worker_call = None;
+            let spent = self.worker_progress.usage(call_id);
+            self.turn_spend.1 += spent.input + spent.output;
             self.worker_progress.clear(call_id);
         }
         // The card's clock retires with the card.
@@ -1026,6 +1027,8 @@ impl ChatView {
         self.set_activity(
             if message.starts_with(gertie_core::failures::STUCK_OPENING) {
                 "Gertie is stuck, pick it up when you're ready"
+            } else if message.starts_with(gertie_core::agent_loop::LIMIT_OPENING) {
+                "Token limit reached, pick it up when you're ready"
             } else {
                 "Round budget reached, pick it up when you're ready"
             },

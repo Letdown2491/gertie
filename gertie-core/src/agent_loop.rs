@@ -175,9 +175,12 @@ pub enum LoopEvent {
         message: String,
     },
     /// The round budget crossed: the wrap-up nudge just entered
-    /// history in band. Informational, the loop itself continues
-    /// through the grace window; a receiver may surface it as a note.
-    Nudged,
+    /// history in band, or the ask to change approach (#179).
+    /// Informational, the loop itself continues; `notice` is what to
+    /// tell the user.
+    Nudged {
+        notice: String,
+    },
     /// The round budget's grace window closed: the turn pauses like a
     /// limited one. History ends with the last grace round's tool
     /// results, the nudge sits above them, so a resume turn re-reads
@@ -324,13 +327,17 @@ pub struct TurnSpec {
     /// the attachments.
     pub user_attachments: Vec<String>,
     /// The turn's round budgets: tool rounds before the wrap-up nudge,
-    /// grace rounds after it before the pause. None = the built-in
-    /// defaults (`DEFAULT_MAX_TOOL_ROUNDS`,
-    /// `DEFAULT_GRACE_ROUNDS`). Long-running
-    /// sessions (a big migration, a wide sweep) raise them; the safety
-    /// valve's purpose, stopping runaway loops, is the constant's.
+    /// grace rounds after it before the pause (None =
+    /// `DEFAULT_GRACE_ROUNDS`). With no budget the turn goes on for as
+    /// long as it makes progress ([`crate::progress`], #179); a turn
+    /// nobody watches (a worker, `gertie run`) gets
+    /// `DEFAULT_MAX_TOOL_ROUNDS`.
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
+    /// The most tokens the turn may spend, sent and received, its
+    /// workers' included. Past it the turn pauses, resumable. None = no
+    /// limit.
+    pub max_tokens: Option<u64>,
     /// What spawned workers are doing right now, written by the agent
     /// tools' worker loops and read by the leader's UI on its tick.
     /// The same handle flows in and back out: the UI holds one end,
@@ -368,6 +375,7 @@ pub struct LiveState {
     pub sandbox_bash: bool,
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
+    pub max_tokens: Option<u64>,
     pub verify: Option<String>,
     pub design: crate::DesignSettings,
     pub tool_guidance: crate::tool::ToolGuidance,
@@ -477,6 +485,7 @@ impl TurnSpec {
             user_attachments: Vec::new(),
             max_tool_rounds: None,
             grace_rounds: None,
+            max_tokens: None,
             worker_progress: crate::tool::WorkerProgress::default(),
             verify: None,
             design: crate::DesignSettings::default(),
@@ -639,6 +648,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         user_attachments,
         max_tool_rounds,
         grace_rounds,
+        mut max_tokens,
         worker_progress,
         mut verify,
         mut design,
@@ -646,7 +656,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         workspace_state,
     } = spec;
     let mut tools = tools;
-    let mut max_tool_rounds = max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+    let mut max_tool_rounds = max_tool_rounds.unwrap_or(usize::MAX);
     let mut grace_rounds = grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
     let mut steer = steer;
     let mut specs = tool_specs(&tools, tool_guidance);
@@ -687,6 +697,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         // The same failure, over and over (#56): noted at the third,
         // paused at the fifth.
         let mut failures = crate::failures::Guard::default();
+        let mut progress = crate::progress::Progress::default();
+        let mut spent = 0u64;
         // The repo map (#41): the session's first turn renders it from
         // what the session holds so far (the user's words, files already
         // touched, files live memory cites); later turns reuse the
@@ -784,7 +796,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                 tools = now.tools;
                 tool_guidance = now.tool_guidance;
                 sandbox_bash = now.sandbox_bash;
-                max_tool_rounds = now.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+                max_tool_rounds = now.max_tool_rounds.unwrap_or(usize::MAX);
+                max_tokens = now.max_tokens;
                 grace_rounds = now.grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
                 verify = now.verify;
                 design = now.design;
@@ -794,7 +807,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                 permission_mode = mode.get();
             }
             round += 1;
-            if round > max_tool_rounds + grace_rounds {
+            if round > max_tool_rounds.saturating_add(grace_rounds) {
                 break;
             }
             // A resumed round (#58): its calls were chosen before the
@@ -835,6 +848,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 // The old observation describes the pre-compact
                                 // prompt; don't let it re-trigger.
                                 last_input_tokens = None;
+                                progress.compacted();
                                 yield LoopEvent::Compacted { kept, total };
                             }
                         }
@@ -871,6 +885,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     if let Some(steer) = steer.as_mut() {
                         while let Ok(text) = steer.try_recv() {
                             history.lock().await.push(WireMessage::user(&text));
+                            progress.steered();
                             yield LoopEvent::Steered { text };
                         }
                     }
@@ -1044,6 +1059,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             } => {
                                 last_input_tokens = Some(input_tokens);
                                 observed_len = sent_history_len;
+                                spent += input_tokens + output_tokens;
                                 yield LoopEvent::Usage {
                                     input_tokens,
                                     output_tokens,
@@ -1092,6 +1108,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         match shrunk {
                             Some((kept, total)) => {
                                 last_input_tokens = None;
+                                progress.compacted();
                                 yield LoopEvent::Compacted { kept, total };
                                 yield LoopEvent::Overflowed { limit };
                                 continue;
@@ -1193,6 +1210,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         if !steered.is_empty() {
                             for text in steered {
                                 history.lock().await.push(WireMessage::user(&text));
+                                progress.steered();
                                 yield LoopEvent::Steered { text };
                             }
                             continue;
@@ -1529,6 +1547,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     Ok(text) => crate::strip_invisible(&text),
                     Err(text) => format!("error: {}", crate::strip_invisible(&text)),
                 };
+                // As the tool said it, before Gertie's own notes ride it.
+                let answered = result.clone();
                 // The recall log (#127): a search hit or a read of a
                 // memory file put those entries in front of the model.
                 if !result.starts_with("error:")
@@ -1652,7 +1672,16 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     // Gertie's own check has its own cap; the model's
                     // calls get the note in band, on the result.
                     result.push_str(&note);
+                } else if let Some(note) = failures.record_success(
+                    &call,
+                    &answered,
+                    EDIT_TOOLS.contains(&call.name.as_str()),
+                ) {
+                    result.push_str(&note);
                 }
+                progress.record(&call, crate::failures::failure_line(&answered).is_none());
+                let worker = worker_progress.usage(&call.id);
+                spent += worker.input + worker.output;
 
                 if !edited_ui.is_empty() && !images.is_empty() {
                     crate::design::keep_pictures(&mut pictures, &call.name, &result, &images);
@@ -1683,10 +1712,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             if let Some(what) = failures.stuck() {
                 yield LoopEvent::Budgeted {
                     message: format!(
-                        "{}{what}: it failed {} times the same way. Resume to let it try \
-                         again, or tell it what to change.",
+                        "{}{what}. Resume to let it try again, or tell it what to change.",
                         crate::failures::STUCK_OPENING,
-                        crate::failures::PAUSE_AT
                     ),
                 };
                 return;
@@ -1764,9 +1791,62 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     }
                     for text in steered {
                         history.lock().await.push(WireMessage::user(&text));
+                        progress.steered();
                         yield LoopEvent::Steered { text };
                     }
                     continue;
+            }
+
+            // The two brakes of a turn with no round budget (#179): its
+            // token limit, which holds with a budget too, and whether it
+            // still gets anywhere.
+            let over = max_tokens.filter(|limit| spent >= *limit);
+            let verdict = if max_tool_rounds == usize::MAX {
+                let stretch = progress.stretch();
+                (progress.end_round(), stretch)
+            } else {
+                (crate::progress::Verdict::Go, 0)
+            };
+            let pause = match (over, &verdict) {
+                (Some(limit), _) => Some(format!(
+                    "{LIMIT_OPENING}{} tokens for one turn. Resume to go on, or change the limit \
+                     in Settings, Tools & agents.",
+                    grouped(limit)
+                )),
+                (None, (crate::progress::Verdict::Pause, stretch)) => Some(format!(
+                    "{}the same ground: the last {stretch} rounds brought almost nothing new, \
+                     even after it was asked to change approach. Resume to let it try again, or \
+                     tell it what to change.",
+                    crate::failures::STUCK_OPENING
+                )),
+                _ => None,
+            };
+            if let Some(message) = pause {
+                // Words typed meanwhile are kept: they buy the stuck turn
+                // another go, and wait in history for a spent one.
+                let mut steered = false;
+                if let Some(steer) = steer.as_mut() {
+                    while let Ok(text) = steer.try_recv() {
+                        steered = true;
+                        history.lock().await.push(WireMessage::user(&text));
+                        progress.steered();
+                        yield LoopEvent::Steered { text };
+                    }
+                }
+                if over.is_some() || !steered {
+                    yield LoopEvent::Budgeted { message };
+                    return;
+                }
+            } else if verdict.0 == crate::progress::Verdict::Ask {
+                history
+                    .lock()
+                    .await
+                    .push(WireMessage::user(crate::progress::ASK));
+                yield LoopEvent::Nudged {
+                    notice: "Gertie was going over the same ground, so it was asked to change \
+                             approach."
+                        .into(),
+                };
             }
 
             if round >= max_tool_rounds {
@@ -1783,6 +1863,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                 if !steered.is_empty() {
                     for text in steered {
                         history.lock().await.push(WireMessage::user(&text));
+                        progress.steered();
                         yield LoopEvent::Steered { text };
                     }
                     continue;
@@ -1797,10 +1878,12 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                          Stop starting new work: finish or safely set down what is \
                          in flight, and give your final answer now.",
                     ));
-                    yield LoopEvent::Nudged;
+                    yield LoopEvent::Nudged {
+                        notice: "Tool-round budget reached, the model is wrapping up.".into(),
+                    };
                     continue;
                 }
-                if round >= max_tool_rounds + grace_rounds {
+                if round >= max_tool_rounds.saturating_add(grace_rounds) {
                     // The model ignored the wrap-up ask through the
                     // whole grace window: stop spending. Pause like a
                     // rate limit, history intact, the human resumes
@@ -1944,6 +2027,22 @@ fn verifying_command(arguments: &str) -> Option<String> {
     (command.len() <= 200 && words.iter().any(|word| lowered.contains(word))).then_some(command)
 }
 
+/// How a token limit's pause opens.
+pub const LIMIT_OPENING: &str = "Reached your limit of ";
+
+/// 2000000 as 2,000,000.
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
 /// Checks a turn may run: the first, then two after failures.
 pub const VERIFY_RUNS: usize = 3;
 
@@ -2003,6 +2102,14 @@ const ITEM_PREFIX: usize = 240;
 /// The original request keeps a bigger allowance than the digest's
 /// other lines, it anchors everything that follows.
 const REQUEST_PREFIX: usize = 2_000;
+
+/// What the turn was asked, kept as its own message.
+const KEPT_REQUEST: usize = 16_000;
+
+const ORIGINAL_REQUEST: &str = "[user, the original request]";
+const DIGEST_HEAD: &str = "### Earlier history, selected from the record, not summarized";
+const DIGEST_FOOT: &str = "\n\nContext was compacted to fit the window.";
+const BUDGET_NUDGE: &str = "You have reached the tool-round budget for this turn.";
 
 /// Tokens held back for instructions, tools, and the work that follows
 /// a compaction: at least 16k, never more than a quarter of the window
@@ -2087,10 +2194,55 @@ fn compact_in_place(current: &mut Vec<WireMessage>, budget_chars: usize) -> Opti
         return None;
     }
     let digest = select_digest(&current[..tail_start], budget_chars);
+    // What the turn is about stays a message of its own (#179), so the
+    // next compaction finds it again: a long turn goes through many.
+    let asked = current[tail_start..]
+        .iter()
+        .all(|message| !from_the_user(message))
+        .then(|| {
+            current[..tail_start]
+                .iter()
+                .rev()
+                .find(|message| from_the_user(message))
+        })
+        .flatten()
+        .and_then(|message| message.content.as_deref())
+        .map(|text| WireMessage::user(prefix(text, KEPT_REQUEST)));
     let tail: Vec<WireMessage> = current.drain(tail_start..).collect();
     *current = vec![selection_message(&digest)];
+    current.extend(asked);
     current.extend(tail);
     Some((current.len(), total))
+}
+
+/// Whether a user message is the person's, not a note Gertie put in.
+fn from_the_user(message: &WireMessage) -> bool {
+    message.role == Role::User
+        && message.content.as_deref().is_some_and(|text| {
+            !text.trim().is_empty()
+                && !text.starts_with("[gertie:")
+                && !text.starts_with(BUDGET_NUDGE)
+        })
+}
+
+/// An earlier digest's lines, one per item: a request can span several.
+fn digest_items(content: &str) -> Option<Vec<String>> {
+    let body = content.strip_prefix(DIGEST_HEAD)?;
+    let body = body.split(DIGEST_FOOT).next().unwrap_or(body).trim();
+    let mut items: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let opens = ["[user", "[assistant", "[tool]", "[system]"]
+            .iter()
+            .any(|tag| line.starts_with(tag));
+        match items.last_mut() {
+            Some(item) if !opens => {
+                item.push('\n');
+                item.push_str(line);
+            }
+            _ => items.push(line.to_string()),
+        }
+    }
+    Some(items)
 }
 
 /// chars/4: the boring token estimate, used only when the provider
@@ -2119,15 +2271,25 @@ fn select_digest(head: &[WireMessage], budget_chars: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     // The original request anchors the selection; it survives every
     // compaction (bounded by its own larger prefix).
-    if let Some(first) = head
+    let earlier = head
+        .first()
+        .filter(|message| message.role == Role::System)
+        .and_then(|message| digest_items(message.content.as_deref()?));
+    let anchor = earlier
         .iter()
-        .find(|message| message.role == Role::User)
+        .flatten()
+        .find(|item| item.starts_with(ORIGINAL_REQUEST));
+    if let Some(anchor) = anchor {
+        lines.push(anchor.clone());
+    } else if let Some(first) = head
+        .iter()
+        .find(|message| from_the_user(message))
         .and_then(|message| message.content.as_deref())
     {
         let text = first.trim();
         if !text.is_empty() {
             lines.push(format!(
-                "[user, the original request] {}",
+                "{ORIGINAL_REQUEST} {}",
                 prefix(text, REQUEST_PREFIX)
             ));
         }
@@ -2136,11 +2298,30 @@ fn select_digest(head: &[WireMessage], budget_chars: usize) -> String {
     // the kept tail matter most), stop when the budget is spent, then
     // put the survivors back in the order they happened. The anchor
     // message is skipped, it already has its line.
-    let first_user = head.iter().position(|message| message.role == Role::User);
+    let first_user = anchor
+        .is_none()
+        .then(|| head.iter().position(from_the_user))
+        .flatten();
     let mut spent: usize = lines.iter().map(String::len).sum();
     let mut items: Vec<String> = Vec::new();
     'outer: for (position, message) in head.iter().enumerate().rev() {
         if Some(position) == first_user {
+            continue;
+        }
+        // An earlier digest gives its lines, not its first few words.
+        if position == 0
+            && let Some(earlier) = &earlier
+        {
+            for item in earlier.iter().rev() {
+                if Some(item) == anchor {
+                    continue;
+                }
+                if spent + item.len() > budget_chars {
+                    break 'outer;
+                }
+                spent += item.len();
+                items.push(item.clone());
+            }
             continue;
         }
         if let Some(content) = message
@@ -2149,11 +2330,13 @@ fn select_digest(head: &[WireMessage], budget_chars: usize) -> String {
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            let line = format!(
-                "[{}] {}",
-                role_name(&message.role),
-                prefix(content, ITEM_PREFIX)
-            );
+            // The person's words are the turn's directions: more of them.
+            let most = if from_the_user(message) {
+                REQUEST_PREFIX
+            } else {
+                ITEM_PREFIX
+            };
+            let line = format!("[{}] {}", role_name(&message.role), prefix(content, most));
             if spent + line.len() > budget_chars {
                 break;
             }
@@ -2291,9 +2474,7 @@ fn selection_message(digest: &str) -> WireMessage {
     WireMessage {
         role: Role::System,
         content: Some(format!(
-            "### Earlier history, selected from the record, not summarized\n\n\
-             {digest}\n\n\
-             Context was compacted to fit the window. The lines above are\n\
+            "{DIGEST_HEAD}\n\n{digest}{DIGEST_FOOT} The lines above are\n\
              verbatim prefixes, not a retelling; the full text of every\n\
              omitted message is still in the session record, the\n\
              read_session tool retrieves it."
@@ -3190,6 +3371,7 @@ mod tests {
             sandbox_bash: false,
             max_tool_rounds: None,
             grace_rounds: None,
+            max_tokens: None,
             verify: None,
             design: crate::DesignSettings::default(),
             tool_guidance: Default::default(),
@@ -3781,12 +3963,11 @@ mod tests {
     fn round_scripts(count: usize, last: Event) -> Vec<Vec<Event>> {
         let mut scripts = Vec::new();
         for i in 0..count {
-            let _ = i;
             scripts.push(vec![
                 Event::ToolCall {
                     id: format!("c{i}"),
                     name: "peek".into(),
-                    arguments: "{}".into(),
+                    arguments: format!("{{\"n\": {i}}}"),
                 },
                 Event::Done,
             ]);
@@ -3819,7 +4000,8 @@ mod tests {
             },
         ));
         let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let (spec, broker) = turn(provider, tools, history.clone(), "go");
+        let (mut spec, broker) = turn(provider, tools, history.clone(), "go");
+        spec.max_tool_rounds = Some(DEFAULT_MAX_TOOL_ROUNDS);
         let events = drain(run_turn(spec), &broker, |_| {
             panic!("read-only tools must not prompt")
         });
@@ -3827,7 +4009,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, LoopEvent::Nudged)),
+                .any(|event| matches!(event, LoopEvent::Nudged { .. })),
             "the wrap-up nudge fired at the budget"
         );
         assert!(
@@ -3876,7 +4058,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, LoopEvent::Nudged)),
+                .any(|event| matches!(event, LoopEvent::Nudged { .. })),
             "the nudge fired at the spec's budget, round 2"
         );
         assert!(
@@ -3907,7 +4089,8 @@ mod tests {
             },
         ));
         let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let (spec, broker) = turn(provider, tools, history.clone(), "go");
+        let (mut spec, broker) = turn(provider, tools, history.clone(), "go");
+        spec.max_tool_rounds = Some(DEFAULT_MAX_TOOL_ROUNDS);
         let events = drain(run_turn(spec), &broker, |_| {
             panic!("read-only tools must not prompt")
         });
@@ -3915,7 +4098,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, LoopEvent::Nudged)),
+                .any(|event| matches!(event, LoopEvent::Nudged { .. })),
             "the nudge fired once at the budget"
         );
         assert_eq!(
@@ -3960,6 +4143,7 @@ mod tests {
         ));
         let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let (mut spec, broker) = turn(provider, tools, history.clone(), "go");
+        spec.max_tool_rounds = Some(DEFAULT_MAX_TOOL_ROUNDS);
         let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
         steer_tx
             .send("wait, check the other file".to_string())
@@ -3975,6 +4159,165 @@ mod tests {
             "the steer landed at the boundary instead of dying"
         );
         assert!(events.iter().any(|event| matches!(event, LoopEvent::Done)));
+    }
+
+    fn peek_rounds(
+        rounds: usize,
+        arguments: impl Fn(usize) -> String,
+        usage: u64,
+    ) -> (Arc<ScriptedProvider>, ToolRegistry) {
+        let (provider, tools) = peek_registry();
+        let mut scripts: Vec<Vec<Event>> = (0..rounds)
+            .map(|round| {
+                vec![
+                    Event::Usage {
+                        input_tokens: usage,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                    },
+                    Event::ToolCall {
+                        id: format!("c{round}"),
+                        name: "peek".into(),
+                        arguments: arguments(round),
+                    },
+                    Event::Done,
+                ]
+            })
+            .collect();
+        scripts.push(vec![
+            Event::Token {
+                delta: "finished".into(),
+            },
+            Event::Done,
+        ]);
+        *provider.scripts.lock().unwrap() = scripts;
+        (provider, tools)
+    }
+
+    /// #179: with no budget of its own, a turn that keeps doing new
+    /// things runs as long as it needs, and nobody hears about it.
+    #[test]
+    fn a_turn_that_makes_progress_runs_on() {
+        let (provider, tools) = peek_rounds(250, |round| format!("{{\"n\": {round}}}"), 0);
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (spec, broker) = turn(provider, tools, history.clone(), "go");
+        let events = drain(run_turn(spec), &broker, |_| panic!("reads don't ask"));
+        assert!(matches!(events.last(), Some(LoopEvent::Done)));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LoopEvent::Nudged { .. }))
+        );
+        let users = history
+            .blocking_lock()
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .count();
+        assert_eq!(users, 1);
+    }
+
+    /// Going round the same dozen calls: asked once, then paused as
+    /// stuck, and a resume starts afresh.
+    #[test]
+    fn a_turn_going_in_circles_is_asked_then_paused() {
+        /// Never the same answer twice, like a test run's timings: only
+        /// the calls repeat.
+        struct Timed(std::sync::atomic::AtomicUsize);
+        impl Tool for Timed {
+            fn name(&self) -> &'static str {
+                "peek"
+            }
+            fn description(&self) -> String {
+                String::new()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn run<'a>(
+                &'a self,
+                _arguments: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>>
+            {
+                let at = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async move { Ok(format!("ok in {at} ms")) })
+            }
+        }
+        let circles = |rounds| {
+            let (provider, _) = peek_rounds(rounds, |round| format!("{{\"n\": {}}}", round % 9), 0);
+            let timed: Arc<dyn Tool> = Arc::new(Timed(Default::default()));
+            (provider, registry(&[timed]))
+        };
+        let (provider, tools) = circles(300);
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (spec, broker) = turn(provider.clone(), tools, history.clone(), "go");
+        let events = drain(run_turn(spec), &broker, |_| panic!("reads don't ask"));
+        let asked = events
+            .iter()
+            .filter(|event| matches!(event, LoopEvent::Nudged { .. }))
+            .count();
+        assert_eq!(asked, 1);
+        assert!(
+            matches!(events.last(), Some(LoopEvent::Budgeted { message })
+                if message.starts_with(crate::failures::STUCK_OPENING))
+        );
+        assert_eq!(provider.seen.lock().unwrap().len(), 80);
+        assert_paired(&history.blocking_lock());
+
+        let (provider, tools) = circles(3);
+        let (mut spec, broker) = turn(provider, tools, history, "ignored");
+        spec.user_message = None;
+        let events = drain(run_turn(spec), &broker, |_| panic!("reads don't ask"));
+        assert!(matches!(events.last(), Some(LoopEvent::Done)));
+    }
+
+    /// The token limit pauses after the round that passed it, whatever
+    /// the work, and keeps words typed meanwhile.
+    #[test]
+    fn a_token_limit_pauses_the_turn() {
+        let (provider, tools) = peek_rounds(50, |round| format!("{{\"n\": {round}}}"), 400_000);
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (mut spec, broker) = turn(provider.clone(), tools, history.clone(), "go");
+        spec.max_tokens = Some(1_000_000);
+        let events = drain(run_turn(spec), &broker, |_| panic!("reads don't ask"));
+        assert!(
+            matches!(events.last(), Some(LoopEvent::Budgeted { message })
+                if message.starts_with(LIMIT_OPENING) && message.contains("1,000,000"))
+        );
+        assert_eq!(provider.seen.lock().unwrap().len(), 3);
+        assert_paired(&history.blocking_lock());
+    }
+
+    /// A worker's tokens are the turn's.
+    #[test]
+    fn a_workers_tokens_count_toward_the_limit() {
+        let critic: Arc<dyn Tool> = Arc::new(ScriptedCritic {
+            reports: std::sync::Mutex::new(vec!["fine"]),
+            briefs: std::sync::Mutex::new(Vec::new()),
+            pictures: std::sync::Mutex::new(Vec::new()),
+        });
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    Event::ToolCall {
+                        id: "w".into(),
+                        name: "agent_design".into(),
+                        arguments: r#"{"brief": "look"}"#.into(),
+                    },
+                    Event::Done,
+                ],
+                say("done"),
+            ]),
+        });
+        let (mut spec, broker) = turn(
+            provider,
+            registry(&[critic]),
+            Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            "go",
+        );
+        spec.max_tokens = Some(110);
+        let events = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+        assert!(matches!(events.last(), Some(LoopEvent::Budgeted { .. })));
     }
 
     /// A resume turn pushes nothing: it continues from history as it
@@ -6616,7 +6959,11 @@ mod tests {
         let (kept, total) =
             compact_in_place(&mut current, 100_000).expect("there is a head to select");
         assert_eq!(total, 22);
-        assert_eq!(kept, 1 + KEEP_TAIL, "the digest replaces the head only");
+        assert_eq!(
+            kept,
+            2 + KEEP_TAIL,
+            "the digest and the request replace the head only"
+        );
         assert_eq!(current[0].role, Role::System);
         let digest = current[0].content.as_deref().unwrap();
         assert!(digest.contains("selected from the record"));
@@ -6626,6 +6973,65 @@ mod tests {
             current.last().unwrap().content.as_deref(),
             Some("fresh work")
         );
+    }
+
+    /// #179: a turn of hundreds of rounds compacts again and again, and
+    /// still knows the chat's first request, what this turn was asked,
+    /// what was said mid-way, and what it did early on.
+    #[test]
+    fn what_was_asked_survives_many_compactions() {
+        let long = format!("finish the release\n\n- step one\n- {}", "x".repeat(600));
+        let mut current = vec![
+            WireMessage::user("build me an app\nwith two lines"),
+            WireMessage::assistant("built"),
+            WireMessage::user(&long),
+            WireMessage::assistant("early: chose sqlite"),
+        ];
+        for pass in 0..6 {
+            for step in 0..20 {
+                current.push(WireMessage::assistant(format!("pass {pass} step {step}")));
+            }
+            if pass == 1 {
+                current.push(WireMessage::user(crate::progress::ASK));
+            }
+            compact_in_place(&mut current, 40_000).expect("something to select");
+            assert_eq!(current[0].role, Role::System);
+            let digest = current[0].content.as_deref().unwrap();
+            assert_eq!(digest.matches(ORIGINAL_REQUEST).count(), 1, "{digest}");
+            assert!(digest.contains("build me an app\nwith two lines"));
+            assert!(digest.contains("early: chose sqlite"), "{digest}");
+            assert_eq!(digest.matches(DIGEST_HEAD).count(), 1, "not nested");
+            assert!(
+                current[1..]
+                    .iter()
+                    .any(|message| message.content.as_deref() == Some(long.as_str())),
+                "the turn's own request, whole, after pass {pass}"
+            );
+        }
+        // Said mid-turn, it becomes what the turn is about.
+        current.push(WireMessage::user("use postgres instead"));
+        for step in 0..20 {
+            current.push(WireMessage::assistant(format!("after {step}")));
+        }
+        compact_in_place(&mut current, 40_000).unwrap();
+        assert_eq!(current[1].content.as_deref(), Some("use postgres instead"));
+        let digest = current[0].content.as_deref().unwrap();
+        assert!(
+            digest.contains("- step one"),
+            "the earlier one is in the digest"
+        );
+
+        // A tight budget still holds.
+        for step in 0..200 {
+            current.push(WireMessage::assistant(format!(
+                "{step} {}",
+                "y".repeat(200)
+            )));
+        }
+        compact_in_place(&mut current, 5_000).unwrap();
+        let digest = current[0].content.as_deref().unwrap();
+        assert!(digest.len() < 6_000, "{}", digest.len());
+        assert!(digest.contains("build me an app"));
     }
 
     #[test]

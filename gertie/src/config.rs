@@ -324,7 +324,8 @@ pub struct VerifyConfig {
 /// `grace_rounds` more to land it before the turn pauses resumable.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct TurnConfig {
-    /// Tool rounds before the wrap-up nudge. 0 = the built-in default.
+    /// Tool rounds before the wrap-up nudge. 0 or absent = no fixed
+    /// number: a chat goes on while it makes progress (#179).
     #[serde(default)]
     pub max_tool_rounds: Option<usize>,
     /// Grace rounds after the nudge before the pause. 0 = the
@@ -335,6 +336,10 @@ pub struct TurnConfig {
     /// model's window. Absent = 160k; 0 = only the window's 80% decides.
     #[serde(default)]
     pub compact_at_tokens: Option<u64>,
+    /// The most tokens one turn may use, its workers' included, before
+    /// it pauses. 0 or absent = no limit.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -930,10 +935,11 @@ pub struct ConfigEdits {
     pub memory_dream_days: u64,
     pub mcp_servers: Vec<McpServerConfig>,
     pub agents: Vec<AgentConfig>,
-    /// The turn's round budgets (None = leave the file's keys alone,
-    /// the defaults read through).
+    /// The turn's budgets (None = leave the file's keys alone, 0 =
+    /// remove the key, so the default reads through).
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
+    pub max_turn_tokens: Option<u64>,
     /// New sessions' permission mode (None = leave the file's key
     /// alone; the panel always shows a choice, so its None means the
     /// user cleared a file-set value back to the default).
@@ -1079,11 +1085,20 @@ impl ConfigEdits {
         let Some(toml_edit::Item::Table(turn)) = root.get_mut("turn") else {
             unreachable!("just inserted as a table")
         };
-        if let Some(rounds) = self.max_tool_rounds {
-            turn.insert("max_tool_rounds", toml_edit::value(rounds as i64));
-        }
-        if let Some(rounds) = self.grace_rounds {
-            turn.insert("grace_rounds", toml_edit::value(rounds as i64));
+        for (key, edit) in [
+            ("max_tool_rounds", self.max_tool_rounds.map(|n| n as i64)),
+            ("grace_rounds", self.grace_rounds.map(|n| n as i64)),
+            ("max_tokens", self.max_turn_tokens.map(|n| n as i64)),
+        ] {
+            match edit {
+                Some(0) => {
+                    turn.remove(key);
+                }
+                Some(value) => {
+                    turn.insert(key, toml_edit::value(value));
+                }
+                None => {}
+            }
         }
 
         // New sessions' permission mode: a written key names the mode,
@@ -1713,12 +1728,26 @@ impl Config {
     /// built-in default (the loop holds the constant; this resolves
     /// config's say).
     pub fn resolve_max_tool_rounds(&self) -> Option<usize> {
-        self.turn.as_ref().and_then(|t| t.max_tool_rounds)
+        self.turn
+            .as_ref()
+            .and_then(|t| t.max_tool_rounds)
+            .filter(|rounds| *rounds > 0)
+    }
+
+    /// The most tokens one turn may use, None for no limit.
+    pub fn resolve_max_turn_tokens(&self) -> Option<u64> {
+        self.turn
+            .as_ref()
+            .and_then(|t| t.max_tokens)
+            .filter(|tokens| *tokens > 0)
     }
 
     /// The grace window after the wrap-up nudge, same pattern.
     pub fn resolve_grace_rounds(&self) -> Option<usize> {
-        self.turn.as_ref().and_then(|t| t.grace_rounds)
+        self.turn
+            .as_ref()
+            .and_then(|t| t.grace_rounds)
+            .filter(|rounds| *rounds > 0)
     }
 
     /// The compaction ceiling in tokens (None = the loop's default).
@@ -3123,6 +3152,35 @@ default_mode = "full_access"
         assert!(
             raw.contains("max_tool_rounds = 90") && raw.contains("grace_rounds = 12"),
             "a None save leaves the file's turn keys standing: {raw}"
+        );
+    }
+
+    /// #179: an emptied field takes its key out, so the default is back,
+    /// and the other [turn] keys stay.
+    #[test]
+    fn an_emptied_budget_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[turn]\nmax_tool_rounds = 500\nmax_tokens = 9\ncompact_at_tokens = 64000\n",
+        )
+        .unwrap();
+        ConfigEdits {
+            max_tool_rounds: Some(0),
+            max_turn_tokens: Some(2_000_000),
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.resolve_max_tool_rounds(), None);
+        assert_eq!(config.resolve_max_turn_tokens(), Some(2_000_000));
+        assert_eq!(config.resolve_compact_at(), Some(64_000));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("max_tool_rounds")
         );
     }
 
