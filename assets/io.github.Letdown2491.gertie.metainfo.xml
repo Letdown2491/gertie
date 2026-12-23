@@ -25,6 +25,14 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.6.0" date="2026-12-23">
+      <description>
+        <p>Security: since 2.4.0, a mockup shown as offline could still reach your computer, your local network or the web. It no longer can, so update if you use mockups.</p>
+        <p>A turn goes on for as long as it makes progress, instead of stopping after 60 rounds. When it repeats itself it is asked to try another way, then pauses. You can cap a turn's tokens in Settings.</p>
+        <p>Help with interfaces: a short checklist on the first UI edit, a design agent that critiques screens and compares ideas, and an optional critique of every UI change before the turn ends.</p>
+        <p>Mockups can load styles and fonts from the web, if you turn it on in Settings.</p>
+      </description>
+    </release>
     <release version="2.5.1" date="2026-12-19">
       <description>
         <p>A first run now leaves a voice file beside your config, a starting point for how the writing skill should sound when it drafts your docs, READMEs and commit messages. Edit it to match your own writing, or delete it; either way it is never written back over.</p>
