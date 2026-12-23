@@ -9562,6 +9562,13 @@ fn the_design_page_turns_on_the_critique_and_online_mockups() {
     let (design, _, config) = click("critique-off");
     assert_eq!(design.settings.critique, gertie_core::Critique::Off);
     assert_eq!(config.endpoints.len(), 2, "the rest of the file stands");
+
+    // Removing the critic's endpoint gives the job back to the chat's
+    // model, instead of leaving a name that means nothing.
+    click("nav-endpoints");
+    let (_, _, config) = click("remove-endpoint-1");
+    assert_eq!(config.endpoints.len(), 1);
+    assert_eq!(config.design.and_then(|design| design.critic), None);
 }
 
 /// #179: the token limit is typed in Settings the way people write it,

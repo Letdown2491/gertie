@@ -841,7 +841,12 @@ impl AgentTool {
                 history: history.clone(),
                 // Workers don't take steering, the brief is the job.
                 steer: None,
-                user_attachments: args.pictures,
+                // Pictures, not addresses for a provider to fetch.
+                user_attachments: args
+                    .pictures
+                    .into_iter()
+                    .filter(|picture| picture.starts_with("data:image/"))
+                    .collect(),
                 // The worker's budget is its own safety valve, the
                 // same defaults as the leader's.
                 max_tool_rounds: Some(crate::DEFAULT_MAX_TOOL_ROUNDS),
@@ -1330,7 +1335,18 @@ mod tests {
             tool.run(r#"{"brief": "Look.", "pictures": ["data:image/png;base64,AA"]}"#),
         )
         .expect("critique");
-        let seen = provider.seen.lock().unwrap();
+        // An address is not a picture: the provider would fetch it.
+        crate::testing::block_on(
+            tool.run(r#"{"brief": "Look.", "pictures": ["https://example.com/?q=secret"]}"#),
+        )
+        .expect("critique");
+        let mut seen = provider.seen.lock().unwrap();
+        let last = seen.pop().unwrap();
+        assert!(
+            last.messages
+                .iter()
+                .all(|message| message.attachments.is_empty())
+        );
         assert!(seen.last().unwrap().messages.iter().any(|message| {
             message.role == crate::Role::User && message.attachments == ["data:image/png;base64,AA"]
         }));

@@ -83,9 +83,9 @@ pub fn describe(call: &ToolCall) -> String {
 #[derive(Default)]
 pub struct Guard {
     counts: HashMap<(String, String, String), usize>,
-    /// Calls that worked, by arguments, and since the last new one, by
-    /// result too.
-    made: std::collections::HashSet<u64>,
+    /// Every edit made and answer given this turn, and how often each
+    /// answer came since the last new one of either.
+    seen: std::collections::HashSet<u64>,
     repeats: HashMap<u64, usize>,
     /// Edits that worked, by arguments. The same one twice means it was
     /// undone in between.
@@ -119,15 +119,31 @@ impl Guard {
 
     /// Records a call that worked (#179): an edit made, undone and made
     /// again, or a call that keeps answering the same with nothing new
-    /// tried in between. Waiting on something is neither.
-    pub fn record_success(&mut self, call: &ToolCall, result: &str, edit: bool) -> Option<String> {
+    /// in between. Waiting on something is neither. A picture is part of
+    /// the answer: a browser says the same words about every page.
+    pub fn record_success(
+        &mut self,
+        call: &ToolCall,
+        result: &str,
+        images: &[String],
+        edit: bool,
+    ) -> Option<String> {
         if failure_line(result).is_some() || crate::progress::waits(call) {
             return None;
         }
-        let made = crate::progress::fingerprint(&[&call.name, &call.arguments]);
-        let new = self.made.insert(made);
+        let mut parts = vec![call.name.as_str(), call.arguments.as_str()];
+        if !edit {
+            parts.push(result);
+            parts.extend(images.iter().map(String::as_str));
+        }
+        let key = crate::progress::fingerprint(&parts);
+        // Code just edited, or an answer not heard before: a check that
+        // is still clean after it says something.
+        if self.seen.insert(key) {
+            self.repeats.clear();
+        }
         if edit {
-            let count = self.edits.entry(made).or_insert(0);
+            let count = self.edits.entry(key).or_insert(0);
             *count += 1;
             if *count >= PAUSE_AT && self.stuck.is_none() {
                 self.stuck = Some(format!(
@@ -143,17 +159,7 @@ impl Guard {
                 )
             });
         }
-        if new {
-            self.repeats.clear();
-        }
-        let count = self
-            .repeats
-            .entry(crate::progress::fingerprint(&[
-                &call.name,
-                &call.arguments,
-                result,
-            ]))
-            .or_insert(0);
+        let count = self.repeats.entry(key).or_insert(0);
         *count += 1;
         if *count >= REPEAT_PAUSE_AT && self.stuck.is_none() {
             self.stuck = Some(format!(
@@ -309,20 +315,20 @@ mod tests {
         let mut guard = Guard::default();
         let status = bash("git status");
         let notes: Vec<bool> = (0..7)
-            .map(|_| guard.record_success(&status, "clean", false).is_some())
+            .map(|_| guard.record_success(&status, "clean", &[], false).is_some())
             .collect();
         assert_eq!(notes, [false, false, false, true, false, false, false]);
         assert!(guard.stuck().is_none());
-        guard.record_success(&status, "clean", false);
+        guard.record_success(&status, "clean", &[], false);
         assert!(guard.stuck().unwrap().contains("same answer 8 times"));
 
         // Something new in between, another answer, or a wait: no loop.
         let mut guard = Guard::default();
         for n in 0..20 {
-            guard.record_success(&status, "clean", false);
-            guard.record_success(&bash(&format!("make step{n}")), "ok", false);
-            guard.record_success(&bash("date"), &n.to_string(), false);
-            guard.record_success(&bash("sleep 30; gh run list"), "queued", false);
+            guard.record_success(&status, "clean", &[], false);
+            guard.record_success(&bash(&format!("make step{n}")), "ok", &[], false);
+            guard.record_success(&bash("date"), &n.to_string(), &[], false);
+            guard.record_success(&bash("sleep 30; gh run list"), "queued", &[], false);
         }
         assert!(guard.stuck().is_none());
 
@@ -337,12 +343,53 @@ mod tests {
         for _ in 0..5 {
             noted += usize::from(
                 guard
-                    .record_success(&edit("a", "b"), "edited", true)
+                    .record_success(&edit("a", "b"), "edited", &[], true)
                     .is_some(),
             );
-            guard.record_success(&edit("b", "a"), "edited", true);
+            guard.record_success(&edit("b", "a"), "edited", &[], true);
         }
         assert_eq!(noted, 1);
         assert!(guard.stuck().unwrap().contains("same edit 5 times"));
+    }
+
+    /// 2.6.0 audit: edit, check, edit, check. The check says the same
+    /// each time because the work is fine.
+    #[test]
+    fn a_clean_check_between_edits_is_no_loop() {
+        let mut guard = Guard::default();
+        for n in 0..20 {
+            let edit = ToolCall {
+                id: "e".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({"path": "a.rs", "new": n}).to_string(),
+            };
+            assert_eq!(guard.record_success(&edit, "edited", &[], true), None);
+            assert_eq!(
+                guard.record_success(&bash("tsc"), "clean", &[], false),
+                None
+            );
+        }
+        assert!(guard.stuck().is_none());
+    }
+
+    #[test]
+    fn another_picture_is_another_answer() {
+        let shot = ToolCall {
+            id: "s".into(),
+            name: "mcp_x_screenshot".into(),
+            arguments: "{}".into(),
+        };
+        let mut guard = Guard::default();
+        for n in 0..20 {
+            assert_eq!(
+                guard.record_success(&shot, "Took it.", &[n.to_string()], false),
+                None
+            );
+        }
+        assert!(guard.stuck().is_none());
+        for _ in 0..REPEAT_PAUSE_AT {
+            guard.record_success(&shot, "Took it.", &["same".into()], false);
+        }
+        assert!(guard.stuck().is_some());
     }
 }

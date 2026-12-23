@@ -985,7 +985,13 @@ impl SettingsPanelView {
             fallback: (!form.fallback).then_some(false),
         };
         match form.editing {
-            Some(index) => self.endpoints[index] = draft,
+            Some(index) => {
+                let was = std::mem::replace(&mut self.endpoints[index], draft).name;
+                let now = self.endpoints[index].name.clone();
+                if was != now {
+                    self.endpoint_gone(&was, Some(now));
+                }
+            }
             None => {
                 if self.default_endpoint.is_none() {
                     self.default_endpoint = Some(draft.name.clone());
@@ -1020,8 +1026,17 @@ impl SettingsPanelView {
         }
     }
 
+    /// The critique's model is named by its endpoint: a rename takes
+    /// the choice along, a removal gives it back to the chat's.
+    fn endpoint_gone(&mut self, was: &str, now: Option<String>) {
+        if self.design.critic.as_deref() == Some(was) {
+            self.design_edits.critic = Some(now);
+        }
+    }
+
     fn remove_endpoint(&mut self, index: usize, cx: &mut Context<Self>) {
         let removed = self.endpoints.remove(index);
+        self.endpoint_gone(&removed.name, None);
         if self.default_endpoint.as_deref() == Some(removed.name.as_str()) {
             self.default_endpoint = self.endpoints.first().map(|e| e.name.clone());
         }

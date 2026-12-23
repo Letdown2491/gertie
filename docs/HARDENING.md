@@ -305,6 +305,15 @@ A read-through of everything since 2.5.0 (about 3,300 lines), focused on online 
 - Pointing the critic at another model through an `[[agents]]` entry dropped its read-only tool list. `[design] critic` moves the built-in agent whole.
 - With `--config`, Settings saved to the default config file rather than the one that was loaded.
 
+A second pass the same day covered what was added after the first: the Design page, the critique's use of the chat's pictures, and turns without a round limit (#179). Fixed before any of it was released:
+
+- **Healthy work could be paused as a loop.** Editing a file and running the same quiet check (a type checker with nothing to report) counted as one answer given over and over, and the eighth paused the turn. An edit, or an answer not heard before, now starts the count again.
+- A browser tool that says the same words about every page counted as a repeat although the picture was new. The picture is part of the answer now.
+- **A tool's output could pass for the user's words** once a long chat was condensed: a page with a line written like Gertie's own "the original request" became the request in a chat that had lost its first message, and stayed. Lines from anyone but the user are indented, so none starts an entry.
+- The request kept through each condensing was copied into the record again every time, taking room from what the turn had done.
+- Removing or renaming the endpoint chosen for the critique left a name that meant nothing.
+- A picture handed to an agent must be image data. An address was already refused by both providers; now it doesn't get that far.
+
 Checked and left as they are: a repo's config can't turn the critique or online mockups on, or send the critic off this machine; the critic's own tool calls still ask as any worker's do; a critique runs at most once a turn, and its cost counts once. `cargo audit` reports no vulnerabilities, and the 18 warnings are unchanged from 2.5.0.
 
 ## Taken over for 2.2.1 (2026-12-04)
