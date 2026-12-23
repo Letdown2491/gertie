@@ -2364,6 +2364,23 @@ impl SettingsPanelView {
                     .into_any_element(),
             );
         }
+        let no_browser = in_force.as_ref().is_some_and(|design| {
+            matches!(&design.settings.critique, gertie_core::Critique::AfterUiTurns(look)
+                if look.no_browser)
+        });
+        if no_browser {
+            critique_rows.push(
+                div()
+                    .id("critique-needs")
+                    .test_support()
+                    .py(px(5.))
+                    .child(section_note(
+                        "Needs Chrome (or Chromium, Brave, Edge), or a browser MCP.",
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
         if critique != Scope::Off {
             critique_rows.push(self.critic_row(cx));
         }

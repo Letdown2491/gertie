@@ -748,6 +748,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         let mut edited_ui: Vec<String> = Vec::new();
         let mut critiquing: Option<String> = None;
         let mut critique_outcome: Option<crate::CritiqueOutcome> = None;
+        // What its tools have shown since its first UI edit, for a
+        // critic with no browser of its own.
+        let mut pictures: Vec<crate::design::Picture> = Vec::new();
 
         // The resumed round (#58) rejoins its assistant message: a
         // reloaded history holds only the calls that got answers.
@@ -1164,6 +1167,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 workspace_root.as_deref(),
                                 &edited_ui,
                                 opened,
+                                &mut pictures,
                                 &mut seen_ids,
                             )
                     {
@@ -1193,7 +1197,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             }
                             continue;
                         }
-                        if let Some(reason) = critique_unavailable(&design, &edited_ui) {
+                        if let Some(reason) = critique_unavailable(&design, &edited_ui, &pictures, critiquing.is_some()) {
                             yield LoopEvent::CritiqueUnavailable { reason };
                         }
                         yield LoopEvent::Done;
@@ -1477,7 +1481,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                         && call.name == "bash"
                                         && permission_mode != PermissionMode::FullAccess;
                                     let guarded = unasked.then(|| unasked_call(&call));
-                                    let run_call = guarded.as_ref().unwrap_or(&call);
+                                    let pictured =
+                                        pictured_call(&call, critiquing.as_deref(), &pictures);
+                                    let run_call =
+                                        guarded.as_ref().or(pictured.as_ref()).unwrap_or(&call);
                                     let ran_at = std::time::Instant::now();
                                     let (ran, produced) = tool
                                         .run_with_images(run_call, &worker_progress, turn_token)
@@ -1502,9 +1509,14 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             }
                         } else {
                             yield LoopEvent::ToolCallStarted { call: call.clone() };
+                            let pictured = pictured_call(&call, critiquing.as_deref(), &pictures);
                             let ran_at = std::time::Instant::now();
                             let (ran, produced) = tool
-                                .run_with_images(&call, &worker_progress, turn_token)
+                                .run_with_images(
+                                    pictured.as_ref().unwrap_or(&call),
+                                    &worker_progress,
+                                    turn_token,
+                                )
                                 .await;
                             log_tool(prompt_source, &call.name, ran_at.elapsed());
                             images = produced;
@@ -1642,6 +1654,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     result.push_str(&note);
                 }
 
+                if !edited_ui.is_empty() && !images.is_empty() {
+                    crate::design::keep_pictures(&mut pictures, &call.name, &result, &images);
+                }
+
                 // The strip above is the prompt boundary: tool output,
                 // a web page, an MCP payload, anything the world sent
                 // back, enters the model's context and the transcript
@@ -1726,6 +1742,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 workspace_root.as_deref(),
                                 &edited_ui,
                                 opened,
+                                &mut pictures,
                                 &mut seen_ids,
                             )
                         {
@@ -1739,7 +1756,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             ready_calls = Some(calls);
                             continue;
                         }
-                        if let Some(reason) = critique_unavailable(&design, &edited_ui) {
+                        if let Some(reason) = critique_unavailable(&design, &edited_ui, &pictures, critiquing.is_some()) {
                             yield LoopEvent::CritiqueUnavailable { reason };
                         }
                         yield LoopEvent::Done;
@@ -1809,6 +1826,7 @@ fn critique_call(
     root: Option<&std::path::Path>,
     edited_ui: &[String],
     opened: Option<String>,
+    pictures: &mut Vec<crate::design::Picture>,
     seen_ids: &mut std::collections::HashSet<String>,
 ) -> Option<ToolCall> {
     let crate::Critique::AfterUiTurns(look) = &design.critique else {
@@ -1816,12 +1834,12 @@ fn critique_call(
     };
     let look = &crate::LookAt {
         dev_url: look.dev_url.clone().or(opened),
-        window: look.window.clone(),
+        ..look.clone()
     };
     if !tools.contains_key(crate::design::CRITIC) {
         return None;
     }
-    let brief = crate::design::critique_brief(root?, edited_ui, look)?;
+    let brief = crate::design::critique_brief(root?, edited_ui, look, pictures)?;
     Some(ToolCall {
         id: unique_call_id("gertie-critique".into(), seen_ids),
         name: crate::design::CRITIC.into(),
@@ -1839,7 +1857,7 @@ fn opened_url(
     history: &[WireMessage],
 ) -> Option<String> {
     match &design.critique {
-        crate::Critique::AfterUiTurns(look) if look.dev_url.is_none() => {}
+        crate::Critique::AfterUiTurns(look) if look.dev_url.is_none() && !look.no_browser => {}
         _ => return None,
     }
     let screenshot = tools.get("screenshot")?;
@@ -1865,9 +1883,44 @@ fn opened_url(
         })
 }
 
+/// The critic's call with the chat's pictures in it, as it is run. The
+/// call in the history and on screen goes without: they are megabytes.
+fn pictured_call(
+    call: &ToolCall,
+    critiquing: Option<&str>,
+    pictures: &[crate::design::Picture],
+) -> Option<ToolCall> {
+    if critiquing != Some(call.id.as_str()) || pictures.is_empty() {
+        return None;
+    }
+    let mut arguments: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+    arguments["pictures"] = pictures
+        .iter()
+        .map(|picture| picture.data.as_str())
+        .collect();
+    Some(ToolCall {
+        arguments: arguments.to_string(),
+        ..call.clone()
+    })
+}
+
 /// Why the critique this turn owed can't run, when it can't.
-fn critique_unavailable(design: &crate::DesignSettings, edited_ui: &[String]) -> Option<String> {
+fn critique_unavailable(
+    design: &crate::DesignSettings,
+    edited_ui: &[String],
+    pictures: &[crate::design::Picture],
+    ran: bool,
+) -> Option<String> {
     match &design.critique {
+        crate::Critique::AfterUiTurns(look)
+            if look.no_browser
+                && look.window.is_none()
+                && !ran
+                && pictures.is_empty()
+                && !edited_ui.is_empty() =>
+        {
+            Some(crate::design::NEEDS_BROWSER.into())
+        }
         crate::Critique::Unavailable(reason) if !edited_ui.is_empty() => Some(reason.clone()),
         _ => None,
     }
@@ -5405,6 +5458,7 @@ mod tests {
     struct ScriptedCritic {
         reports: std::sync::Mutex<Vec<&'static str>>,
         briefs: std::sync::Mutex<Vec<String>>,
+        pictures: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl Tool for ScriptedCritic {
@@ -5435,6 +5489,8 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
             let brief = value["brief"].as_str().unwrap().to_string();
             self.briefs.lock().unwrap().push(brief);
+            let pictures = serde_json::from_value(value["pictures"].clone()).unwrap_or_default();
+            self.pictures.lock().unwrap().push(pictures);
             progress.add_usage(
                 &call.id,
                 crate::WorkerUsage {
@@ -5463,6 +5519,7 @@ mod tests {
         events: Vec<LoopEvent>,
         seen: Vec<crate::Request>,
         briefs: Vec<String>,
+        pictures: Vec<Vec<String>>,
         history: Vec<WireMessage>,
         checks: usize,
     }
@@ -5474,6 +5531,16 @@ mod tests {
         critique: crate::Critique,
         reports: &[&'static str],
         check: Option<&[&'static str]>,
+    ) -> DesignTurn {
+        design_turn_with(scripts, critique, reports, check, &[])
+    }
+
+    fn design_turn_with(
+        scripts: Vec<Vec<Event>>,
+        critique: crate::Critique,
+        reports: &[&'static str],
+        check: Option<&[&'static str]>,
+        more: &[Arc<dyn Tool>],
     ) -> DesignTurn {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("page.html"), "<p>hi</p>").unwrap();
@@ -5487,12 +5554,15 @@ mod tests {
         let critic = Arc::new(ScriptedCritic {
             reports: std::sync::Mutex::new(reports.to_vec()),
             briefs: std::sync::Mutex::new(Vec::new()),
+            pictures: std::sync::Mutex::new(Vec::new()),
         });
-        let tools = registry(&[
+        let mut all = vec![
             edit,
             bash.clone() as Arc<dyn Tool>,
             critic.clone() as Arc<dyn Tool>,
-        ]);
+        ];
+        all.extend(more.iter().cloned());
+        let tools = registry(&all);
         let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let (mut spec, broker) = turn(provider.clone(), tools, history.clone(), "restyle it");
         spec.workspace_root = Some(tmp.path().to_path_buf());
@@ -5508,12 +5578,14 @@ mod tests {
         });
         let seen = provider.seen.lock().unwrap().clone();
         let briefs = critic.briefs.lock().unwrap().clone();
+        let pictures = critic.pictures.lock().unwrap().clone();
         let checks = bash.commands.lock().unwrap().len();
         let history = history.blocking_lock().clone();
         DesignTurn {
             events,
             seen,
             briefs,
+            pictures,
             history,
             checks,
         }
@@ -5610,7 +5682,6 @@ mod tests {
         assert_paired(&run.history);
     }
 
-    /// Nothing blocking ends the turn with no further request.
     /// The critic looks where the chat last looked, on this machine
     /// only, and only where the page came up.
     #[test]
@@ -5682,11 +5753,107 @@ mod tests {
         );
         let named = with(crate::Critique::AfterUiTurns(crate::LookAt {
             dev_url: Some("http://localhost:3000".into()),
-            window: None,
+            ..Default::default()
         }));
         assert_eq!(opened_url(&named, &tools, &history), None);
     }
 
+    /// No browser on the machine: pictures any tool brought back after
+    /// the edit go to the critic, not into the history; with none, the
+    /// turn says what is missing.
+    #[test]
+    fn a_critic_with_no_browser_gets_the_chats_pictures() {
+        const SHOT: &str = "data:image/png;base64,AAAA";
+        struct BrowserMcp;
+        impl crate::Tool for BrowserMcp {
+            fn name(&self) -> &'static str {
+                "mcp_browser_shot"
+            }
+            fn description(&self) -> String {
+                String::new()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn run<'a>(
+                &'a self,
+                _arguments: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>>
+            {
+                unreachable!()
+            }
+            fn run_with_images<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                _progress: &'a crate::WorkerProgress,
+                _turn_token: Option<crate::TurnToken>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = (ToolResult, Vec<String>)> + Send + 'a>,
+            > {
+                Box::pin(async { (Ok("the page at 1280".into()), vec![SHOT.to_string()]) })
+            }
+        }
+        let shot = |id: &str| {
+            vec![
+                Event::ToolCall {
+                    id: id.into(),
+                    name: "mcp_browser_shot".into(),
+                    arguments: "{}".into(),
+                },
+                Event::Done,
+            ]
+        };
+        let blind = || {
+            crate::Critique::AfterUiTurns(crate::LookAt {
+                no_browser: true,
+                ..Default::default()
+            })
+        };
+        let run = design_turn_with(
+            vec![
+                shot("s0"),
+                edit_of("e1", "page.html"),
+                shot("s1"),
+                say("done"),
+            ],
+            blind(),
+            &["no findings"],
+            None,
+            &[Arc::new(BrowserMcp)],
+        );
+        assert_eq!(run.briefs.len(), 1);
+        assert!(run.briefs[0].contains("1. mcp_browser_shot: the page at 1280"));
+        assert!(!run.briefs[0].contains("2. mcp"), "only since the edit");
+        assert_eq!(run.pictures, [vec![SHOT.to_string()]]);
+        assert!(
+            run.history
+                .iter()
+                .flat_map(|message| &message.tool_calls)
+                .all(|call| !call.arguments.contains("base64")),
+            "the pictures stay out of the call the history keeps"
+        );
+        let told = |run: &DesignTurn| {
+            run.events
+                .iter()
+                .filter(|event| {
+                    matches!(event, LoopEvent::CritiqueUnavailable { reason }
+                    if reason.contains("browser MCP"))
+                })
+                .count()
+        };
+        assert_eq!(told(&run), 0);
+
+        let run = design_turn(
+            vec![edit_of("e1", "page.html"), say("done")],
+            blind(),
+            &[],
+            None,
+        );
+        assert!(run.briefs.is_empty());
+        assert_eq!(told(&run), 1);
+    }
+
+    /// Nothing blocking ends the turn with no further request.
     #[test]
     fn a_critique_with_nothing_blocking_ends_the_turn() {
         let run = design_turn(

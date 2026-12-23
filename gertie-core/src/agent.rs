@@ -577,6 +577,9 @@ struct DispatchArgs {
     /// worth a file it can read back.
     #[serde(default)]
     brief: Option<String>,
+    /// Pictures that come with it, as data URLs; the harness's too.
+    #[serde(default)]
+    pictures: Vec<String>,
     /// Optional extra guidance beyond the brief itself.
     guidance: Option<String>,
 }
@@ -838,7 +841,7 @@ impl AgentTool {
                 history: history.clone(),
                 // Workers don't take steering, the brief is the job.
                 steer: None,
-                user_attachments: Vec::new(),
+                user_attachments: args.pictures,
                 // The worker's budget is its own safety valve, the
                 // same defaults as the leader's.
                 max_tool_rounds: None,
@@ -1321,7 +1324,15 @@ mod tests {
         assert!(row.contains("no em dashes"));
         assert!(row.contains("Do the thing."));
 
+        // The chat's pictures (#172) reach the critic as pictures.
+        crate::testing::block_on(
+            tool.run(r#"{"brief": "Look.", "pictures": ["data:image/png;base64,AA"]}"#),
+        )
+        .expect("critique");
         let seen = provider.seen.lock().unwrap();
+        assert!(seen.last().unwrap().messages.iter().any(|message| {
+            message.role == crate::Role::User && message.attachments == ["data:image/png;base64,AA"]
+        }));
         let envelope = seen[0]
             .messages
             .iter()

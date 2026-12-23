@@ -1866,6 +1866,7 @@ impl Config {
                     .filter(|url| gertie_tools::screenshot::is_loopback(url))
             }),
             window: here.window,
+            no_browser: false,
         };
         let off = |reason: String| Critique::Unavailable(format!("No design critique: {reason}"));
         let critique = match here.critique.or(design.critique).as_deref() {
@@ -1877,13 +1878,12 @@ impl Config {
                      Settings, Design.",
                     critic.model
                 )),
-                Some(_) if look.window.is_none() && !can_render() => off(
-                    "Gertie takes its own pictures of the page, and needs Chromium, Chrome, \
-                     Brave or Edge installed to do it. A browser connected over MCP can't stand \
-                     in. To install one: flatpak install flathub org.chromium.Chromium"
-                        .into(),
-                ),
-                Some(_) => Critique::AfterUiTurns(look),
+                Some(_) => Critique::AfterUiTurns(LookAt {
+                    // Not a reason to give up: the chat may have
+                    // pictures from a browser of its own.
+                    no_browser: !can_render(),
+                    ..look
+                }),
             },
             Some(other) => off(format!(
                 "[design] critique is {other:?}; it takes \"{AFTER_UI_TURNS}\" or \"off\"."
@@ -2726,12 +2726,16 @@ default_mode = "full_access"
                 if look.window.as_deref() == Some("My app")),
             "a window needs no browser"
         );
+        assert!(
+            matches!(resolve(ON, critic(true), false), Critique::AfterUiTurns(look)
+                if look.no_browser),
+            "the chat's pictures may do"
+        );
         let off_here = format!("{ON}[design.workspaces.\"/home/me/app\"]\ncritique = \"off\"\n");
         assert_eq!(resolve(&off_here, critic(true), true), Critique::Off);
         for (raw, critic, browser, why) in [
             (ON, critic(false), true, "doesn't read images"),
             (ON, None, true, "no design agent"),
-            (ON, critic(true), false, "browser"),
             (
                 "[design]\ncritique = \"always\"\n",
                 critic(true),

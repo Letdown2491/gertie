@@ -9540,9 +9540,14 @@ fn the_design_page_turns_on_the_critique_and_online_mockups() {
     // this machine has.
     let (design, _, config) = click("critic-eyes");
     assert_eq!(config.design.unwrap().critic.as_deref(), Some("eyes"));
-    if let gertie_core::Critique::Unavailable(why) = &design.settings.critique {
-        assert!(why.contains("browser"), "{why}");
-    }
+    assert!(
+        matches!(
+            design.settings.critique,
+            gertie_core::Critique::AfterUiTurns(_)
+        ),
+        "{:?}",
+        design.settings.critique
+    );
 
     let (design, _, _) = click("mockups-everywhere");
     assert_ne!(

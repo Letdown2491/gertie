@@ -55,6 +55,51 @@ pub enum Critique {
 pub struct LookAt {
     pub dev_url: Option<String>,
     pub window: Option<String>,
+    /// No browser on this machine that Gertie can take pictures with:
+    /// the critic gets the chat's own, whatever tool took them.
+    pub no_browser: bool,
+}
+
+/// What a UI turn is told when there is nothing to look at it with.
+pub const NEEDS_BROWSER: &str =
+    "The design critique needs Chrome (or Chromium, Brave, Edge), or a browser MCP.";
+
+/// A picture the chat got back from a tool after it edited UI: what the
+/// tool said it was, and its data URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Picture {
+    pub label: String,
+    pub data: String,
+}
+
+/// The most of the chat's pictures one critique gets, the newest.
+const MAX_PICTURES: usize = 6;
+
+/// Keeps a result's images for the critique.
+pub(crate) fn keep_pictures(
+    pictures: &mut Vec<Picture>,
+    tool: &str,
+    result: &str,
+    images: &[String],
+) {
+    let said: String = result
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(160)
+        .collect();
+    pictures.extend(
+        images
+            .iter()
+            .filter(|data| data.starts_with("data:image/"))
+            .map(|data| Picture {
+                label: format!("{tool}: {said}"),
+                data: data.clone(),
+            }),
+    );
+    let extra = pictures.len().saturating_sub(MAX_PICTURES);
+    pictures.drain(..extra);
 }
 
 /// Files that are UI whatever they hold.
@@ -282,16 +327,26 @@ fn pages_showing(root: &Path, edited: &[String]) -> Vec<String> {
 
 /// The critic's brief for the UI files a turn edited, or None when there
 /// is nothing to look at: a critique of code alone is what the `design`
-/// agent on request is for.
-pub(crate) fn critique_brief(root: &Path, edited: &[String], look: &LookAt) -> Option<String> {
+/// agent on request is for. `pictures` are what it gets when it can't
+/// look for itself; it leaves them empty when it can.
+pub(crate) fn critique_brief(
+    root: &Path,
+    edited: &[String],
+    look: &LookAt,
+    pictures: &mut Vec<Picture>,
+) -> Option<String> {
     if edited.is_empty() {
         return None;
     }
-    let mut looks: Vec<String> = pages_showing(root, edited)
-        .iter()
-        .map(|page| format!("- `show` with path {page:?}"))
-        .collect();
-    if let Some(url) = &look.dev_url {
+    let mut looks: Vec<String> = if look.no_browser {
+        Vec::new()
+    } else {
+        pages_showing(root, edited)
+            .iter()
+            .map(|page| format!("- `show` with path {page:?}"))
+            .collect()
+    };
+    if let Some(url) = look.dev_url.as_ref().filter(|_| !look.no_browser) {
         looks.push(format!(
             "- `screenshot` with url {url:?}, once at width 1280 and once at width 390"
         ));
@@ -299,8 +354,24 @@ pub(crate) fn critique_brief(root: &Path, edited: &[String], look: &LookAt) -> O
     if let Some(window) = &look.window {
         looks.push(format!("- `screenshot` with window {window:?}"));
     }
-    if looks.is_empty() {
+    if !looks.is_empty() {
+        pictures.clear();
+    } else if pictures.is_empty() {
         return None;
+    } else {
+        looks.push(
+            "- the attached pictures, which the builder's tools took while it worked, oldest \
+             first. `show` and `screenshot` can't render a page here. Skip any that isn't this \
+             UI, and check the code before you report something a later edit may have fixed. \
+             Say which widths you didn't see."
+                .to_string(),
+        );
+        looks.extend(
+            pictures
+                .iter()
+                .enumerate()
+                .map(|(at, picture)| format!("  {}. {}", at + 1, picture.label)),
+        );
     }
     let files: String = edited.iter().map(|path| format!("- {path}\n")).collect();
     Some(format!(
@@ -537,18 +608,55 @@ mod tests {
         );
         let none = LookAt::default();
         assert_eq!(
-            critique_brief(root, &edited(&["src/Cart.tsx"]), &none),
+            critique_brief(root, &edited(&["src/Cart.tsx"]), &none, &mut Vec::new()),
             None
         );
-        assert_eq!(critique_brief(root, &[], &none), None);
+        assert_eq!(critique_brief(root, &[], &none, &mut Vec::new()), None);
         let dev = LookAt {
             dev_url: Some("http://localhost:5173".into()),
-            window: None,
+            ..Default::default()
         };
-        let brief = critique_brief(root, &edited(&["src/Cart.tsx"]), &dev).unwrap();
+        let brief =
+            critique_brief(root, &edited(&["src/Cart.tsx"]), &dev, &mut Vec::new()).unwrap();
         assert!(brief.contains("- src/Cart.tsx"));
         assert!(brief.contains("http://localhost:5173") && brief.contains("390"));
-        assert_eq!(critique_brief(root, &[], &dev), None, "no UI edit, no look");
+        assert_eq!(
+            critique_brief(root, &[], &dev, &mut Vec::new()),
+            None,
+            "no UI edit, no look"
+        );
+
+        // No browser: the chat's own pictures, the newest few, or nothing.
+        let blind = LookAt {
+            no_browser: true,
+            ..dev.clone()
+        };
+        let page = edited(&["top.html"]);
+        assert_eq!(critique_brief(root, &page, &blind, &mut Vec::new()), None);
+        let mut pictures = Vec::new();
+        for index in 0..9 {
+            keep_pictures(
+                &mut pictures,
+                "mcp_x_shot",
+                &format!("shot {index}\nmore"),
+                &["data:image/png;base64,AA".to_string()],
+            );
+        }
+        keep_pictures(
+            &mut pictures,
+            "read_file",
+            "doc",
+            &["data:application/pdf;base64,AA".into()],
+        );
+        assert_eq!(pictures.len(), MAX_PICTURES);
+        let brief = critique_brief(root, &page, &blind, &mut pictures).unwrap();
+        assert!(
+            brief.contains("1. mcp_x_shot: shot 3\n") && brief.contains("6. mcp_x_shot: shot 8")
+        );
+        assert!(!brief.contains("`show` with path") && !brief.contains("localhost"));
+        // With a browser the critic looks for itself.
+        let brief = critique_brief(root, &page, &none, &mut pictures).unwrap();
+        assert!(brief.contains("`show` with path") && pictures.is_empty());
     }
 
     #[test]
