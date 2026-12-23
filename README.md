@@ -28,8 +28,8 @@ fronts, nothing shared over the network.
   the diff shown before you decide. Opt-in [Landlock](https://landlock.io) sandboxing isolates bash children (system read-only, writes limited to the workspace and /tmp), and `sandbox_network` can close their network too: TCP only, or everything in a network namespace of its own.
 - **Subagents, not a monolith**: nine built-in agent types (explore, plan, implement,
   test, debug, review, research, librarian, design) dispatched by the leader; define your own in
-  TOML, pinned to any configured endpoint: a council of three models can review one diff
-  (the bundled `council` skill runs the loop). Workers never spawn workers. They read
+  TOML, pinned to any configured endpoint: a council of models can review one diff or weigh a decision
+  (the bundled `council` skill runs it: each answers alone, then they read each other, then the main agent sums up). Workers never spawn workers. They read
   memory but never write it, and a worker that edits runs the project's check before
   it reports.
 - **Projects**: named groups for organizing conversations (not folders). File a chat
@@ -48,7 +48,8 @@ fronts, nothing shared over the network.
   `read_file` on an image shows the picture, and `show` hands it its own drawing or
   page as a picture while putting it in front of you.
 - **Pictures and mockups in the chat**: images show inline in the conversation (your attachments, screenshots, charts and SVGs the agent makes, images its reply links), and a click opens them full size. An HTML page the agent creates renders as a mockup at desktop and phone width, with Open live for the real page in your browser. With an image model configured (`output = "image"` on an endpoint), the agent can draw a new picture with `generate_image`, saved into the workspace.
-- **Help with interfaces**: the first UI edit of a session brings the model a short checklist (states, accessibility, wording, timing) and names your project's design system. The `design` agent critiques a screen or compares concepts, and with the critique on (Settings, Design) it looks at every UI change before the turn ends.
+- **Help with interfaces**: the first UI edit of a session brings the model a short checklist (states, accessibility, wording, timing) and names your project's design system. The `design` agent critiques a screen or compares concepts, and with the critique on (Settings, Design) it looks at every UI change before the turn ends. The critique is off by default, and needs a model that reads images and either Chrome (or Chromium, Brave, Edge) or a browser MCP.
+- **Long work without stopping**: a turn goes on for as long as it makes progress, with no fixed number of steps. When it only repeats itself, Gertie asks the model to try another way, then pauses if that doesn't help. The rounds and tokens used so far show beside Stop, and you can cap a turn's tokens in Settings, Tools & agents.
 - **Settings that apply at once**: every change in Settings, and every switch of the permission level, reaches the chat right away, a running turn at its next step, with no restart. Each chat keeps its own permission level.
 - **Notifications when you're elsewhere**: while Gertie's window isn't focused, a desktop notification says a chat is waiting on you or that a long turn ended. A click opens that chat, and coming back to Gertie clears them. Choose All, Waiting (only when a chat needs you) or Off in Settings, Chat.
 - **Parallel and worktree chats**: a running turn keeps going while you open another
@@ -66,8 +67,7 @@ fronts, nothing shared over the network.
 - **Any endpoint**: speaks the OpenAI-compatible wire (ppq.ai, OpenRouter, Ollama,
   vLLM, Gemini's compat endpoint) plus a native Anthropic adapter. Fallback chains: when
   an endpoint dies before producing content, the next one takes over invisibly. Each endpoint can set how long its model thinks (`reasoning_effort`), and a rate-limited request waits as the server asks and tries again instead of failing the turn.
-- **Editable settings**: a modal over the window with four sections (chat behavior,
-  endpoints, memory, tools & agents); each change saves as you make it, through
+- **Editable settings**: a modal over the window with six sections (chat, endpoints, memory and search, tools & agents, design, Nostr); each change saves as you make it, through
   `toml_edit`, so your config comments and hand-written keys survive. An MCP server's command line, environment and timeout are all editable there. Endpoint changes apply to open chats immediately.
 - **MCP**: external tools over stdio *or* Streamable HTTP. Server tool descriptions are
   treated as untrusted input (sanitized, capped); every MCP call prompts. Image results reach a model that can read them, and each server can set how long a call may take (`timeout_secs`, 120 by default).

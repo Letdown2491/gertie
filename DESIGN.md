@@ -417,9 +417,8 @@ window without the cap let a session reach 405k tokens with no compaction, and a
 first token on every question; the selection is sized against half the capped window, so it
 lands well under the trigger;
 compaction is a **budgeted selection, not a summary**, the original request verbatim, then
-verbatim 240-char prefixes of the omitted turns (newest-first within a budget that reserves
-max(16k, window/4) tokens for the work to come), plus the kept tail, all inside one system
-message. A `read_session` tool gives the model full-text access to everything the selection
+verbatim 240-char prefixes of the omitted turns, 2,000 characters for the user's own messages (newest-first within a budget that reserves
+max(16k, window/4) tokens for the work to come), in one system message, followed by the user's latest message whole and the kept tail (#179, below). A `read_session` tool gives the model full-text access to everything the selection
 left out, the SQLite wire record is never rewritten. No summarizer model, no invented
 state, nothing that can fail on the provider. Hard-truncate oversized tool outputs with a
 "truncated" marker and re-read hint. Measure before building anything fancier.
@@ -458,7 +457,7 @@ worker that edits and runs bash runs the same check before it reports.
 
 **Settings, Design.** The checklist, the critique, its model, and online mockups are all on one page. Where the app runs isn't asked: the critic reuses the local address the chat last took a screenshot of. `dev_url` and `window` stay in the config file for the rare project that needs another answer. The critique and the mockups are off, on for this project, or on for every project; the page is about the open chat's folder, and says in red why a critique that is on can't run. A choice writes only its own keys, so another page's save never touches them.
 
-**Long turns (#179).** A chat turn has no round limit of its own. Every 60 rounds the loop asks whether at least one round in four did something new: a call that worked, with arguments not used before in the turn (a file read again after a compaction counts, three times at most). If so, nobody hears about it. If not, the model is told to change approach and the user sees a notice; 20 more rounds without improvement pause the turn as stuck, resumable. A round that only waits (a background job, a `sleep`) counts as a quarter. The repeat guard (#56) also catches the same call answering the same eight times with nothing new tried in between, and one edit made and undone five times. The rules were replayed over months of real turns before shipping: the least productive stretch of 60 rounds did something new in three of every four, and none would have been interrupted. A model can be busy without achieving much, so `[turn] max_tokens` caps a turn's tokens, its workers' included, checked after each round; it is off by default. The round and token count shows beside Stop from the tenth round. Workers and `gertie run`, which nobody watches, keep 60 rounds plus 10, and a configured `max_tool_rounds` is still a hard limit. A long turn compacts many times, so the user's latest message stays whole (16,000 characters at most) as a message of its own behind the digest, and a new digest takes over the earlier one's lines; before, the second compaction cut the request down to its first 240 characters.
+**Long turns (#179).** A chat turn has no round limit of its own. Every 60 rounds the loop asks whether at least one round in four did something new: a call that worked, with arguments not used before in the turn (a file read again after a compaction counts, three times at most). If so, nobody hears about it. If not, the model is told to change approach and the user sees a notice; 20 more rounds without improvement pause the turn as stuck, resumable. A round that only waits (a background job, a `sleep`) counts as a quarter. The repeat guard (#56) also catches the same call giving the same answer eight times, and one edit made and undone five times. An edit, or an answer not heard before, starts the count again, so editing and running a check that stays clean is no loop, and a picture is part of the answer, since a browser tool says the same words about every page. The rules were replayed over months of real turns before shipping: the least productive stretch of 60 rounds did something new in three of every four, and none would have been interrupted. A model can be busy without achieving much, so `[turn] max_tokens` caps a turn's tokens, its workers' included, checked after each round; it is off by default. The round and token count shows beside Stop from the tenth round. Workers and `gertie run`, which nobody watches, keep 60 rounds plus 10, and a configured `max_tool_rounds` is still a hard limit. A long turn compacts many times, so the user's latest message stays whole (16,000 characters at most) as a message of its own behind the digest, and a new digest takes over the earlier one's lines without repeating the request (what tools and the model wrote is indented there, so no line of it reads as an entry or as the user's words); before, the second compaction cut the request down to its first 240 characters.
 
 **The repo map (#41).** Models spend rounds finding code: list a directory, read the wrong
 file, grep, read again; weak models wander longest. On a session's first turn the harness
@@ -716,8 +715,8 @@ the ledger is how gertie checks them against itself.
 
 Types are **data, not code**: a type = `system_prompt`, `tools` allow/deny, `model` override,
 an `endpoint` pin (the worker talks to that `[[endpoints]]` entry, its wire included, which
-is the whole mechanism behind the bundled `council` skill: three seats, three providers, one
-diff), `description` (what the leader sees in the `agent` tool schema), optional `report_format`.
+is the whole mechanism behind the bundled `council` skill: two or more seats on different providers, one
+diff or one decision), `description` (what the leader sees in the `agent` tool schema), optional `report_format`.
 The leader discovers types from the tool schema; description quality is type quality.
 Custom types are five-line TOML entries from day one.
 

@@ -56,11 +56,11 @@ Whichever model you pick, the harness does the parts weaker models skip:
   tokens even when the model claims a far bigger window, so replies stay quick.
 - **The workspace up front.** Each turn starts with the branch, the uncommitted changes and the project's pinned tool versions, so the model doesn't spend its first calls finding them.
 - **Replies that admit they're incomplete.** A reply cut off by the output limit or a dropped connection says so, and its tool calls don't run. A server that goes silent shows as stalled rather than thinking forever. A request too big for the model is compacted and sent again, once.
-- **A nudge out of loops.** The same call failing the same way again gets a note to change course, and errors the model has since fixed fold away in the history it sees.
+- **A nudge out of loops.** The same call failing the same way gets a note to change course, and so does one that keeps giving the same answer or an edit made and undone over and over; if it goes on, the turn pauses. Errors the model has since fixed fold away in the history it sees.
 - **Patient with busy servers.** A rate-limited request waits as long as the server asks (up to a minute) and tries again, a few times, before the turn gives up and says why. Each endpoint can set `reasoning_effort`, how long its model thinks before answering, under Settings, Endpoints.
 - **Retry with another model.** With a second chat model set up, a link under the latest reply asks that model the same thing, for when the first one refuses. Its reply replaces the one before, files stay as they are, and it asks before every change whatever the chat's mode. The next message goes back to your own model.
 - **Fallbacks you choose.** Another chat model takes over on its own when the default fails before it answers. Turn off **fallback** on an endpoint (or set `fallback = false`) for a model you only want on purpose.
-- **Long work without stopping.** A turn keeps going for as long as it makes progress. When it starts repeating itself, Gertie asks the model to try another way, then pauses if that doesn't help, and Resume picks it up. The rounds and tokens used so far show beside Stop, and you can set a token limit per turn in Settings, Tools & agents.
+- **Long work without stopping.** A turn keeps going for as long as it makes progress, and your request stays with it however often a long chat is condensed. When it starts repeating itself, Gertie asks the model to try another way, then pauses if that doesn't help, and Resume picks it up. The rounds and tokens used so far show beside Stop, and you can set a token limit per turn in Settings, Tools & agents. Subagents and `gertie run` still wrap up after 60 rounds.
 - **Long commands in the background.** A command stops after five minutes at most, so the agent runs a cold build or a full test suite as a background job, which it can wait for, check and stop. Jobs end when you quit.
 - **Local models, found.** **Find local models** under Settings, Endpoints looks for model servers on this computer (127.0.0.1 only, no keys sent) and reads each model's context window.
 - **Eyes on the work.** `screenshot` renders a page (your dev server, or an HTML file in
@@ -123,8 +123,7 @@ talk only to the main agent, which passes along what one learned to the next.
 The design agent can also look at every UI change for you. Turn it on in Settings, Design, for this project or every one, and a turn that edited UI ends with a critique: it opens the page (or the local dev server the chat last took a screenshot of), sends anything that blocks a user back to be fixed once, and lists the rest for you to decide on. It is its own step in the work log, with what it cost. It needs Chrome (or Chromium, Brave, Edge), or a browser MCP: without Chrome it judges the pictures the chat took with other tools, at the widths the chat took them. It also needs a model that reads images (pick one on the same page if your chat's doesn't), and it is off until you turn it on.
 
 Define your own in `config.toml` (`[[agents]]`), pinned to any endpoint: put a
-cheap model on `explore` and a strong one on `review`, or run a council of three
-different models over one diff (the bundled `council` skill does exactly this).
+cheap model on `explore` and a strong one on `review`, or run a council: two or more different models review one diff or weigh one decision. The bundled `council` skill has each answer alone, then read the others' answers without names, and the main agent sums up where they agree and where they don't.
 
 ## Skills
 
