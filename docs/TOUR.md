@@ -119,7 +119,7 @@ themselves; anything worth keeping goes in their report, and the main agent deci
 A worker that edits code runs the project's check before it reports back. Workers
 talk only to the main agent, which passes along what one learned to the next.
 
-The design agent can also look at every UI change for you. Turn it on in Settings, Design, for this project or every one, and a turn that edited UI ends with a critique: it opens the page (or your dev server, or the app's window), sends anything that blocks a user back to be fixed once, and lists the rest for you to decide on. It is its own step in the work log, with what it cost. It needs a browser or a window to look at and a model that reads images (pick one on the same page if your chat's doesn't), and it is off until you turn it on.
+The design agent can also look at every UI change for you. Turn it on in Settings, Design, for this project or every one, and a turn that edited UI ends with a critique: it opens the page (or the local dev server the chat last took a screenshot of), sends anything that blocks a user back to be fixed once, and lists the rest for you to decide on. It is its own step in the work log, with what it cost. It needs a Chromium-family browser installed (one connected over MCP can't stand in) and a model that reads images (pick one on the same page if your chat's doesn't), and it is off until you turn it on.
 
 Define your own in `config.toml` (`[[agents]]`), pinned to any endpoint: put a
 cheap model on `explore` and a strong one on `review`, or run a council of three

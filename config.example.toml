@@ -145,7 +145,7 @@ api_key_env = "MY_API_KEY"
 # back to be fixed, one round at most; the rest is listed for you. It
 # costs a worker's run on each such turn, so it is off by default, and
 # it needs a model that reads images: name an endpoint under critic when
-# the chat's own model doesn't. All of this is in Settings, Design.
+# the chat's own model doesn't. The switches are in Settings, Design.
 # A repo's .gertie/config.toml may set ui_files and a dev_url on this
 # machine under its own [design]; it can't turn the critique on.
 # [design]
@@ -155,7 +155,9 @@ api_key_env = "MY_API_KEY"
 # critic = "mine"                     # the endpoint that critiques
 # [design.workspaces."/home/me/src/app"]
 # critique = "after-ui-turns"         # this project only
-# dev_url = "http://localhost:5173"   # where the running app is
+# dev_url = "http://localhost:5173"   # only if the critic should look
+#                                     # somewhere other than the local
+#                                     # address the chat last opened
 # window = "My App"                   # or a native app's window, by title
 
 # Mockups (HTML pages shown in the chat) render offline. Turn this on

@@ -176,14 +176,12 @@ impl MockupsConfig {
 /// so another page's save never touches these.
 #[derive(Debug, Default, Clone)]
 pub struct DesignEdits {
-    /// The workspace the `Here` answers and the two addresses are for.
+    /// The workspace the `Here` answers are for.
     pub workspace: Option<PathBuf>,
     pub lens: Option<bool>,
     pub critique: Option<Scope>,
     pub critic: Option<Option<String>>,
     pub mockups: Option<Scope>,
-    pub dev_url: Option<Option<String>>,
-    pub window: Option<Option<String>>,
 }
 
 impl DesignEdits {
@@ -228,14 +226,6 @@ impl DesignEdits {
                     key,
                     (scope == Scope::Here).then(|| value(true)),
                 );
-            }
-        }
-        if let Some(key) = &key {
-            for (name, edit) in [("dev_url", &self.dev_url), ("window", &self.window)] {
-                if let Some(edit) = edit {
-                    let at = ["design", "workspaces", key];
-                    Self::set(root, &at, name, edit.clone().map(value));
-                }
             }
         }
     }
@@ -1888,8 +1878,9 @@ impl Config {
                     critic.model
                 )),
                 Some(_) if look.window.is_none() && !can_render() => off(
-                    "there is no Chromium-family browser to look at the page with. Install one, \
-                     natively or as a Flatpak."
+                    "Gertie takes its own pictures of the page, and needs Chromium, Chrome, \
+                     Brave or Edge installed to do it. A browser connected over MCP can't stand \
+                     in. To install one: flatpak install flathub org.chromium.Chromium"
                         .into(),
                 ),
                 Some(_) => Critique::AfterUiTurns(look),
@@ -2881,24 +2872,19 @@ default_mode = "full_access"
         let (design, _) = save(DesignEdits {
             lens: Some(false),
             critic: Some(Some("eyes".into())),
-            dev_url: Some(Some("http://localhost:5173".into())),
             ..Default::default()
         });
         assert_eq!(design.lens, Some(false));
         assert_eq!(design.critic.as_deref(), Some("eyes"));
-        let here = design.here(root);
-        assert_eq!(here.dev_url.as_deref(), Some("http://localhost:5173"));
         // Another page's save: nothing moves.
         let (design, mockups) = save(DesignEdits::default());
         assert_eq!(design.critique_scope(root), Scope::Here);
         assert_eq!(mockups.scope(root), Scope::Here);
-        assert!(design.here(root).dev_url.is_some());
         save(DesignEdits {
             lens: Some(true),
             critic: Some(None),
             critique: Some(Scope::Off),
             mockups: Some(Scope::Off),
-            dev_url: Some(None),
             ..Default::default()
         });
         let raw = std::fs::read_to_string(&path).unwrap();

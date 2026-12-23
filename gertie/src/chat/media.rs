@@ -873,6 +873,7 @@ impl ChatView {
                 .test_support()
                 .absolute()
                 .inset_0()
+                .occlude()
                 .bg(gpui_kit::black().opacity(0.82))
                 .track_focus(&self.viewer_focus)
                 .on_key_down(

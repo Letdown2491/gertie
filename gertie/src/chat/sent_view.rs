@@ -285,6 +285,7 @@ impl ChatView {
         div()
             .absolute()
             .inset_0()
+            .occlude()
             .bg(cx.theme().overlay)
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,

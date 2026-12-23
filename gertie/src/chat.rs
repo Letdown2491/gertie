@@ -6960,6 +6960,7 @@ impl ChatView {
         div()
             .absolute()
             .inset_0()
+            .occlude()
             .bg(cx.theme().overlay)
             // Backdrop click dismisses; the card stops propagation so
             // choosing text or moving focus never closes it.
@@ -7664,6 +7665,7 @@ impl Render for ChatView {
                                 // flex sizing; the list fills it.
                                 div()
                                     .id("transcript-area")
+                                    .test_support()
                                     .relative()
                                     .flex_1()
                                     .min_h_0()
@@ -8335,6 +8337,8 @@ impl Render for ChatView {
                         .test_support()
                         .absolute()
                         .inset_0()
+                        // The chat under it takes no scroll or hover.
+                        .occlude()
                         .bg(theme.overlay)
                         .on_mouse_down(
                             gpui_kit::MouseButton::Left,

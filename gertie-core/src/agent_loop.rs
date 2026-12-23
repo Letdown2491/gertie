@@ -1152,6 +1152,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 
                     // Nothing to check, or no check: the critique rides
                     // the final message instead.
+                    let opened = opened_url(&design, &tools, &history.lock().await);
                     if calls.is_empty()
                         && critiquing.is_none()
                         && !check_failed
@@ -1162,6 +1163,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 &tools,
                                 workspace_root.as_deref(),
                                 &edited_ui,
+                                opened,
                                 &mut seen_ids,
                             )
                     {
@@ -1712,7 +1714,10 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         // piece, so it isn't asked.
                         // Read before the condition: a guard taken inside
                         // it would still be held at the push below.
-                        let mut seen_ids = call_ids(&history.lock().await);
+                        let (mut seen_ids, opened) = {
+                            let history = history.lock().await;
+                            (call_ids(&history), opened_url(&design, &tools, &history))
+                        };
                         if critiquing.is_none()
                             && round < max_tool_rounds
                             && let Some(call) = critique_call(
@@ -1720,6 +1725,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 &tools,
                                 workspace_root.as_deref(),
                                 &edited_ui,
+                                opened,
                                 &mut seen_ids,
                             )
                         {
@@ -1802,10 +1808,15 @@ fn critique_call(
     tools: &ToolRegistry,
     root: Option<&std::path::Path>,
     edited_ui: &[String],
+    opened: Option<String>,
     seen_ids: &mut std::collections::HashSet<String>,
 ) -> Option<ToolCall> {
     let crate::Critique::AfterUiTurns(look) = &design.critique else {
         return None;
+    };
+    let look = &crate::LookAt {
+        dev_url: look.dev_url.clone().or(opened),
+        window: look.window.clone(),
     };
     if !tools.contains_key(crate::design::CRITIC) {
         return None;
@@ -1816,6 +1827,42 @@ fn critique_call(
         name: crate::design::CRITIC.into(),
         arguments: serde_json::json!({ "brief": brief }).to_string(),
     })
+}
+
+/// The dev server the chat last took a picture of, so nobody has to
+/// configure where the project runs. Only an address the screenshot tool
+/// calls contained (this machine) counts: the critic's call has no card.
+/// None when the critique is off or the config names an address.
+fn opened_url(
+    design: &crate::DesignSettings,
+    tools: &ToolRegistry,
+    history: &[WireMessage],
+) -> Option<String> {
+    match &design.critique {
+        crate::Critique::AfterUiTurns(look) if look.dev_url.is_none() => {}
+        _ => return None,
+    }
+    let screenshot = tools.get("screenshot")?;
+    history
+        .iter()
+        .rev()
+        .flat_map(|message| message.tool_calls.iter().rev())
+        .filter(|call| call.name == "screenshot")
+        .find_map(|call| {
+            let arguments: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+            let url = arguments.get("url")?.as_str()?;
+            let web = url.starts_with("http://") || url.starts_with("https://");
+            let worked = || {
+                history.iter().any(|message| {
+                    message.tool_call_id.as_deref() == Some(call.id.as_str())
+                        && message
+                            .content
+                            .as_deref()
+                            .is_some_and(|text| text.starts_with("Screenshot of "))
+                })
+            };
+            (web && screenshot.contained(&call.arguments) && worked()).then(|| url.to_string())
+        })
 }
 
 /// Why the critique this turn owed can't run, when it can't.
@@ -5564,6 +5611,82 @@ mod tests {
     }
 
     /// Nothing blocking ends the turn with no further request.
+    /// The critic looks where the chat last looked, on this machine
+    /// only, and only where the page came up.
+    #[test]
+    fn the_critic_reuses_the_address_the_chat_opened() {
+        struct Shots;
+        impl crate::Tool for Shots {
+            fn name(&self) -> &'static str {
+                "screenshot"
+            }
+            fn description(&self) -> String {
+                String::new()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn contained(&self, arguments: &str) -> bool {
+                arguments.contains("localhost") || arguments.contains(".html")
+            }
+            fn run<'a>(
+                &'a self,
+                _arguments: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::ToolResult> + Send + 'a>>
+            {
+                Box::pin(async { Ok(String::new()) })
+            }
+        }
+        let mut tools: std::collections::BTreeMap<String, Arc<dyn crate::Tool>> =
+            std::collections::BTreeMap::new();
+        tools.insert("screenshot".into(), Arc::new(Shots));
+        let tools: ToolRegistry = Arc::new(tools);
+        let shots = [
+            ("http://localhost:5173/old", "Screenshot of it"),
+            ("http://localhost:5173/cart", "Screenshot of it"),
+            ("http://localhost:9999", "error: connection refused"),
+            ("https://example.com", "Screenshot of it"),
+            ("site/index.html", "Screenshot of it"),
+        ];
+        let mut history = Vec::new();
+        for (index, (url, result)) in shots.iter().enumerate() {
+            let id = format!("shot-{index}");
+            history.push(WireMessage::assistant_with_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: id.clone(),
+                    name: "screenshot".into(),
+                    arguments: serde_json::json!({ "url": url }).to_string(),
+                }],
+            ));
+            history.push(WireMessage {
+                role: Role::Tool,
+                content: Some(result.to_string()),
+                tool_call_id: Some(id),
+                ..Default::default()
+            });
+        }
+        let with = |critique| crate::DesignSettings {
+            critique,
+            ..Default::default()
+        };
+        let on = with(crate::Critique::AfterUiTurns(Default::default()));
+        assert_eq!(
+            opened_url(&on, &tools, &history).as_deref(),
+            Some("http://localhost:5173/cart")
+        );
+        assert_eq!(opened_url(&on, &tools, &[]), None);
+        assert_eq!(
+            opened_url(&with(crate::Critique::Off), &tools, &history),
+            None
+        );
+        let named = with(crate::Critique::AfterUiTurns(crate::LookAt {
+            dev_url: Some("http://localhost:3000".into()),
+            window: None,
+        }));
+        assert_eq!(opened_url(&named, &tools, &history), None);
+    }
+
     #[test]
     fn a_critique_with_nothing_blocking_ends_the_turn() {
         let run = design_turn(

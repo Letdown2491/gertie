@@ -345,10 +345,6 @@ pub struct SettingsPanelView {
     mockups: crate::config::MockupsConfig,
     project: Option<(std::path::PathBuf, crate::bootstrap::RootDesign)>,
     design_edits: crate::config::DesignEdits,
-    dev_url_draft: String,
-    dev_url_input: Option<Entity<InputState>>,
-    window_draft: String,
-    window_input: Option<Entity<InputState>>,
     /// The Nostr page (#108): the pasted bunker link, the last error,
     /// and whether the page follows the login's status yet.
     nostr_bunker_input: Option<Entity<InputState>>,
@@ -478,10 +474,6 @@ impl SettingsPanelView {
             mockups: Default::default(),
             project: None,
             design_edits: Default::default(),
-            dev_url_draft: String::new(),
-            dev_url_input: None,
-            window_draft: String::new(),
-            window_input: None,
             form: None,
             agent_form: None,
             max_tool_rounds_input: None,
@@ -537,8 +529,6 @@ impl SettingsPanelView {
             "repo-map-budget" => (&mut self.repo_map_budget_input, &self.repo_map_budget_draft),
             "search-base-url" => (&mut self.search_base_url_input, &self.search_base_url_draft),
             "search-key-env" => (&mut self.search_key_env_input, &self.search_key_env_draft),
-            "design-dev-url" => (&mut self.dev_url_input, &self.dev_url_draft),
-            "design-window" => (&mut self.window_input, &self.window_draft),
             "turn-max-rounds" => (&mut self.max_tool_rounds_input, &self.max_tool_rounds_draft),
             "turn-grace-rounds" => (&mut self.grace_rounds_input, &self.grace_rounds_draft),
             _ => unreachable!("unregistered text field {id}"),
@@ -561,8 +551,6 @@ impl SettingsPanelView {
             "repo-map-budget" => self.repo_map_budget_draft = current,
             "search-base-url" => self.search_base_url_draft = current,
             "search-key-env" => self.search_key_env_draft = current,
-            "design-dev-url" => self.dev_url_draft = current,
-            "design-window" => self.window_draft = current,
             _ => {}
         }
         div()
@@ -596,56 +584,22 @@ impl SettingsPanelView {
         design: crate::bootstrap::RootDesign,
         cx: &mut Context<Self>,
     ) {
-        let moved = self.project.as_ref().is_none_or(|(was, _)| *was != root);
         self.project = Some((root, design));
-        // A half-typed address survives anything but a move.
-        if moved {
-            self.reset_design();
-        }
         cx.notify();
     }
 
-    /// The Design page's drafts from the config, for this folder.
-    fn reset_design(&mut self) {
-        let here = match &self.project {
-            Some((root, _)) => self.design.here(root),
-            None => Default::default(),
-        };
-        self.design_edits = Default::default();
-        self.dev_url_draft = here.dev_url.unwrap_or_default();
-        self.dev_url_input = None;
-        self.window_draft = here.window.unwrap_or_default();
-        self.window_input = None;
-    }
-
-    /// The Design page's changes as the save writes them: its clicks,
-    /// and the two addresses when they differ from the file's.
-    fn design_changes(&self, cx: &App) -> crate::config::DesignEdits {
-        let mut edits = self.design_edits.clone();
-        let Some((root, _)) = &self.project else {
-            return edits;
-        };
-        let here = self.design.here(root);
-        let typed = |input: &Option<Entity<InputState>>, draft: &String| {
-            let text = match input {
-                Some(input) => input.read(cx).value().trim().to_string(),
-                None => draft.trim().to_string(),
-            };
-            (!text.is_empty()).then_some(text)
-        };
-        // People type localhost:5173; the browser wants a scheme.
-        let dev_url = typed(&self.dev_url_input, &self.dev_url_draft).map(|url| with_scheme(&url));
-        let window = typed(&self.window_input, &self.window_draft);
-        edits.workspace = Some(root.clone());
-        edits.dev_url = (dev_url != here.dev_url).then_some(dev_url);
-        edits.window = (window != here.window).then_some(window);
-        edits
+    /// The Design page's clicks, and the folder they are about.
+    fn design_changes(&self) -> crate::config::DesignEdits {
+        crate::config::DesignEdits {
+            workspace: self.project.as_ref().map(|(root, _)| root.clone()),
+            ..self.design_edits.clone()
+        }
     }
 
     fn reset_pending(&mut self, config: &Config) {
         self.design = config.design.clone().unwrap_or_default();
         self.mockups = config.mockups.clone().unwrap_or_default();
-        self.reset_design();
+        self.design_edits = Default::default();
         self.endpoints = config
             .endpoints
             .iter()
@@ -1390,7 +1344,7 @@ impl SettingsPanelView {
                 .then(|| self.search_base_url_draft.trim().to_string()),
             search_api_key_env: (!self.search_key_env_draft.trim().is_empty())
                 .then(|| self.search_key_env_draft.trim().to_string()),
-            design: self.design_changes(cx),
+            design: self.design_changes(),
         };
         match edits.save(&path) {
             Ok(()) => {
@@ -1707,15 +1661,6 @@ fn lined(rows: Vec<AnyElement>, cx: &App) -> gpui_kit::Div {
         );
     }
     column
-}
-
-/// An address as a browser takes it: people type localhost:5173.
-fn with_scheme(url: &str) -> String {
-    if url.contains("://") {
-        url.to_string()
-    } else {
-        format!("http://{url}")
-    }
 }
 
 /// Whether an endpoint's `output` marks it an image model. Matches
@@ -2369,11 +2314,7 @@ impl SettingsPanelView {
         setting_row(title, Some(note.into()), choice, cx).into_any_element()
     }
 
-    fn render_design_section(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    fn render_design_section(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         use crate::config::Scope;
         let danger = crate::ink::palette(cx).danger;
         let lens = self.switch_row(
@@ -2427,6 +2368,17 @@ impl SettingsPanelView {
             critique_rows.push(self.critic_row(cx));
         }
         let mut content = Vec::new();
+        // "This project" below, by name: Settings is otherwise about
+        // every project.
+        if let Some((root, _)) = &self.project {
+            content.push(
+                section_note(
+                    format!("This project is {}.", crate::chat::tildify(root)),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         let closed_here = mockups == Scope::Everywhere
             && in_force
                 .is_some_and(|design| design.mockups == gertie_tools::screenshot::Reach::Offline);
@@ -2455,39 +2407,6 @@ impl SettingsPanelView {
                 .child(lined(critique_rows, cx))
                 .into_any_element(),
         );
-        if critique != Scope::Off {
-            let dev_url = self.text_field("design-dev-url", "http://localhost:5173", window, cx);
-            let app_window = self.text_field("design-window", "part of its title", window, cx);
-            let wide = |field: AnyElement| div().w(px(210.)).child(field);
-            content.push(
-                settings_card("Where this project runs", cx)
-                    .child(section_note(
-                        "Plain HTML pages need nothing here. For anything else, tell the critic \
-                         where to look while the app is running.",
-                        cx,
-                    ))
-                    .child(lined(
-                        vec![
-                            setting_row(
-                                "Web address",
-                                Some("Your dev server.".into()),
-                                wide(dev_url),
-                                cx,
-                            )
-                            .into_any_element(),
-                            setting_row(
-                                "Window",
-                                Some("For a desktop app.".into()),
-                                wide(app_window),
-                                cx,
-                            )
-                            .into_any_element(),
-                        ],
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
-        }
         content.push(
             settings_card("Interface work", cx)
                 .child(lens)
@@ -2833,7 +2752,7 @@ impl Render for SettingsPanelView {
             SettingsSection::Endpoints => self.render_endpoints_section(cx),
             SettingsSection::Memory => self.render_memory_section(window, cx),
             SettingsSection::Tools => self.render_tools_section(window, cx),
-            SettingsSection::Design => self.render_design_section(window, cx),
+            SettingsSection::Design => self.render_design_section(cx),
             SettingsSection::Nostr => vec![self.render_nostr(window, cx)],
         };
 
@@ -3148,12 +3067,6 @@ mod endpoint_form_tests {
 
     /// The switch reads "image" the way the config does, any case, and
     /// nothing else.
-    #[test]
-    fn a_typed_address_gets_its_scheme() {
-        assert_eq!(with_scheme("localhost:5173"), "http://localhost:5173");
-        assert_eq!(with_scheme("https://app.test/x"), "https://app.test/x");
-    }
-
     #[test]
     fn the_image_switch_reads_only_image() {
         assert!(marks_image(Some("image")));

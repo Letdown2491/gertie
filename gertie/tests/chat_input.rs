@@ -2753,6 +2753,48 @@ fn seeded_store() -> Arc<SessionStore> {
     store
 }
 
+/// The wheel over Settings stays in Settings: the chat behind it, long
+/// enough to scroll, doesn't move. With Settings closed it does.
+#[test]
+fn the_wheel_over_settings_leaves_the_chat_where_it_is() {
+    let store = Arc::new(SessionStore::open(Path::new(":memory:")).expect("store"));
+    store
+        .set_store_flag("sidebar_expanded", true)
+        .expect("sidebar flag");
+    let session = store.create_session("long").expect("session");
+    let mut parent = None;
+    for i in 0..60 {
+        parent = Some(
+            store
+                .append_message(
+                    session,
+                    parent,
+                    gertie_core::Role::User,
+                    &format!("note {i}"),
+                )
+                .expect("row"),
+        );
+    }
+    let mut fixture = fixture_with_store(store);
+    let up = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(400.)));
+    let top = |fixture: &mut Fixture| {
+        fixture.cx.update(|cx| {
+            let view = fixture.view.upgrade().expect("view alive");
+            view.read(cx).scroll_top_for_test()
+        })
+    };
+    let before = top(&mut fixture);
+    assert!(before > 0, "the chat is long and at its end");
+    fixture.act(|window, cx| window.click("toggle-settings", cx));
+    for target in ["nav-chat", "settings-content", "settings-backdrop"] {
+        fixture.act(|window, cx| window.scroll(target, up, cx));
+        assert_eq!(top(&mut fixture), before, "over {target}");
+    }
+    fixture.act(|window, cx| window.click("settings-close", cx));
+    fixture.act(|window, cx| window.scroll("transcript-area", up, cx));
+    assert!(top(&mut fixture) < before, "the same wheel moves the chat");
+}
+
 #[test]
 fn the_palette_jumps_to_a_hit_in_another_session() {
     let store = seeded_store();
