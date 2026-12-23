@@ -5,6 +5,7 @@
 //! All paths are workspace-root-relative and may not escape the root,
 //! one sandbox rule, applied identically by every tool.
 
+pub mod design_system;
 pub mod imagegen;
 pub mod images;
 pub mod jobs;

@@ -5,6 +5,7 @@
 //! drawing; a raster picture is only named (`read_file` hands it the
 //! picture when it needs to look).
 
+use crate::screenshot::Reach;
 use crate::{blocking, parse, resolve};
 use gertie_core::{Tool, ToolResult};
 use serde::Deserialize;
@@ -47,6 +48,19 @@ pub fn is_page(path: &Path) -> bool {
 /// the end of the line.
 pub const SHOWN: &str = "Shown to the user: ";
 
+/// How a result says its page could use the web (#175): the chat's
+/// caption reads it back.
+const RENDERED_ONLINE: &str = "Rendered online";
+
+/// Whether a `show` result's page rendered with the web allowed.
+pub fn shown_online(result: &str) -> bool {
+    result.starts_with(SHOWN)
+        && result
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.starts_with(RENDERED_ONLINE))
+}
+
 /// The shown path a `show` result names, when the call succeeded.
 pub fn shown_path(result: &str) -> Option<PathBuf> {
     let line = result.strip_prefix(SHOWN)?.lines().next()?.trim();
@@ -55,11 +69,21 @@ pub fn shown_path(result: &str) -> Option<PathBuf> {
 
 pub struct Show {
     root: PathBuf,
+    reach: Reach,
 }
 
 impl Show {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            reach: Reach::Offline,
+        }
+    }
+
+    /// What the pages it renders may fetch (#175).
+    pub fn with_reach(mut self, reach: Reach) -> Self {
+        self.reach = reach;
+        self
     }
 }
 
@@ -78,17 +102,22 @@ impl Tool for Show {
     }
 
     fn description(&self) -> String {
-        "Show the user a picture or a page in the conversation, and see it \
+        let network = match self.reach {
+            Reach::Offline => "offline: it fetches nothing",
+            Reach::Online { .. } => "online: styles, scripts and fonts from the web load",
+        };
+        format!(
+            "Show the user a picture or a page in the conversation, and see it \
          yourself: an image (png, jpg, gif, webp, svg) such as a drawing, chart \
          or diagram you made, or an HTML mockup, which renders at desktop and \
-         phone width (offline: it fetches nothing). An SVG or a page comes back \
+         phone width ({network}). An SVG or a page comes back \
          to you as a picture, so you can check your work with this tool alone: \
          don't make a wrapper page or take screenshots to look at an SVG. When \
          the user asked for a picture, the picture is the answer: end your reply \
          with it inline, as a markdown image of the file \
          (`![a goat holding a bitcoin](goat.svg)`), which the chat draws in \
          place, rather than only naming files."
-            .into()
+        )
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -164,9 +193,10 @@ impl Tool for Show {
             });
         };
         let root = self.root.clone();
+        let reach = self.reach;
         let key = format!("show-{}", crate::unique_stamp());
         Box::pin(async move {
-            match crate::off_thread(move || render_page(&root, &page, &key))
+            match crate::off_thread(move || render_page(&root, &page, &key, reach))
                 .await
                 .and_then(|rendered| rendered)
             {
@@ -265,8 +295,13 @@ fn svg_for_model(path: &Path) -> Result<(String, String), String> {
 
 /// A page's renders, as the result's text and the pictures the model
 /// sees.
-fn render_page(root: &Path, page: &Path, key: &str) -> Result<(String, Vec<String>), String> {
-    let renders = crate::screenshot::render_mockup(root, page, key)
+fn render_page(
+    root: &Path,
+    page: &Path,
+    key: &str,
+    reach: Reach,
+) -> Result<(String, Vec<String>), String> {
+    let renders = crate::screenshot::render_mockup(root, page, key, reach)
         .map_err(|error| format!("show: {error}"))?;
     let mut images = Vec::new();
     for render in &renders {
@@ -275,9 +310,13 @@ fn render_page(root: &Path, page: &Path, key: &str) -> Result<(String, Vec<Strin
     }
     Ok((
         format!(
-            "{SHOWN}{}\nRendered offline at desktop (1280px) and phone (390px) width; the \
-             pictures follow, desktop first.",
-            page.display()
+            "{SHOWN}{}\n{} at desktop (1280px) and phone (390px) width; the pictures follow, \
+             desktop first.",
+            page.display(),
+            match reach {
+                Reach::Offline => "Rendered offline",
+                Reach::Online { .. } => RENDERED_ONLINE,
+            }
         ),
         images,
     ))
@@ -303,6 +342,13 @@ mod tests {
         );
         assert_eq!(shown_path(&shown), Some(root.path().join("chart.svg")));
         assert_eq!(shown_path("error: no"), None);
+        assert!(shown_online(&format!(
+            "{SHOWN}/w/a.html\nRendered online at..."
+        )));
+        assert!(!shown_online(&format!(
+            "{SHOWN}/w/a.html\nRendered offline at..."
+        )));
+        assert!(!shown_online("a file\nRendered online"));
         // The model sees a drawing: rendered on white, long edge 1024.
         std::fs::write(
             root.path().join("dot.svg"),

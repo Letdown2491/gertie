@@ -235,7 +235,15 @@ impl RepoMap {
         if files.is_empty() {
             return None;
         }
-        let budget = budget_tokens * 4;
+        let mut budget = budget_tokens * 4;
+        // The design system's line (#51) comes out of the same budget,
+        // and only when it leaves the files most of it.
+        let design = crate::design_system::describe(&self.root)
+            .map(|found| format!("design: {found}"))
+            .filter(|line| line.len() * 4 < budget);
+        if let Some(line) = &design {
+            budget -= line.len() + 1;
+        }
         let total = files.len();
         let ranked = self.ranked(files, hints);
         let mut lines: Vec<String> = Vec::new();
@@ -274,6 +282,7 @@ impl RepoMap {
             let room = budget.saturating_sub(used);
             lines.push(truncate_chars(&summary, room));
         }
+        lines.extend(design);
         let body = lines.join("\n");
         (!body.trim().is_empty()).then_some(body)
     }
@@ -376,6 +385,9 @@ impl RepoMap {
         }
         for file in top {
             out.push_str(&format!("{file}\n"));
+        }
+        if let Some(found) = crate::design_system::describe(&self.root) {
+            out.push_str(&format!("design: {found}\n"));
         }
         out.push_str(
             "repo_map a directory for its files and symbols, or a file for its signatures\n",
@@ -1030,6 +1042,30 @@ mod tests {
 
     /// The budget is a hard ceiling, and a huge repo degrades to the
     /// summary line.
+    /// #51: a project with a design system says where it is; one
+    /// without says nothing.
+    #[test]
+    fn the_framing_names_the_design_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/app.ts", "export function start() {}\n");
+        let hints = MapHints::default();
+        assert!(
+            !fresh(root)
+                .framing(&hints, 500)
+                .unwrap()
+                .contains("design:")
+        );
+        write(root, "tailwind.config.ts", "export default {}\n");
+        let framing = fresh(root).framing(&hints, 500).unwrap();
+        assert!(
+            framing.ends_with("design: tokens: tailwind.config.ts"),
+            "{framing}"
+        );
+        assert!(framing.len() <= 500 * 4);
+        assert!(!fresh(root).framing(&hints, 30).unwrap().contains("design:"));
+    }
+
     #[test]
     fn the_framing_never_exceeds_its_budget() {
         let tmp = tempfile::tempdir().unwrap();

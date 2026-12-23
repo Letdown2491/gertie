@@ -86,6 +86,7 @@ impl ChatView {
             repo_map,
             memory: self.memory_store.clone().filter(|_| self.memory_enabled),
             verify: self.verify.clone(),
+            design: self.design.settings.clone(),
             tool_guidance: self.tool_guidance,
             workspace_state: self.workspace_state_source(),
         });
@@ -309,6 +310,16 @@ impl ChatView {
                             this.turn_checked = Some(passed);
                             this.last_check = Some((passed, std::time::Instant::now()));
                             cx.notify();
+                        });
+                    }
+                    LoopEvent::Critiqued { outcome } => {
+                        let _ = this.update(cx, |this, cx| this.on_critiqued(&outcome, cx));
+                    }
+                    LoopEvent::CritiqueUnavailable { reason } => {
+                        let _ = this.update(cx, |this, cx| {
+                            if !std::mem::replace(&mut this.critique_warned, true) {
+                                this.push_notice(reason, cx);
+                            }
                         });
                     }
                     LoopEvent::Steered { text } => {
@@ -790,6 +801,25 @@ impl ChatView {
         // The thinking row appears here (item count grew by one), so a
         // reset, not just a scroll, keeps the tail pinned.
         self.sync_list(cx);
+    }
+
+    /// The critique came back (#172). Its step holds the report; the
+    /// smaller findings are said in the conversation too, since nobody
+    /// acts on them unless the user asks. The critic's requests are a
+    /// worker's, so its spend joins the session's here.
+    fn on_critiqued(&mut self, outcome: &gertie_core::CritiqueOutcome, cx: &mut Context<Self>) {
+        let spent = outcome.usage;
+        self.usage.0 += spent.input;
+        self.usage.1 += spent.output;
+        if let Some(session) = self.session_id {
+            let _ = self
+                .store
+                .add_usage(session, spent.input, spent.output, spent.cached);
+        }
+        if let Some(notice) = outcome.notice() {
+            self.push_notice(notice, cx);
+        }
+        cx.notify();
     }
 
     /// Loop-level failures (provider exhausted retries, round budget hit)

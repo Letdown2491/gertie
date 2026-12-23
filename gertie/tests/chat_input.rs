@@ -164,6 +164,7 @@ fn fixture_full(
                         workspace_root: root.clone(),
                         settle_command,
                         verify: None,
+                        design: Default::default(),
                         tool_guidance: gertie_core::ToolGuidance::Standard,
                         workspace_state: false,
                         compact_at: None,
@@ -190,6 +191,7 @@ fn fixture_full(
                                 templates: Vec::new(),
                                 sandbox_bash: false,
                                 verify: None,
+                                design: Default::default(),
                                 warnings: Vec::new(),
                             })
                         }),
@@ -2342,6 +2344,142 @@ fn a_page_the_model_creates_renders_as_a_mockup() {
     }
 }
 
+/// The `design` agent, answering with one smaller finding.
+struct StubCritic;
+
+impl gertie_core::Tool for StubCritic {
+    fn name(&self) -> &'static str {
+        "agent_design"
+    }
+    fn description(&self) -> String {
+        "a critic".into()
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    fn run<'a>(
+        &'a self,
+        _arguments: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gertie_core::ToolResult> + Send + 'a>>
+    {
+        unreachable!("the loop dispatches with the call")
+    }
+    fn run_with_call<'a>(
+        &'a self,
+        call: &'a gertie_core::ToolCall,
+        progress: &'a gertie_core::WorkerProgress,
+        _turn_token: Option<gertie_core::TurnToken>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gertie_core::ToolResult> + Send + 'a>>
+    {
+        progress.add_usage(
+            &call.id,
+            gertie_core::WorkerUsage {
+                input: 70_000,
+                output: 500,
+                cached: 0,
+            },
+        );
+        Box::pin(async { Ok("P3 mock.css:1 | desktop | idle | cramped | add space".into()) })
+    }
+}
+
+/// #172 in the chat: a UI turn's critique says its smaller findings and
+/// joins the session's spend; one that can't run says why, once.
+#[test]
+fn a_critique_reports_in_the_chat_and_counts_its_cost() {
+    let run = |critique: gertie_core::Critique| {
+        let scenarios = tempfile::tempdir().expect("scenario dir");
+        let write = "[[steps]]\ntext = ''\n\n[[steps.tool_calls]]\nname = \"write_file\"\n\
+                     arguments = '{\"path\": \"mock.css\", \"content\": \"a{}\"}'\n\n\
+                     [[steps]]\ntext = 'Made it.'\n\n";
+        std::fs::write(scenarios.path().join("page.toml"), write.repeat(2)).expect("scenario");
+        let workspace = tempfile::tempdir().expect("workspace dir");
+        let root = workspace.path().canonicalize().expect("root");
+        std::fs::write(root.join("index.html"), "<link href=mock.css>").expect("page");
+        let endpoint = gertie_providers::Endpoint {
+            stall_timeout: None,
+            reasoning_effort: None,
+            name: "replay".into(),
+            base_url: scenarios.path().to_string_lossy().into_owned(),
+            model: "page".into(),
+            api_key: None,
+            context_window: None,
+            wire: gertie_providers::Wire::Replay,
+            vision: true,
+        };
+        let provider = Arc::new(
+            gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+        );
+        let mut fixture = fixture_built(
+            Arc::new(memory_store()),
+            None,
+            Some(root.clone()),
+            None,
+            Some(provider),
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        let view = fixture.view.upgrade().expect("view alive");
+        let switched = gertie::bootstrap::Switched {
+            tools: merge_tools(vec![Arc::new(StubCritic)], &root),
+            system_prompt: None,
+            instructions: None,
+            memory_index: None,
+            memory: None,
+            memory_extract_provider: None,
+            workspace_root: root,
+            templates: Vec::new(),
+            sandbox_bash: false,
+            verify: None,
+            design: gertie::bootstrap::RootDesign {
+                settings: gertie_core::DesignSettings {
+                    critique,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+        };
+        fixture.cx.update(|cx| {
+            view.update(cx, |chat, cx| {
+                chat.adopt_switch(switched, cx);
+                chat.set_mode_for_test(gertie_core::PermissionMode::FullAccess, cx);
+            })
+        });
+        for _ in 0..2 {
+            fixture.act(|window, cx| {
+                window.input("restyle it", cx);
+                window.press("enter", cx);
+            });
+            pump_until_done(&mut fixture);
+        }
+        let notices = fixture
+            .cx
+            .update(|cx| view.read(cx).notice_texts_for_test());
+        fixture.hold = vec![scenarios, workspace];
+        let (input, _, _) = fixture.store.total_usage();
+        (notices, input)
+    };
+
+    let (notices, input) = run(gertie_core::Critique::AfterUiTurns(Default::default()));
+    let said = notices
+        .iter()
+        .filter(|notice| notice.contains("P3 mock.css:1"))
+        .count();
+    assert_eq!(said, 2, "{notices:?}");
+    assert!(input >= 140_000, "the critic's tokens count: {input}");
+
+    let (notices, input) = run(gertie_core::Critique::Unavailable("no eyes".into()));
+    assert_eq!(
+        notices.iter().filter(|notice| *notice == "no eyes").count(),
+        1,
+        "{notices:?}"
+    );
+    assert!(input < 70_000);
+}
+
 #[test]
 fn the_sidebar_shows_only_real_conversations() {
     let mut fixture = fixture();
@@ -2456,6 +2594,7 @@ fn markdown_and_tool_rows_draw_clean() {
                         workspace_root: Path::new(".").to_path_buf(),
                         settle_command: None,
                         verify: None,
+                        design: Default::default(),
                         tool_guidance: gertie_core::ToolGuidance::Standard,
                         workspace_state: false,
                         compact_at: None,
@@ -2481,6 +2620,7 @@ fn markdown_and_tool_rows_draw_clean() {
                                 templates: Vec::new(),
                                 sandbox_bash: false,
                                 verify: None,
+                                design: Default::default(),
                                 warnings: Vec::new(),
                             })
                         }),
@@ -4630,6 +4770,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                         workspace_root: Path::new(".").to_path_buf(),
                         settle_command: None,
                         verify: None,
+                        design: Default::default(),
                         tool_guidance: gertie_core::ToolGuidance::Standard,
                         workspace_state: false,
                         compact_at: None,
@@ -4655,6 +4796,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                                 templates: Vec::new(),
                                 sandbox_bash: false,
                                 verify: None,
+                                design: Default::default(),
                                 warnings: Vec::new(),
                             })
                         }),
@@ -7971,6 +8113,7 @@ fn a_switch_moves_the_check_and_the_memory_with_the_root() {
         templates: Vec::new(),
         sandbox_bash: false,
         verify: Some("make check".into()),
+        design: Default::default(),
         warnings: Vec::new(),
     };
     let (verify, store) = fixture.cx.update(|cx| {
@@ -8564,6 +8707,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                             workspace_root: workspace.clone(),
                             settle_command: None,
                             verify: None,
+                            design: Default::default(),
                             tool_guidance: gertie_core::ToolGuidance::Standard,
                             workspace_state: false,
                             compact_at: None,
@@ -8589,6 +8733,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                                     templates: Vec::new(),
                                     sandbox_bash: false,
                                     verify: None,
+                                    design: Default::default(),
                                     warnings: Vec::new(),
                                 })
                             }),

@@ -36,6 +36,9 @@ fn main() {
         Ok(gertie::cli::Command::EvalState { config, endpoints }) => {
             quit(gertie::eval_state::run(config, endpoints))
         }
+        Ok(gertie::cli::Command::EvalDesign { config, endpoints }) => {
+            quit(gertie::eval_design::run(config, endpoints))
+        }
         Ok(gertie::cli::Command::EvalNostr { config, endpoints }) => {
             quit(gertie::eval_nostr::run(config, endpoints))
         }

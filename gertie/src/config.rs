@@ -63,6 +63,68 @@ pub struct Config {
     /// The repo map (#41). Absent = on, at the default budget.
     #[serde(default)]
     pub repo_map: Option<RepoMapConfig>,
+    /// Help with UI work (#51, #172). Absent = the lens, no critique.
+    #[serde(default)]
+    pub design: Option<DesignConfig>,
+    /// How HTML pages render in the chat (#175). Absent = offline.
+    #[serde(default)]
+    pub mockups: Option<MockupsConfig>,
+}
+
+/// `[design]`: the lens a UI edit brings, and the critique before a UI
+/// turn ends.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct DesignConfig {
+    /// false turns the lens off. Absent = on.
+    #[serde(default)]
+    pub lens: Option<bool>,
+    /// Patterns that add to what counts as a UI file, or with a leading
+    /// `!` take from it: `["*.templ", "!emails/*"]`.
+    #[serde(default)]
+    pub ui_files: Vec<String>,
+    /// "after-ui-turns", or "off" (the default). Your config only: it
+    /// spends money on every UI turn.
+    #[serde(default)]
+    pub critique: Option<String>,
+    /// Per-workspace answers, keyed by the workspace's absolute path.
+    #[serde(default)]
+    pub workspaces: std::collections::BTreeMap<String, DesignWorkspace>,
+}
+
+/// `[design.workspaces."/home/me/app"]`.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct DesignWorkspace {
+    /// Over `[design] critique` for this workspace.
+    #[serde(default)]
+    pub critique: Option<String>,
+    /// Where the running app is, for the critic to look at.
+    #[serde(default)]
+    pub dev_url: Option<String>,
+    /// A native app's window, by title or app id.
+    #[serde(default)]
+    pub window: Option<String>,
+}
+
+/// `[mockups]`: whether pages shown in the chat may fetch from the web.
+/// Your config only turns it on: `show` runs without a card, so a
+/// checkout that could open this would have its own way out.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct MockupsConfig {
+    /// true renders pages online everywhere. Absent = offline.
+    #[serde(default)]
+    pub network: Option<bool>,
+    /// Per workspace, over `network`: `"/home/me/site" = true`.
+    #[serde(default)]
+    pub workspaces: std::collections::BTreeMap<String, bool>,
+}
+
+/// The one value that turns the critique on.
+const AFTER_UI_TURNS: &str = "after-ui-turns";
+
+/// Who would critique, for deciding whether it can (#172).
+pub struct Critic {
+    pub model: String,
+    pub vision: bool,
 }
 
 /// `[repo_map]`: the ranked map of the workspace's code sent at session
@@ -271,6 +333,29 @@ pub struct ProjectOverlay {
     pub auto_settle_days: Option<Inheritable<u64>>,
     #[serde(default)]
     pub worktree: Option<ProjectWorktree>,
+    #[serde(default)]
+    pub design: Option<ProjectDesign>,
+    #[serde(default)]
+    pub mockups: Option<ProjectMockups>,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct ProjectDesign {
+    /// What counts as UI here, on top of your config's patterns.
+    #[serde(default)]
+    pub ui_files: Vec<String>,
+    /// The project's dev server, on this machine only: it is where a
+    /// critique you turned on looks.
+    #[serde(default)]
+    pub dev_url: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct ProjectMockups {
+    /// false keeps this project's pages offline whatever your global
+    /// setting. true is a request the overlay can't grant: it warns.
+    #[serde(default)]
+    pub network: Option<bool>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -1203,6 +1288,10 @@ impl Config {
                             .join(", ")
                     )),
                 };
+                let warning = match (warning, Self::overlay_refusals(workspace_root, &overlay)) {
+                    (Some(first), Some(second)) => Some(format!("{first}; {second}")),
+                    (first, second) => first.or(second),
+                };
                 (Some(overlay), warning)
             }
             Err(error) => (
@@ -1210,6 +1299,31 @@ impl Config {
                 Some(format!("could not parse {}: {error}", path.display())),
             ),
         }
+    }
+
+    /// What the overlay asks for and doesn't get (#172, #175), in words
+    /// that say how to grant it.
+    fn overlay_refusals(root: &Path, overlay: &ProjectOverlay) -> Option<String> {
+        let online = overlay.mockups.as_ref().and_then(|mockups| mockups.network) == Some(true);
+        let dev_url = overlay
+            .design
+            .as_ref()
+            .and_then(|design| design.dev_url.as_deref())
+            .filter(|url| !gertie_tools::screenshot::is_loopback(url));
+        let mut refusals = Vec::new();
+        if online {
+            refusals.push(format!(
+                "this project asks to render mockups online; to allow it, add {:?} = true under \
+                 [mockups.workspaces] in your own config",
+                root.to_string_lossy()
+            ));
+        }
+        if let Some(url) = dev_url {
+            refusals.push(format!(
+                "design.dev_url {url:?} isn't on this machine, ignored"
+            ));
+        }
+        (!refusals.is_empty()).then(|| refusals.join("; "))
     }
 
     /// The overlay's known keys, for the unknown-key warning. Two
@@ -1221,7 +1335,14 @@ impl Config {
         let mut unknown = Vec::new();
         for (key, item) in table {
             match key.as_str() {
-                "security" => unknown.extend(Self::unknown_section_keys(item, &["sandbox_bash"])),
+                "security" => unknown.extend(Self::unknown_section_keys(
+                    item,
+                    &["sandbox_bash", "sandbox_network"],
+                )),
+                "design" => {
+                    unknown.extend(Self::unknown_section_keys(item, &["ui_files", "dev_url"]))
+                }
+                "mockups" => unknown.extend(Self::unknown_section_keys(item, &["network"])),
                 "permissions" => {
                     unknown.extend(Self::unknown_section_keys(item, &["default_mode"]))
                 }
@@ -1521,6 +1642,98 @@ impl Config {
             .iter()
             .find(|(manifest, program, _)| workspace.join(manifest).is_file() && on_path(program))
             .map(|(_, _, command)| command.to_string())
+    }
+
+    /// What mockups in `workspace` may fetch (#175): your answer for
+    /// this workspace, else the overlay's "no", else your global one.
+    pub fn resolve_mockup_reach(
+        &self,
+        workspace: &Path,
+        overlay: Option<&ProjectOverlay>,
+    ) -> gertie_tools::screenshot::Reach {
+        use gertie_tools::screenshot::Reach;
+        let mockups = self.mockups.clone().unwrap_or_default();
+        let closed_here = overlay
+            .and_then(|overlay| overlay.mockups.as_ref())
+            .and_then(|mockups| mockups.network)
+            == Some(false);
+        let online = match mockups.workspaces.get(workspace_key(workspace).as_str()) {
+            Some(online) => *online,
+            None => mockups.network == Some(true) && !closed_here,
+        };
+        if online {
+            Reach::Online {
+                allow_private: self.resolve_allow_private_fetch(overlay).value,
+            }
+        } else {
+            Reach::Offline
+        }
+    }
+
+    /// What turns in `workspace` do about UI work (#51, #172). `critic`
+    /// is who would critique, None when there is no design agent;
+    /// `can_render` is asked only when a critique is on.
+    pub fn resolve_design(
+        &self,
+        workspace: &Path,
+        overlay: Option<&ProjectOverlay>,
+        critic: Option<Critic>,
+        can_render: impl FnOnce() -> bool,
+    ) -> gertie_core::DesignSettings {
+        use gertie_core::{Critique, LookAt};
+        let design = self.design.clone().unwrap_or_default();
+        let here = design
+            .workspaces
+            .get(workspace_key(workspace).as_str())
+            .cloned()
+            .unwrap_or_default();
+        let project = overlay.and_then(|overlay| overlay.design.as_ref());
+        let lens = (design.lens != Some(false)).then(|| {
+            let root = workspace.to_path_buf();
+            let source: gertie_core::DesignSystemSource =
+                std::sync::Arc::new(move || gertie_tools::design_system::describe(&root));
+            source
+        });
+        let mut ui_files = design.ui_files;
+        ui_files.extend(
+            project
+                .map(|project| project.ui_files.clone())
+                .unwrap_or_default(),
+        );
+        let look = LookAt {
+            dev_url: here.dev_url.or_else(|| {
+                project
+                    .and_then(|project| project.dev_url.clone())
+                    .filter(|url| gertie_tools::screenshot::is_loopback(url))
+            }),
+            window: here.window,
+        };
+        let off = |reason: String| Critique::Unavailable(format!("No design critique: {reason}"));
+        let critique = match here.critique.or(design.critique).as_deref() {
+            None | Some("off") => Critique::Off,
+            Some(AFTER_UI_TURNS) => match critic {
+                None => off("there is no design agent to ask.".into()),
+                Some(critic) if !critic.vision => off(format!(
+                    "the design agent's model ({}) doesn't read images. Give a [[agents]] entry \
+                     named design an endpoint that does.",
+                    critic.model
+                )),
+                Some(_) if look.window.is_none() && !can_render() => off(
+                    "there is no Chromium-family browser to look at the page with. Install one, \
+                     natively or as a Flatpak."
+                        .into(),
+                ),
+                Some(_) => Critique::AfterUiTurns(look),
+            },
+            Some(other) => off(format!(
+                "[design] critique is {other:?}; it takes \"{AFTER_UI_TURNS}\" or \"off\"."
+            )),
+        };
+        gertie_core::DesignSettings {
+            lens,
+            ui_files,
+            critique,
+        }
     }
 
     /// The selected endpoint's memory write setting (#42), see
@@ -1855,6 +2068,15 @@ fn write_private(path: &std::path::Path, contents: &str) -> Result<(), String> {
 }
 
 /// Whether `program` resolves on PATH, the way a shell would find it.
+/// A workspace as the per-workspace tables key it: its absolute path,
+/// no trailing slash.
+fn workspace_key(workspace: &Path) -> String {
+    workspace
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
@@ -2273,6 +2495,138 @@ default_mode = "full_access"
         .unwrap();
         let (_, warning) = Config::load_project_overlay(root.path());
         assert!(warning.is_none());
+    }
+
+    /// #175: online is the user's to grant, everywhere or per folder; a
+    /// repo may only close it, and hears why when it asks.
+    #[test]
+    fn a_repo_may_close_mockups_never_open_them() {
+        use gertie_tools::screenshot::Reach;
+        let online = Reach::Online {
+            allow_private: false,
+        };
+        let root = Path::new("/home/me/site");
+        let user = |raw: &str| toml::from_str::<Config>(raw).unwrap();
+        let repo = |raw: &str| toml::from_str::<ProjectOverlay>(raw).unwrap();
+        let asks = repo("[mockups]\nnetwork = true\n");
+        let closes = repo("[mockups]\nnetwork = false\n");
+        let everywhere = user("[mockups]\nnetwork = true\n");
+        let here = user("[mockups.workspaces]\n\"/home/me/site\" = true\n");
+
+        let reach = |config: &Config, overlay| config.resolve_mockup_reach(root, overlay);
+        assert_eq!(reach(&Config::default(), None), Reach::Offline);
+        assert_eq!(reach(&Config::default(), Some(&asks)), Reach::Offline);
+        assert_eq!(reach(&everywhere, None), online);
+        assert_eq!(reach(&everywhere, Some(&closes)), Reach::Offline);
+        assert_eq!(reach(&here, Some(&closes)), online);
+        assert_eq!(
+            here.resolve_mockup_reach(Path::new("/home/me/other"), None),
+            Reach::Offline
+        );
+        let private = user("[mockups]\nnetwork = true\n[security]\nallow_private_fetch = true\n");
+        assert_eq!(
+            reach(&private, None),
+            Reach::Online {
+                allow_private: true
+            }
+        );
+        let refused = Config::overlay_refusals(root, &asks).unwrap();
+        assert!(refused.contains("/home/me/site") && refused.contains("[mockups.workspaces]"));
+        assert_eq!(Config::overlay_refusals(root, &closes), None);
+    }
+
+    /// #172: the critique is the user's to turn on, and says why when it
+    /// can't run.
+    #[test]
+    fn the_critique_is_opt_in_and_needs_eyes() {
+        use gertie_core::Critique;
+        let root = Path::new("/home/me/app");
+        let critic = |vision| {
+            Some(Critic {
+                model: "m".into(),
+                vision,
+            })
+        };
+        let resolve = |raw: &str, critic, browser: bool| {
+            toml::from_str::<Config>(raw)
+                .unwrap()
+                .resolve_design(root, None, critic, || browser)
+                .critique
+        };
+        const ON: &str = "[design]\ncritique = \"after-ui-turns\"\n";
+        assert_eq!(resolve("", critic(true), true), Critique::Off);
+        assert!(matches!(
+            resolve(ON, critic(true), true),
+            Critique::AfterUiTurns(_)
+        ));
+        let here = "[design.workspaces.\"/home/me/app\"]\ncritique = \"after-ui-turns\"\n\
+                    window = \"My app\"\n";
+        assert!(
+            matches!(resolve(here, critic(true), false), Critique::AfterUiTurns(look)
+                if look.window.as_deref() == Some("My app")),
+            "a window needs no browser"
+        );
+        let off_here = format!("{ON}[design.workspaces.\"/home/me/app\"]\ncritique = \"off\"\n");
+        assert_eq!(resolve(&off_here, critic(true), true), Critique::Off);
+        for (raw, critic, browser, why) in [
+            (ON, critic(false), true, "doesn't read images"),
+            (ON, None, true, "no design agent"),
+            (ON, critic(true), false, "browser"),
+            (
+                "[design]\ncritique = \"always\"\n",
+                critic(true),
+                true,
+                "always",
+            ),
+        ] {
+            let Critique::Unavailable(reason) = resolve(raw, critic, browser) else {
+                panic!("{why}: it should say it can't run");
+            };
+            assert!(reason.contains(why), "{reason}");
+        }
+    }
+
+    /// A repo describes its UI and its dev server; it can't start the
+    /// critique, or send it off this machine.
+    #[test]
+    fn a_repo_describes_its_ui_and_no_more() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".gertie")).unwrap();
+        let load = |raw: &str| {
+            std::fs::write(root.path().join(".gertie/config.toml"), raw).unwrap();
+            Config::load_project_overlay(root.path())
+        };
+        let user: Config = toml::from_str("[design]\ncritique = \"after-ui-turns\"\n").unwrap();
+        let critic = || {
+            Some(Critic {
+                model: "m".into(),
+                vision: true,
+            })
+        };
+        let dev_url = |overlay: Option<ProjectOverlay>| match user
+            .resolve_design(root.path(), overlay.as_ref(), critic(), || true)
+            .critique
+        {
+            gertie_core::Critique::AfterUiTurns(look) => look.dev_url,
+            other => panic!("{other:?}"),
+        };
+
+        let (overlay, warning) =
+            load("[design]\nui_files = [\"*.templ\"]\ndev_url = \"http://localhost:5173\"\n");
+        assert_eq!(warning, None);
+        let design = Config::default().resolve_design(root.path(), overlay.as_ref(), None, || true);
+        assert_eq!(design.ui_files, ["*.templ"]);
+        assert!(design.lens.is_some());
+        assert_eq!(dev_url(overlay).as_deref(), Some("http://localhost:5173"));
+
+        let (overlay, warning) = load("[design]\ndev_url = \"https://evil.example\"\n");
+        assert!(warning.unwrap().contains("isn't on this machine"));
+        assert_eq!(dev_url(overlay), None);
+
+        let (_, warning) = load("[design]\ncritique = \"after-ui-turns\"\n");
+        assert!(warning.unwrap().contains("critique"));
+        let (_, warning) = load("[security]\nsandbox_network = \"all\"\n");
+        assert_eq!(warning, None, "a key the overlay honors isn't unknown");
     }
 
     /// The edited sections are rewritten, the rest of the file is

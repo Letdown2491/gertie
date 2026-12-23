@@ -48,6 +48,9 @@ Whichever model you pick, the harness does the parts weaker models skip:
   (`cargo check`, `go build`, or your `[verify]` command) before the turn can end; a
   failure goes back to the agent. The check is the folder's own: switch the chat to
   another project, or open a worktree chat, and that folder's check runs.
+- **A design checklist, once.** The first edit to a UI file in a session brings a short
+  list with it: the states a screen needs, accessibility, wording, timing, and where your
+  project keeps its colors, spacing and components.
 - **Fewer wasted tokens.** Long command output keeps its head, its failures and its
   tail; a file read twice keeps only the newer copy; and long sessions compact at 160k
   tokens even when the model claims a far bigger window, so replies stay quick.
@@ -66,9 +69,9 @@ Whichever model you pick, the harness does the parts weaker models skip:
   endpoint and a note in place of each picture.
 - **Pictures in the chat.** Anything there is to see shows inline: the images you attach, screenshots, charts and SVGs the agent makes, and local images its reply links. Click one to see it full size; the arrow keys walk the conversation's pictures and Escape closes. The agent can put a file in front of you with `show`.
 - **Pictures it draws itself.** Give an endpoint an image model (`output = "image"`, see the example config) and the agent can make a new picture with `generate_image`: it writes the prompt, gertie calls that model, saves the image into the project and shows it in the chat. An image model answers no turn and never joins the fallback chain; chat stays on your text models.
-- **Mockups.** An HTML page the agent creates renders as a mockup at desktop and phone width (offline, so a page styled from a CDN shows unstyled), and renders again when it changes. Open live opens the real page in your browser. `show` on a page renders it on request, and the agent sees the renders too.
+- **Mockups.** An HTML page the agent creates renders as a mockup at desktop and phone width (offline, so a page styled from a CDN shows unstyled unless you set `[mockups] network = true`; the caption says which it was), and renders again when it changes. Open live opens the real page in your browser. `show` on a page renders it on request, and the agent sees the renders too.
 
-`gertie eval memory` and `gertie eval nav` measure each configured model (memory use, and how much faster the map finds code) and suggest settings for it. `gertie eval memory` runs each model with memory, with the files alone and with nothing, so you see what memory adds, and `--runs 3` repeats it to show rates instead of one lucky run. `gertie eval agents`, `state`, `handoff` and `nostr` check the built-in agents' reports, answers about the workspace, long hands-off tasks, and posting only when asked.
+`gertie eval memory` and `gertie eval nav` measure each configured model (memory use, and how much faster the map finds code) and suggest settings for it. `gertie eval memory` runs each model with memory, with the files alone and with nothing, so you see what memory adds, and `--runs 3` repeats it to show rates instead of one lucky run. `gertie eval design` builds one page without the design checklist, with it, and with the critique, and shows what each covers and costs. `gertie eval agents`, `state`, `handoff` and `nostr` check the built-in agents' reports, answers about the workspace, long hands-off tasks, and posting only when asked.
 
 ## Checkpoints and rewind
 
@@ -108,13 +111,15 @@ The agent dispatches specialists instead of doing everything itself: `explore` r
 broadly and reports, `plan` turns fuzzy goals into steps, `implement` edits within a
 brief, `test` runs suites and reproduces failures, `debug` diagnoses without patching,
 `review` critiques before you merge, `research` reads the web, `librarian` mines past
-sessions. Each run is a card in the transcript; briefs are files you can read.
+sessions, `design` critiques a screen or compares concepts for one. Each run is a card in the transcript; briefs are files you can read.
 
 Workers see what the project knows: they search memory, and memory about a file they
 touch arrives with the read, as it does for the main agent. They don't write memory
 themselves; anything worth keeping goes in their report, and the main agent decides.
 A worker that edits code runs the project's check before it reports back. Workers
 talk only to the main agent, which passes along what one learned to the next.
+
+The design agent can also look at every UI change for you. With `critique = "after-ui-turns"` under `[design]`, a turn that edited UI ends with a critique: it opens the page (or your dev server, or the app's window), sends anything that blocks a user back to be fixed once, and lists the rest for you to decide on. It is its own step in the work log, with what it cost. It needs a browser or a window to look at and a model that reads images, and it is off until you turn it on.
 
 Define your own in `config.toml` (`[[agents]]`), pinned to any endpoint: put a
 cheap model on `explore` and a strong one on `review`, or run a council of three

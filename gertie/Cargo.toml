@@ -62,6 +62,7 @@ gertie-core = { workspace = true }
 gertie-providers = { workspace = true }
 gertie-tools = { workspace = true }
 base64 = "0.22"
+regex = "1"
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # A notification click comes back to the window on this channel (#57).

@@ -195,6 +195,15 @@ pub(crate) fn tool_media(
     (media, page)
 }
 
+/// What a mockup's caption says about its render (#175).
+fn mockup_caption(online: bool) -> &'static str {
+    if online {
+        "rendered online"
+    } else {
+        "rendered offline"
+    }
+}
+
 /// The file a write or edit names, under the workspace.
 pub(crate) fn written_path(arguments: &str, root: &Path) -> Option<PathBuf> {
     serde_json::from_str::<serde_json::Value>(arguments)
@@ -466,6 +475,13 @@ impl ChatView {
                 self.media_subjects.insert(image.clone(), subject.clone());
             }
         }
+        for image in &media {
+            if gertie_tools::show::shown_online(result)
+                || gertie_tools::screenshot::rendered_online(image)
+            {
+                self.media_online.insert(image.clone());
+            }
+        }
         self.note_media(MediaKey::Call(call_id.to_string()), media, page);
     }
 
@@ -538,12 +554,13 @@ impl ChatView {
         let root = self.workspace_root.clone();
         let call_id = call_id.to_string();
         let rendering = page.clone();
+        let reach = self.design.mockups;
         cx.spawn(async move |this, cx| {
             let renders = cx
                 .background_executor()
-                .spawn(
-                    async move { gertie_tools::screenshot::render_mockup(&root, &rendering, &key) },
-                )
+                .spawn(async move {
+                    gertie_tools::screenshot::render_mockup(&root, &rendering, &key, reach)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match renders {
@@ -552,6 +569,9 @@ impl ChatView {
                         // header under the same name.
                         for render in &renders {
                             this.media_sizes.borrow_mut().remove(render);
+                            if gertie_tools::screenshot::rendered_online(render) {
+                                this.media_online.insert(render.clone());
+                            }
                         }
                         this.note_media(MediaKey::Call(call_id), renders, Some(page));
                     }
@@ -684,6 +704,10 @@ impl ChatView {
         }
         let muted = cx.theme().muted_foreground;
         let live_links = pages.into_iter().enumerate().map(|(at, page)| {
+            let how =
+                mockup_caption(media.iter().any(|path| {
+                    self.page_of(path) == Some(&page) && self.media_online.contains(path)
+                }));
             let name = page
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -693,7 +717,7 @@ impl ChatView {
                 .items_center()
                 .text_size(px(12.))
                 .text_color(muted)
-                .child(format!("{name}, rendered offline"))
+                .child(format!("{name}, {how}"))
                 .child(
                     Button::new(SharedString::from(format!("media-live-{index}-{at}")))
                         .label("Open live")

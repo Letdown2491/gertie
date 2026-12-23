@@ -236,6 +236,7 @@ impl WorkspaceView {
                         switched.memory_extract_provider,
                         switched.workspace_root,
                         switched.verify,
+                        switched.design,
                         None,
                         true,
                         window,
@@ -577,6 +578,7 @@ impl WorkspaceView {
             boot.memory_extract_provider(),
             boot.workspace_root.clone(),
             boot.verify_command(),
+            boot.design(),
             None,
             true,
             window,
@@ -600,6 +602,7 @@ impl WorkspaceView {
         // shared workspace, the checkout's for a worktree tab.
         workspace_root: std::path::PathBuf,
         verify: Option<String>,
+        design: crate::bootstrap::RootDesign,
         naming: Option<crate::worktree::BranchNaming>,
         first: bool,
         window: &mut Window,
@@ -629,6 +632,7 @@ impl WorkspaceView {
                     workspace_root,
                     settle_command: self.boot.settle_command(),
                     verify,
+                    design,
                     tool_guidance: self.boot.tool_guidance(),
                     workspace_state: self.boot.workspace_state(),
                     compact_at: self.boot.live_config().resolve_compact_at(),
@@ -707,6 +711,7 @@ impl WorkspaceView {
             switched.memory_extract_provider,
             switched.workspace_root,
             switched.verify,
+            switched.design,
             None,
             false,
             window,
@@ -761,6 +766,7 @@ impl WorkspaceView {
                                 switched.memory_extract_provider,
                                 switched.workspace_root,
                                 switched.verify,
+                                switched.design,
                                 Some(naming),
                                 false,
                                 window,
@@ -899,7 +905,7 @@ impl WorkspaceView {
         // to it.
         if !origin.streaming {
             return match self.boot.workspace_for_root(&session_root, &origin.scopes) {
-                Ok(switched) => crate::chat::SessionRouting::Adopt(switched),
+                Ok(switched) => crate::chat::SessionRouting::Adopt(Box::new(switched)),
                 Err(error) => crate::chat::SessionRouting::Refused(format!(
                     "This conversation started in a folder that refuses the switch ({error})."
                 )),
@@ -928,6 +934,7 @@ impl WorkspaceView {
             switched.memory_extract_provider.clone(),
             switched.workspace_root.clone(),
             switched.verify.clone(),
+            switched.design.clone(),
             None,
             false,
             window,

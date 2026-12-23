@@ -30,7 +30,21 @@ pub struct WorkerStep {
 /// tool while a worker runs, so without this the whole worker run
 /// reads as silence. Locks are std and held across no await.
 #[derive(Clone, Default)]
-pub struct WorkerProgress(Arc<Mutex<HashMap<String, WorkerStep>>>);
+pub struct WorkerProgress(Arc<Mutex<Workers>>);
+
+#[derive(Default)]
+struct Workers {
+    steps: HashMap<String, WorkerStep>,
+    usage: HashMap<String, WorkerUsage>,
+}
+
+/// What a worker's requests cost so far, in tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+}
 
 impl WorkerProgress {
     /// The worker's current step for the leader's call.
@@ -38,18 +52,42 @@ impl WorkerProgress {
         self.0
             .lock()
             .expect("worker progress")
+            .steps
             .insert(call_id.to_string(), step);
     }
 
     /// The leader's call is over; its worker's steps leave the map.
     pub fn clear(&self, call_id: &str) {
-        self.0.lock().expect("worker progress").remove(call_id);
+        let mut workers = self.0.lock().expect("worker progress");
+        workers.steps.remove(call_id);
+        workers.usage.remove(call_id);
+    }
+
+    /// One more request of the worker's, added to its total.
+    pub fn add_usage(&self, call_id: &str, spent: WorkerUsage) {
+        let mut workers = self.0.lock().expect("worker progress");
+        let total = workers.usage.entry(call_id.to_string()).or_default();
+        total.input += spent.input;
+        total.output += spent.output;
+        total.cached += spent.cached;
+    }
+
+    /// What the leader's call has cost so far.
+    pub fn usage(&self, call_id: &str) -> WorkerUsage {
+        self.0
+            .lock()
+            .expect("worker progress")
+            .usage
+            .get(call_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn get(&self, call_id: &str) -> Option<WorkerStep> {
         self.0
             .lock()
             .expect("worker progress")
+            .steps
             .get(call_id)
             .cloned()
     }

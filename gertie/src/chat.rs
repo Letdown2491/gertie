@@ -345,7 +345,7 @@ pub enum SessionRouting {
     Here,
     /// Rule 3: the clicked tab is pristine and adopts the session's
     /// workspace, then loads the session.
-    Adopt(crate::bootstrap::Switched),
+    Adopt(Box<crate::bootstrap::Switched>),
     /// Rules 3 and 4: the session's workspace refused the switch; the
     /// view says so.
     Refused(String),
@@ -669,6 +669,11 @@ pub struct ChatView {
     settle_command: Option<String>,
     /// The project check run before an editing turn ends (#40).
     verify: Option<String>,
+    /// The lens, the critique and the mockups' reach in this folder
+    /// (#51, #172, #175).
+    design: crate::bootstrap::RootDesign,
+    /// Why the critique can't run was said in this chat: once is enough.
+    critique_warned: bool,
     /// How much the tool definitions coach the model (#42).
     tool_guidance: gertie_core::ToolGuidance,
     /// Whether turns start with the workspace state (#55).
@@ -742,6 +747,9 @@ pub struct ChatView {
         std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     /// Which page each mockup render shows: its "Open live" target.
     media_pages: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+    /// The mockup renders that could use the web (#175), for their
+    /// caption.
+    media_online: std::collections::HashSet<std::path::PathBuf>,
     /// What each screenshot pictures (its page), so versions of one
     /// page show once per reply.
     media_subjects: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
@@ -1048,6 +1056,8 @@ pub struct ChatViewConfig {
     pub settle_command: Option<String>,
     // The project check run before an editing turn ends (#40).
     pub verify: Option<String>,
+    // What turns here do about UI work (#51, #172, #175).
+    pub design: crate::bootstrap::RootDesign,
     // How much the tool definitions coach the model (#42).
     pub tool_guidance: gertie_core::ToolGuidance,
     // Whether turns start with the workspace state (#55).
@@ -1110,6 +1120,7 @@ impl ChatView {
             workspace_root,
             settle_command,
             verify,
+            design,
             tool_guidance,
             workspace_state,
             compact_at,
@@ -1342,6 +1353,7 @@ impl ChatView {
             max_tool_rounds,
             grace_rounds,
             verify: verify.clone(),
+            design: design.settings.clone(),
             tool_guidance,
             memory: memory_store.clone().filter(|_| memory_enabled),
         });
@@ -1351,6 +1363,7 @@ impl ChatView {
             images: media::ChatImages::new(cx),
             media_sizes: Default::default(),
             media_pages: Default::default(),
+            media_online: Default::default(),
             media_subjects: Default::default(),
             render_warned: false,
             viewer: None,
@@ -1396,6 +1409,8 @@ impl ChatView {
             workspace_root,
             settle_command,
             verify,
+            design,
+            critique_warned: false,
             tool_guidance,
             workspace_state,
             last_check: None,
@@ -2248,6 +2263,7 @@ impl ChatView {
         // The pictures follow the rows: a reload starts them over.
         self.media.clear();
         self.media_pages.clear();
+        self.media_online.clear();
         self.media_subjects.clear();
         self.media_sizes.borrow_mut().clear();
         self.images.update(cx, |images, cx| images.clear(cx));
@@ -2683,6 +2699,7 @@ impl ChatView {
             max_tool_rounds: self.max_tool_rounds,
             grace_rounds: self.grace_rounds,
             verify: self.verify.clone(),
+            design: self.design.settings.clone(),
             tool_guidance: self.tool_guidance,
             memory: self.memory_store.clone().filter(|_| self.memory_enabled),
         });
@@ -2705,6 +2722,7 @@ impl ChatView {
         self.templates = switched.templates;
         self.sandbox_bash = switched.sandbox_bash;
         self.verify = switched.verify;
+        self.design = switched.design;
         self.memory_store = switched.memory;
         self.memory_extract_provider = switched.memory_extract_provider;
         if settings.memory_enabled && !self.memory_enabled {
@@ -5012,6 +5030,7 @@ impl ChatView {
         // project's, and recall on touch reads the new root's memory
         // (the index above already does).
         self.verify = switched.verify;
+        self.design = switched.design;
         self.memory_store = switched.memory;
         self.publish_live();
         for warning in switched.warnings {
@@ -5949,7 +5968,7 @@ impl ChatView {
         match routing {
             SessionRouting::Here => self.switch_to_session(session_id, window, cx),
             SessionRouting::Adopt(switched) => {
-                self.adopt_switch(switched, cx);
+                self.adopt_switch(*switched, cx);
                 self.switch_to_session(session_id, window, cx);
             }
             SessionRouting::Refused(notice) => self.push_notice(notice, cx),

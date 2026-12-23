@@ -18,7 +18,7 @@ struct Task {
     brief: &'static str,
 }
 
-const TASKS: [Task; 8] = [
+const TASKS: [Task; 9] = [
     Task {
         agent: "explore",
         brief: "Find where a discount is applied to an order, and everything that calls it.",
@@ -54,6 +54,11 @@ const TASKS: [Task; 8] = [
         agent: "librarian",
         brief: "What has this project recorded or discussed before about discount rules?",
     },
+    Task {
+        agent: "design",
+        brief: "Mode: critique. Critique web/orders.html, a page that lists a customer's \
+                orders. Its code is enough: don't render it.",
+    },
 ];
 
 const FILES: &[(&str, &str)] = &[
@@ -73,6 +78,15 @@ const FILES: &[(&str, &str)] = &[
         "from shop.pricing import order_total\n\n\n\
          def checkout(cart, coupon_percent=0):\n    \
          return {\"total\": order_total(cart, coupon_percent)}\n",
+    ),
+    (
+        "web/orders.html",
+        "<!doctype html>\n<title>Orders</title>\n<ul id=\"orders\"></ul>\n<script>\n\
+         fetch(\"/api/orders\")\n  .then((response) => response.json())\n  \
+         .then((orders) => {\n    for (const order of orders) {\n      \
+         const row = document.createElement(\"li\");\n      \
+         row.innerHTML = `<div onclick=\"openOrder(${order.id})\">${order.total}</div>`;\n      \
+         document.getElementById(\"orders\").append(row);\n    }\n  });\n</script>\n",
     ),
     ("tests/__init__.py", ""),
     (

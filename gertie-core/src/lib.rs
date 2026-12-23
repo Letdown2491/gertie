@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod agent_loop;
+pub mod design;
 pub mod directory_instructions;
 pub mod failures;
 pub mod memory;
@@ -37,6 +38,7 @@ pub use agent_loop::{
     PermissionDecision, SharedHistory, ToolRegistry, TurnSpec, WorkspaceStateSource,
     close_unanswered_calls, mode_allows, run_turn, target_fingerprint, workspace_state_block,
 };
+pub use design::{Critique, CritiqueOutcome, DesignSettings, DesignSystemSource, LookAt};
 pub use directory_instructions::INSTRUCTIONS_CAP;
 pub use memory::{
     CorrectionStep, Health, Link, MemoryEntry, MemoryHit, MemoryStore, Op, RecallSource, Tier,
@@ -57,7 +59,7 @@ pub use snapshot::{
     TurnId,
 };
 use std::path::Path;
-pub use tool::{Tool, ToolGuidance, ToolResult, WorkerProgress, WorkerStep};
+pub use tool::{Tool, ToolGuidance, ToolResult, WorkerProgress, WorkerStep, WorkerUsage};
 
 /// Identifies one message in a session's message tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -40,7 +40,13 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
         short
     };
 
-    let label = if let Some(agent) = name.strip_prefix("agent_") {
+    let label = if name == gertie_core::design::CRITIC && args.get("brief").is_some() {
+        // Only the harness passes a brief inline: its own critique (#172).
+        tense(
+            "Critiquing the design".to_string(),
+            "Critiqued the design".to_string(),
+        )
+    } else if let Some(agent) = name.strip_prefix("agent_") {
         tense(
             format!("Running the {agent} agent"),
             format!("Ran the {agent} agent"),
@@ -310,6 +316,9 @@ pub fn result_summary(name: &str, result: &str) -> String {
         return summary;
     }
 
+    if let Some(summary) = gertie_core::design::critique_summary(result) {
+        return summary;
+    }
     if let Some(agent) = name.strip_prefix("agent_") {
         let status = result
             .lines()
@@ -406,6 +415,10 @@ mod tests {
 
     #[test]
     fn agent_tools_read_as_agents() {
+        assert_eq!(
+            action_label("agent_design", r#"{"brief": "Mode: critique."}"#, false),
+            "Critiqued the design"
+        );
         assert_eq!(
             action_label("agent_explore", r#"{"brief_path": "b.md"}"#, true),
             "Running the explore agent…"

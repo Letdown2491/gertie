@@ -122,6 +122,57 @@ pub struct Bootstrap {
     pub templates: Vec<gertie_tools::templates::Template>,
 }
 
+/// One root's answers about UI work: the lens and critique its turns
+/// run with (#51, #172), and what its mockups may fetch (#175).
+#[derive(Clone, Default)]
+pub struct RootDesign {
+    pub settings: gertie_core::DesignSettings,
+    pub mockups: gertie_tools::screenshot::Reach,
+}
+
+fn root_design(
+    config: &crate::config::Config,
+    root: &Path,
+    overlay: Option<&crate::config::ProjectOverlay>,
+    leader: Option<&gertie_providers::Endpoint>,
+) -> RootDesign {
+    // The model that would critique: the design agent's own endpoint
+    // when a config entry pins one, else the leader's.
+    let critic = leader.and_then(|leader| {
+        let (types, _) = agent_types(config, leader);
+        let target = types
+            .into_iter()
+            .find(|target| target.agent_type.name == "design")?;
+        let endpoint = target.endpoint.as_ref().unwrap_or(leader);
+        Some(crate::config::Critic {
+            model: endpoint.model.clone(),
+            vision: endpoint.vision,
+        })
+    });
+    RootDesign {
+        settings: config.resolve_design(
+            root,
+            overlay,
+            critic,
+            gertie_tools::screenshot::can_render_pages,
+        ),
+        mockups: config.resolve_mockup_reach(root, overlay),
+    }
+}
+
+/// `show`, rendering pages as this root's mockups may (#175).
+fn insert_show_tool(
+    tools: &mut gertie_core::ToolRegistry,
+    root: &Path,
+    reach: gertie_tools::screenshot::Reach,
+) {
+    let map = Arc::get_mut(tools).expect("registry not yet shared");
+    map.insert(
+        "show".into(),
+        Arc::new(gertie_tools::show::Show::new(root).with_reach(reach)),
+    );
+}
+
 /// Everything a chat needs to move itself to another workspace: the
 /// re-rooted registry, the prompt that names it, and the per-root
 /// config answers. Built by [`Bootstrap::workspace_for_root`].
@@ -145,6 +196,8 @@ pub struct Switched {
     /// The project check (#40) for the new root: a check command is a
     /// per-project answer, so it moves with the root.
     pub verify: Option<String>,
+    /// What this root does about UI: per project, like the check.
+    pub design: RootDesign,
     /// Overlay and discovery problems for the new root, the chat
     /// surfaces them as transcript notices, never silently.
     pub warnings: Vec<String>,
@@ -198,6 +251,16 @@ impl Bootstrap {
     /// config.
     pub fn verify_command(&self) -> Option<String> {
         self.live_config().resolve_verify(&self.workspace_root)
+    }
+
+    /// What turns here do about UI work, from the live config.
+    pub fn design(&self) -> RootDesign {
+        root_design(
+            &self.live_config(),
+            &self.workspace_root,
+            self.overlay.as_ref(),
+            self.agent_endpoint().as_ref(),
+        )
     }
 
     /// Where every overlay-resolvable setting came from, resolved
@@ -591,6 +654,13 @@ impl Bootstrap {
         let mut tools = gertie_tools::builtin_tools_with(&workspace_root, sandbox);
         without_repo_map(&mut tools, &config);
         insert_image_tool(&mut tools, &config, &workspace_root);
+        let design = root_design(
+            &config,
+            &workspace_root,
+            overlay.as_ref(),
+            config.chat_chain().first(),
+        );
+        insert_show_tool(&mut tools, &workspace_root, design.mockups);
         let mut root_independent: Vec<String> = Vec::new();
 
         // Skills: user dir + project dir (project overrides by name),
@@ -849,6 +919,7 @@ impl Bootstrap {
                 )
                 .with_memory(config.memory_enabled().then(|| Arc::clone(&memory)))
                 .with_verify(config.resolve_verify(&workspace_root))
+                .with_design(design.settings.clone())
                 .with_scout(scout_model(target));
                 match &target.endpoint {
                     Some(pinned) if target.scout => label.push_str(&format!(
@@ -947,6 +1018,13 @@ impl Bootstrap {
         let mut tools = gertie_tools::builtin_tools_with(&root, sandbox);
         without_repo_map(&mut tools, &self.live_config());
         insert_image_tool(&mut tools, &self.live_config(), &root);
+        let design = root_design(
+            &config,
+            &root,
+            overlay.as_ref(),
+            self.agent_endpoint().as_ref(),
+        );
+        insert_show_tool(&mut tools, &root, design.mockups);
         {
             let map = Arc::get_mut(&mut tools).expect("registry not yet shared");
             for (name, tool) in self.shared.read().unwrap().iter() {
@@ -1038,6 +1116,7 @@ impl Bootstrap {
                 )
                 .with_memory(config.memory_enabled().then(|| Arc::clone(&memory)))
                 .with_verify(config.resolve_verify(&root))
+                .with_design(design.settings.clone())
                 .with_scout(scout_model(target));
                 additions.push((tool.name().to_string(), Arc::new(tool)));
             }
@@ -1057,6 +1136,7 @@ impl Bootstrap {
         let verify = config.resolve_verify(&root);
         Ok(Switched {
             verify,
+            design,
             tools,
             system_prompt,
             instructions,

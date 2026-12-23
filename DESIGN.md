@@ -251,7 +251,7 @@ the editor is the work.
   (and the project-trust marker).
 - **The project overlay** (`<repo>/.gertie/config.toml`) carries a deliberate subset,
   starting permission mode, bash sandbox, auto-settle days, the
-  worktree branch prefix, and nothing that runs on your machine: no endpoints, keys,
+  worktree branch prefix, what counts as a UI file, a dev server address on this machine, and nothing that runs on your machine: no endpoints, keys,
   MCP servers, or agent types, and no settle command either: a shell command is
   process, not posture, and stays the user's. A cloned repo never configures what
   executes locally.
@@ -384,6 +384,8 @@ runs sandboxed bash; a window, the screen or a remote URL always asks.
 
 **Mockups.** An HTML page shows as a mockup: rendered offline in headless Chromium, the `screenshot` tool's browser, at desktop (1280 px) and phone (390 px, 2x) width, each as tall as the page up to two screens, with every request the page makes held at a gate: a file inside the workspace goes through (symlinks followed), nothing else does, so a page draws from its own files, phones nobody, and can't embed a file from elsewhere on disk in what the model sees. The `screenshot` tool's workspace pages get the same gate on files, with the web allowed. "Open live" opens the real page in your browser. `show` on a page renders it inside the call, and the renders come back to the model as pictures so it can check its work. A page `write_file` *creates* renders by itself, in the background, for your eyes only (the model's context doesn't pay for every edit), and a page already on screen renders again when a write or edit changes it; an edit to a site's existing `index.html` doesn't render unless the page is on screen, so working on a real web project doesn't fill the chat. The background renders are saved in the cache as `mockup-s{session}-m{row}-c{call}-{desktop,phone}.png` (the call is a hash of its id, since the store reuses row and session ids after a rewind or a delete), so a reopened conversation finds them. With no Chromium, the chat says once that mockups show as code only. A page styled from a CDN (Tailwind's script, web fonts) renders unstyled, since nothing is fetched; Open live shows it whole.
 
+**Mockups online (#175).** `[mockups] network = true` in the user's config, or a workspace's own line under `[mockups.workspaces]`, lets the gate pass http and https for that render, and the caption says "rendered online". The file rule doesn't move: nothing outside the workspace loads either way. Private addresses are refused by the check `web_fetch` uses, unless `allow_private_fetch` is on, because `show` runs with no card and a page that could load the router's admin screen would hand the model a picture of it. The check resolves the name before the browser does, so a name that changes its answer between the two can get past it. The overlay may close this and never open it, for the reason it may not open the sandbox's network: a checkout would be granting itself a way out. One that asks gets a warning naming the line to add. Online renders are saved with an `-online` suffix, so a reopened conversation still captions them correctly.
+
 Beside them, two surfaces the UI answers rather than the world: `ask_user` (a question
 with clickable options, answered through the permission broker) and `status` (the model's
 stated goal and next step, shown as the Now and Then lines in the header over the words;
@@ -449,6 +451,10 @@ header's folder word), a
 worktree tab, and a conversation opened in another folder each get their own folder's
 check (and recall on touch reads that folder's memory), never the startup folder's. A
 worker that edits and runs bash runs the same check before it reports.
+
+**The design lens (#51).** The first successful edit to a UI file in a session carries a checklist of under 300 tokens on its result: every state, accessibility, wording, timing, the project's own tokens, and look at the page with `show`. It rides the result, like a nested AGENTS.md, so the cached prefix never moves, and "already sent" is a scan of history for its marker, so a resumed session doesn't repeat it. A UI file is one by extension, or for Rust, Swift and Kotlin by what it imports; `[design] ui_files` adds or removes patterns, and test files never count. The design system is found by looking (`gertie-tools/src/design_system.rs`): a Tailwind config, a stylesheet that defines custom properties, a theme module that holds colors, shadcn's folder, a component library in the manifest. The lens names it or says none was found, and the repo map gives it one line inside its budget.
+
+**The critique (#172).** With `[design] critique = "after-ui-turns"`, a turn that edited UI is reviewed by the `design` agent before it ends, once the project check has passed; a turn whose check never passes isn't critiqued. The critic gets what to look at from the harness: up to three changed pages, the dev server, or the window. P1 findings go back as "fix these", for one round, and the turn is not critiqued a second time; P2 and P3 are said to the user and acted on only if they ask. The call runs without a card because the user's own config asked for it, and the overlay can't turn it on, since it spends money. When it can't work (no browser, no design agent, a model with `vision = false`) it says so once and does nothing. The critic's tokens join the session's total. `gertie eval design` measures the lens and the critique on one page over async data.
 
 **The repo map (#41).** Models spend rounds finding code: list a directory, read the wrong
 file, grep, read again; weak models wander longest. On a session's first turn the harness
@@ -724,6 +730,7 @@ matching name replaces the built-in, and may pin its own `model` or `endpoint`):
 | `review` | read-only | critique gate on `implement` output |
 | `research` | web_fetch + web_search + read-only | web/docs research |
 | `librarian` | search_history + read-only | mines past sessions for context |
+| `design` | read-only + show + screenshot | critiques a screen or compares concepts for one; looks, never edits (#52) |
 
 Two from the original list did not ship as built-ins, deliberately: `document` wants
 doc-path-scoped *writes*, which the allowlist mechanism cannot enforce (a prompt alone is

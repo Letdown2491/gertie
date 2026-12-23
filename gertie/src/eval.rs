@@ -667,6 +667,13 @@ pub(crate) fn config_for(
             }
         }
     }
+    if let Some((lens, critique)) = overrides.design {
+        let critique = if critique { "after-ui-turns" } else { "off" };
+        let mut section = toml::map::Map::new();
+        section.insert("lens".into(), toml::Value::Boolean(lens));
+        section.insert("critique".into(), toml::Value::String(critique.into()));
+        table.insert("design".into(), toml::Value::Table(section));
+    }
     if let Some(enabled) = overrides.repo_map {
         let section = table
             .entry("repo_map")
@@ -702,6 +709,8 @@ pub struct Overrides {
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
     pub compact_at_tokens: Option<u64>,
+    /// `[design]` replaced: (the lens, the critique) (#51, #172).
+    pub design: Option<(bool, bool)>,
 }
 
 impl Overrides {

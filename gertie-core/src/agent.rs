@@ -153,6 +153,17 @@ pub fn contract_for(name: &str) -> Option<&'static str> {
              line `unverified: ...` naming claims no primary source confirmed (or \
              `unverified: nothing`). SUMMARY answers the brief in one line."
         }
+        "design" => {
+            "Your report depends on the mode. Critique: EVIDENCE lists findings, most severe \
+             first, each on one line as `P1 path:line | where on screen, or not seen | state | \
+             problem | the specific fix` (P1 blocks a task or hides a required action, P2 slows \
+             or confuses, P3 is polish), or `no findings`; then one line `looked at: ...` naming \
+             each picture and its width, or `looked at: code only` and why. SUMMARY is the \
+             biggest risk in one sentence. Explore: EVIDENCE has one `criteria:` line, then 2 \
+             or 3 `concept:` lines (how it behaves, and how it fares on its own terms), then \
+             `decision:` the choice and what it gives up, then one `rejected:` line per other \
+             concept, with what it tested and what would bring it back. SUMMARY names the choice."
+        }
         "librarian" => {
             "Your report: EVIDENCE lists hits, each with its memory entry id or session title \
              and date, and whether the code still agrees (`agrees`, `disagrees` or \
@@ -225,6 +236,31 @@ pub fn contract_gaps(name: &str, report: &str) -> Vec<&'static str> {
         "research" => {
             need(has("http://") || has("https://"), "a finding with its URL");
             need(has("unverified:"), "an `unverified:` line");
+        }
+        // Two modes, told apart by what an exploration can't do without.
+        "design" if has("concept:") || has("criteria:") => {
+            need(has("criteria:"), "a `criteria:` line");
+            need(
+                lines()
+                    .filter(|line| line.to_lowercase().contains("concept:"))
+                    .count()
+                    >= 2,
+                "at least two `concept:` lines",
+            );
+            need(has("decision:"), "a `decision:` line");
+            need(has("rejected:"), "a `rejected:` line");
+        }
+        "design" => {
+            let findings = crate::design::findings(report);
+            need(
+                has("no findings") || !findings.is_empty(),
+                "findings as `P1|P2|P3 path:line | ...`, or `no findings`",
+            );
+            need(
+                findings.iter().all(|(_, line)| cites_path_line(line)),
+                "a path:line on every finding",
+            );
+            need(has("looked at:"), "a `looked at:` line");
         }
         "librarian" => need(has("unknown:"), "an `unknown:` line"),
         _ => {}
@@ -345,6 +381,38 @@ pub fn uncontracted_agent_types() -> Vec<AgentType> {
                             what is good, too, briefly."
                 .into(),
             tools: Some(READ.iter().copied().map(String::from).collect()),
+        },
+        AgentType {
+            name: "design".into(),
+            description: "Use to judge or explore UI: critique a screen (usability, missing \
+                          states, accessibility) or compare interaction concepts before \
+                          building one. Say which in the brief. Read-only; looks at pages and \
+                          screenshots."
+                .into(),
+            system_prompt: "You are a design agent. You answer for the person using the \
+                            interface. You never edit code: you judge, and you propose. The \
+                            brief says which mode you work in; with neither named, critique.\n\n\
+                            Critique: look before you read. `show` renders a workspace page at \
+                            desktop and phone width, `screenshot` a dev server or a window. Then \
+                            read the code for what the pictures leave out. Check that a person \
+                            can tell where they are, what just happened, what to do next and how \
+                            to undo it; that idle, loading, empty, error, success and disabled \
+                            all exist, with long and missing content; that contrast, focus, \
+                            keyboard paths, reduced motion and touch targets hold; that words \
+                            are plain and a system error owns the failure; and that it uses the \
+                            project's own tokens and components. Report what you saw, never what \
+                            you assume a screen looks like.\n\n\
+                            Explore: fix the decision criteria first, from the brief and the \
+                            code. Then give 2 or 3 concepts that differ in how they behave, not \
+                            in styling, test each on its own terms, and decide."
+                .into(),
+            tools: Some(
+                READ.iter()
+                    .copied()
+                    .chain(["show", "screenshot"])
+                    .map(String::from)
+                    .collect(),
+            ),
         },
         AgentType {
             name: "debug".into(),
@@ -495,12 +563,20 @@ pub struct AgentTool {
     /// own edit calls), and the worker holds the context to fix a
     /// failure.
     verify: Option<String>,
+    /// The design lens (#51), for a worker that edits UI.
+    design: crate::DesignSettings,
 }
 
 #[derive(serde::Deserialize)]
 struct DispatchArgs {
     /// Path to the brief file, workspace-relative.
+    #[serde(default)]
     brief_path: String,
+    /// The brief itself, in place of a file: how the harness asks for a
+    /// critique (#172). Not in the schema, since a leader's brief is
+    /// worth a file it can read back.
+    #[serde(default)]
+    brief: Option<String>,
     /// Optional extra guidance beyond the brief itself.
     guidance: Option<String>,
 }
@@ -542,7 +618,18 @@ impl AgentTool {
             scout: None,
             memory: None,
             verify: None,
+            design: crate::DesignSettings::default(),
         }
+    }
+
+    /// Gives a worker that edits UI the lens. Never the critique: that
+    /// is the leader's turn ending, and a worker can't call an agent.
+    pub fn with_design(mut self, design: crate::DesignSettings) -> Self {
+        self.design = crate::DesignSettings {
+            critique: crate::Critique::Off,
+            ..design
+        };
+        self
     }
 
     /// Gives the worker recall on touch over `memory` (None = off).
@@ -696,7 +783,13 @@ impl AgentTool {
         Box::pin(async move {
             let args: DispatchArgs = serde_json::from_str(arguments)
                 .map_err(|error| format!("bad dispatch arguments: {error}"))?;
-            let brief = self.read_brief(&args.brief_path)?;
+            let brief = match args.brief {
+                Some(brief) => brief,
+                None if args.brief_path.is_empty() => {
+                    return Err("bad dispatch arguments: brief_path is missing".into());
+                }
+                None => self.read_brief(&args.brief_path)?,
+            };
             let guidance = args.guidance.unwrap_or_default();
 
             // The run persists as a child session of the dispatching
@@ -706,7 +799,7 @@ impl AgentTool {
                 let brief_name = std::path::Path::new(&args.brief_path)
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .unwrap_or(&args.brief_path);
+                    .unwrap_or("critique");
                 let title = format!("⟡ {} · {}", self.worker_label(), brief_name);
                 match store.create_worker_run(self.scope.get(), &title) {
                     Ok(session) => {
@@ -757,6 +850,7 @@ impl AgentTool {
                 // A worker that edits runs the check itself: the
                 // leader's turn never counts a worker's edits.
                 verify: self.verify.clone(),
+                design: self.design.clone(),
                 // A worker may run on another endpoint; it gets the
                 // full coaching until its own profile says otherwise.
                 tool_guidance: crate::tool::ToolGuidance::Standard,
@@ -861,6 +955,22 @@ impl AgentTool {
                     // ask is not reported here: it surfaces as the
                     // ask card, and the leader's line says "A worker
                     // needs you".
+                    LoopEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                    } => {
+                        if let Some(id) = &call_id {
+                            progress.add_usage(
+                                id,
+                                crate::tool::WorkerUsage {
+                                    input: input_tokens,
+                                    output: output_tokens,
+                                    cached: cached_input_tokens,
+                                },
+                            );
+                        }
+                    }
                     LoopEvent::ToolCallStarted { call } => {
                         if let Some(id) = &call_id {
                             progress.set(
@@ -1005,6 +1115,12 @@ mod tests {
         let report = result.expect("worker report");
         assert!(report.contains("STATUS: done"));
         assert!(report.contains("SUMMARY: fine"));
+
+        // The harness's own critique (#172) brings its brief inline.
+        let inline = crate::testing::block_on(tool.run(r#"{"brief": "Look at it."}"#));
+        assert!(inline.unwrap().contains("STATUS: done"));
+        let neither = crate::testing::block_on(tool.run("{}"));
+        assert!(neither.unwrap_err().contains("brief_path is missing"));
         assert!(
             !report.contains("scout"),
             "a leader-model worker's report is as written"
@@ -1796,6 +1912,16 @@ mod tests {
                 "EVIDENCE: places means digits https://docs.python.org/3/x\nunverified: nothing",
             ),
             ("librarian", "EVIDENCE: none\nunknown: the discount rules"),
+            (
+                "design",
+                "EVIDENCE:\nP1 cart.html:12 | phone, below the fold | error | silent | say it\n\
+                 looked at: cart.html at 1280 and 390",
+            ),
+            (
+                "design",
+                "criteria: glanceable\nconcept: a tray\nconcept: inline\n\
+                 decision: inline, gives up room\nrejected: the tray, tested reach",
+            ),
         ];
         for (name, report) in kept {
             assert_eq!(
@@ -1810,6 +1936,17 @@ mod tests {
                 "found it at https://x.y:443 somewhere\nnot found: nothing"
             ),
             vec!["a finding as path:line"]
+        );
+        assert_eq!(
+            contract_gaps("design", "P2 the button is small\nlooked at: code only"),
+            vec!["a path:line on every finding"]
+        );
+        assert_eq!(
+            contract_gaps(
+                "design",
+                "criteria: speed\nconcept: a tray\ndecision: the tray"
+            ),
+            vec!["at least two `concept:` lines", "a `rejected:` line"]
         );
         // A custom type has no contract to keep.
         assert!(contract_gaps("council", "anything").is_empty());

@@ -103,6 +103,19 @@ pub enum LoopEvent {
     Checked {
         passed: bool,
     },
+    /// The design critique before a UI turn ended (#172). P1 findings
+    /// went back to the model for one more round; the rest is for the
+    /// user. The critic's spend rides here: its requests are a
+    /// worker's, so no `Usage` reported them.
+    Critiqued {
+        outcome: crate::CritiqueOutcome,
+    },
+    /// A critique was asked for in the config but can't run here, and
+    /// why. Comes at the end of every turn that edited UI; a receiver
+    /// says it once.
+    CritiqueUnavailable {
+        reason: String,
+    },
     /// A verified procedure (#47): the turn edited `files`, then the
     /// project check `check` passed, as did the model's own verifying
     /// commands (`commands`) run after its last edit. Observed, never
@@ -328,6 +341,9 @@ pub struct TurnSpec {
     /// permission mode, when the model ends a turn that edited files.
     /// None = no check.
     pub verify: Option<String>,
+    /// The design lens (#51) and the critique before a UI turn ends
+    /// (#172). The default is neither.
+    pub design: crate::DesignSettings,
     /// How much the tool definitions coach this model (#42).
     pub tool_guidance: crate::tool::ToolGuidance,
     /// The workspace state at turn start (#55): called once when the
@@ -353,6 +369,7 @@ pub struct LiveState {
     pub max_tool_rounds: Option<usize>,
     pub grace_rounds: Option<usize>,
     pub verify: Option<String>,
+    pub design: crate::DesignSettings,
     pub tool_guidance: crate::tool::ToolGuidance,
     pub memory: Option<Arc<crate::MemoryStore>>,
 }
@@ -462,6 +479,7 @@ impl TurnSpec {
             grace_rounds: None,
             worker_progress: crate::tool::WorkerProgress::default(),
             verify: None,
+            design: crate::DesignSettings::default(),
             tool_guidance: crate::tool::ToolGuidance::Standard,
             workspace_state: None,
         }
@@ -623,6 +641,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         grace_rounds,
         worker_progress,
         mut verify,
+        mut design,
         mut tool_guidance,
         workspace_state,
     } = spec;
@@ -721,6 +740,14 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         let mut verifying: Vec<String> = Vec::new();
         let mut checks_run = 0usize;
         let mut checking: Option<String> = None;
+        // The last check failed and nothing has passed since: a turn
+        // that ends broken gets no critique.
+        let mut check_failed = false;
+        // The critique (#172): the UI files the turn edited, and the
+        // critic's call once it is asked for, at most once a turn.
+        let mut edited_ui: Vec<String> = Vec::new();
+        let mut critiquing: Option<String> = None;
+        let mut critique_outcome: Option<crate::CritiqueOutcome> = None;
 
         // The resumed round (#58) rejoins its assistant message: a
         // reloaded history holds only the calls that got answers.
@@ -729,12 +756,15 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         let mut pruned_sizes = crate::sent::PrunedSizes::new();
         let resumed_ids: std::collections::HashSet<String> =
             resume_calls.iter().map(|call| call.id.clone()).collect();
-        let mut resumed = None;
+        // A round whose calls are chosen and already in history: they run
+        // without asking the model. A resumed round, or the critique
+        // that follows a passing check.
+        let mut ready_calls = None;
         if !resume_calls.is_empty() {
             let mut guard = history.lock().await;
             attach_resumed_calls(&mut guard, &resume_calls);
             drop(guard);
-            resumed = Some(resume_calls);
+            ready_calls = Some(resume_calls);
         }
 
         let mut round = 0;
@@ -754,6 +784,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                 max_tool_rounds = now.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
                 grace_rounds = now.grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
                 verify = now.verify;
+                design = now.design;
                 memory = now.memory;
             }
             if let Some(mode) = &mode_live {
@@ -766,7 +797,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             // A resumed round (#58): its calls were chosen before the
             // app closed and are already in history, so the model is
             // not asked again; they run, then the turn goes on.
-            let calls: Vec<ToolCall> = match resumed.take() {
+            let calls: Vec<ToolCall> = match ready_calls.take() {
                 Some(calls) => calls,
                 None => {
                     // Compaction check happens at round start, before the
@@ -1119,6 +1150,25 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         edited = false;
                     }
 
+                    // Nothing to check, or no check: the critique rides
+                    // the final message instead.
+                    if calls.is_empty()
+                        && critiquing.is_none()
+                        && !check_failed
+                        && round < max_tool_rounds
+                        && let Some(call) =
+                            critique_call(
+                                &design,
+                                &tools,
+                                workspace_root.as_deref(),
+                                &edited_ui,
+                                &mut seen_ids,
+                            )
+                    {
+                        critiquing = Some(call.id.clone());
+                        calls.push(call);
+                    }
+
                     if calls.is_empty() {
                         history
                             .lock()
@@ -1140,6 +1190,9 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                                 yield LoopEvent::Steered { text };
                             }
                             continue;
+                        }
+                        if let Some(reason) = critique_unavailable(&design, &edited_ui) {
+                            yield LoopEvent::CritiqueUnavailable { reason };
                         }
                         yield LoopEvent::Done;
                         return;
@@ -1193,6 +1246,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
 
             for at in 0..calls.len() {
                 let call = calls[at].clone();
+                let call_started = std::time::Instant::now();
                 // The mode as it is now: a change from the chip applies
                 // to the next call.
                 if let Some(mode) = &mode_live {
@@ -1327,14 +1381,19 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             // whatever the mode: it was waiting on a
                             // person when the app closed, and reopening
                             // a chat is no yes.
-                            let pre_approved = !resumed_ids.contains(&call.id)
-                                && mode_allows(
-                                    permission_mode,
-                                    tool.as_ref(),
-                                    &call,
-                                    workspace_root.as_deref(),
-                                    sandbox_bash,
-                                );
+                            // The critic (#172) runs unasked: the user's own
+                            // config asked for it after every UI turn, and
+                            // whatever it wants to do past reading still asks
+                            // on its own.
+                            let pre_approved = critiquing.as_deref() == Some(call.id.as_str())
+                                || (!resumed_ids.contains(&call.id)
+                                    && mode_allows(
+                                        permission_mode,
+                                        tool.as_ref(),
+                                        &call,
+                                        workspace_root.as_deref(),
+                                        sandbox_bash,
+                                    ));
                             let decision = match (&permission_broker, pre_approved) {
                                 // The mode settled it before any ask.
                                 // The run still surfaces as a started
@@ -1535,6 +1594,24 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     }
                     // Commands before the last edit verified older code.
                     verifying.clear();
+                    // A UI file: the lens rides the first one's result
+                    // (#51), and the turn owes a critique (#172).
+                    if design.watches()
+                        && let Some(root) = workspace_root.as_deref()
+                        && let Some(target) = checkpoint_path(&call.arguments, Some(root))
+                        && let Ok(canonical) = root.canonicalize()
+                        && let Ok(relative) = target.strip_prefix(&canonical)
+                    {
+                        let relative = relative.to_string_lossy().replace('\\', "/");
+                        if design.is_ui(&canonical, &relative) {
+                            if !edited_ui.contains(&relative) {
+                                edited_ui.push(relative);
+                            }
+                            if let Some(lens) = design.lens_for(&history).await {
+                                result.push_str(&lens);
+                            }
+                        }
+                    }
                 }
                 if call.name == "bash"
                     && checking.as_deref() != Some(call.id.as_str())
@@ -1548,6 +1625,15 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     let verdict = check_verdict(&result);
                     result = decorate_check(&result, verdict, checks_run >= VERIFY_RUNS);
                     check_outcome = Some(verdict);
+                    check_failed = verdict == CheckVerdict::Failed;
+                } else if critiquing.as_deref() == Some(call.id.as_str()) {
+                    let (text, outcome) = crate::design::settle_critique(
+                        &result,
+                        worker_progress.usage(&call.id),
+                        call_started.elapsed().as_secs(),
+                    );
+                    result = text;
+                    critique_outcome = Some(outcome);
                 } else if let Some(note) = failures.record(&call, &result) {
                     // Gertie's own check has its own cap; the model's
                     // calls get the note in band, on the result.
@@ -1591,6 +1677,7 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             // A passing check ends the turn as the model meant to; a
             // declined one too (the human said not now). Only a failure
             // goes back to the model. A steer still buys a round.
+            let mut may_end = false;
             if let Some(verdict) = check_outcome.take() {
                 checking = None;
                 if verdict == CheckVerdict::Passed
@@ -1604,7 +1691,15 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                     };
                 }
                 yield LoopEvent::Checked { passed: verdict == CheckVerdict::Passed };
-                if verdict != CheckVerdict::Failed {
+                may_end = verdict != CheckVerdict::Failed;
+            }
+            // The critique's own verdict: P1 findings buy the builder a
+            // round, anything less is the user's to weigh.
+            if let Some(outcome) = critique_outcome.take() {
+                may_end = outcome.blocking == 0;
+                yield LoopEvent::Critiqued { outcome };
+            }
+            if may_end {
                     let mut steered = Vec::new();
                     if let Some(steer) = steer.as_mut() {
                         while let Ok(text) = steer.try_recv() {
@@ -1612,6 +1707,35 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         }
                     }
                     if steered.is_empty() {
+                        // The check is settled: the critique is next, as a
+                        // round of its own. The model has already said its
+                        // piece, so it isn't asked.
+                        // Read before the condition: a guard taken inside
+                        // it would still be held at the push below.
+                        let mut seen_ids = call_ids(&history.lock().await);
+                        if critiquing.is_none()
+                            && round < max_tool_rounds
+                            && let Some(call) = critique_call(
+                                &design,
+                                &tools,
+                                workspace_root.as_deref(),
+                                &edited_ui,
+                                &mut seen_ids,
+                            )
+                        {
+                            critiquing = Some(call.id.clone());
+                            let calls = vec![call];
+                            history.lock().await.push(WireMessage::assistant_with_tool_calls(
+                                None,
+                                calls.clone(),
+                            ));
+                            yield LoopEvent::ToolsCalled { calls: calls.clone() };
+                            ready_calls = Some(calls);
+                            continue;
+                        }
+                        if let Some(reason) = critique_unavailable(&design, &edited_ui) {
+                            yield LoopEvent::CritiqueUnavailable { reason };
+                        }
                         yield LoopEvent::Done;
                         return;
                     }
@@ -1620,7 +1744,6 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                         yield LoopEvent::Steered { text };
                     }
                     continue;
-                }
             }
 
             if round >= max_tool_rounds {
@@ -1670,6 +1793,37 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
             }
         }
     })
+}
+
+/// The critic's call for the UI a turn edited (#172), None when the
+/// critique is off, there is no critic, or nothing to look at.
+fn critique_call(
+    design: &crate::DesignSettings,
+    tools: &ToolRegistry,
+    root: Option<&std::path::Path>,
+    edited_ui: &[String],
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> Option<ToolCall> {
+    let crate::Critique::AfterUiTurns(look) = &design.critique else {
+        return None;
+    };
+    if !tools.contains_key(crate::design::CRITIC) {
+        return None;
+    }
+    let brief = crate::design::critique_brief(root?, edited_ui, look)?;
+    Some(ToolCall {
+        id: unique_call_id("gertie-critique".into(), seen_ids),
+        name: crate::design::CRITIC.into(),
+        arguments: serde_json::json!({ "brief": brief }).to_string(),
+    })
+}
+
+/// Why the critique this turn owed can't run, when it can't.
+fn critique_unavailable(design: &crate::DesignSettings, edited_ui: &[String]) -> Option<String> {
+    match &design.critique {
+        crate::Critique::Unavailable(reason) if !edited_ui.is_empty() => Some(reason.clone()),
+        _ => None,
+    }
 }
 
 /// A bash call's command when it reads as verification (#47): a test,
@@ -2937,6 +3091,7 @@ mod tests {
             max_tool_rounds: None,
             grace_rounds: None,
             verify: None,
+            design: crate::DesignSettings::default(),
             tool_guidance: Default::default(),
             memory: None,
         };
@@ -5196,6 +5351,294 @@ mod tests {
         let seen = provider.seen.lock().unwrap().clone();
         let commands = bash.commands.lock().unwrap().clone();
         (events, seen, commands)
+    }
+
+    /// A `design` agent stand-in: answers from a script, keeps the
+    /// briefs it was given, and spends 100 tokens in and 10 out a run.
+    struct ScriptedCritic {
+        reports: std::sync::Mutex<Vec<&'static str>>,
+        briefs: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Tool for ScriptedCritic {
+        fn name(&self) -> &'static str {
+            "agent_design"
+        }
+        fn description(&self) -> String {
+            "scripted critic".into()
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn mutates(&self) -> bool {
+            true
+        }
+        fn run<'a>(
+            &'a self,
+            _arguments: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            unreachable!("the loop dispatches with the call")
+        }
+        fn run_with_call<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            progress: &'a crate::WorkerProgress,
+            _turn_token: Option<crate::TurnToken>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            let value: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+            let brief = value["brief"].as_str().unwrap().to_string();
+            self.briefs.lock().unwrap().push(brief);
+            progress.add_usage(
+                &call.id,
+                crate::WorkerUsage {
+                    input: 100,
+                    output: 10,
+                    cached: 0,
+                },
+            );
+            let report = self.reports.lock().unwrap().remove(0);
+            Box::pin(async move { Ok(report.to_string()) })
+        }
+    }
+
+    fn edit_of(id: &str, path: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCall {
+                id: id.into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({ "path": path }).to_string(),
+            },
+            Event::Done,
+        ]
+    }
+
+    struct DesignTurn {
+        events: Vec<LoopEvent>,
+        seen: Vec<crate::Request>,
+        briefs: Vec<String>,
+        history: Vec<WireMessage>,
+        checks: usize,
+    }
+
+    /// Runs a scripted turn in a workspace holding `page.html` and
+    /// `lib.rs`, with a critic that answers `reports`.
+    fn design_turn(
+        scripts: Vec<Vec<Event>>,
+        critique: crate::Critique,
+        reports: &[&'static str],
+        check: Option<&[&'static str]>,
+    ) -> DesignTurn {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("page.html"), "<p>hi</p>").unwrap();
+        std::fs::write(tmp.path().join("lib.rs"), "fn a() {}\n").unwrap();
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(scripts),
+        });
+        let edit: Arc<dyn Tool> = Arc::new(StubTool::new("edit_file", true, "edited"));
+        let bash = ScriptedBash::new(check.unwrap_or_default());
+        let critic = Arc::new(ScriptedCritic {
+            reports: std::sync::Mutex::new(reports.to_vec()),
+            briefs: std::sync::Mutex::new(Vec::new()),
+        });
+        let tools = registry(&[
+            edit,
+            bash.clone() as Arc<dyn Tool>,
+            critic.clone() as Arc<dyn Tool>,
+        ]);
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let (mut spec, broker) = turn(provider.clone(), tools, history.clone(), "restyle it");
+        spec.workspace_root = Some(tmp.path().to_path_buf());
+        spec.verify = check.map(|_| "cargo check".to_string());
+        spec.design = crate::DesignSettings {
+            lens: Some(Arc::new(|| Some("tokens: theme.css".into()))),
+            ui_files: Vec::new(),
+            critique,
+        };
+        let events = drain(run_turn(spec), &broker, |call| {
+            assert_ne!(call.name, "agent_design", "the critique never asks");
+            PermissionDecision::Approve
+        });
+        let seen = provider.seen.lock().unwrap().clone();
+        let briefs = critic.briefs.lock().unwrap().clone();
+        let checks = bash.commands.lock().unwrap().len();
+        let history = history.blocking_lock().clone();
+        DesignTurn {
+            events,
+            seen,
+            briefs,
+            history,
+            checks,
+        }
+    }
+
+    fn critiques(events: &[LoopEvent]) -> Vec<crate::CritiqueOutcome> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                LoopEvent::Critiqued { outcome } => Some(outcome.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn after_ui_turns() -> crate::Critique {
+        crate::Critique::AfterUiTurns(crate::LookAt::default())
+    }
+
+    /// Every call in history has exactly one result, right behind it:
+    /// what both wires refuse a request without.
+    fn assert_paired(history: &[WireMessage]) {
+        let calls: Vec<&str> = history
+            .iter()
+            .flat_map(|message| &message.tool_calls)
+            .map(|call| call.id.as_str())
+            .collect();
+        let results: Vec<&str> = history
+            .iter()
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(calls, results);
+        assert_eq!(calls.len(), call_ids(history).len(), "an id repeats");
+    }
+
+    /// #51: the first UI edit brings the lens, once; other files never.
+    #[test]
+    fn the_lens_rides_the_first_ui_edit_only() {
+        let run = design_turn(
+            vec![
+                edit_of("e1", "lib.rs"),
+                edit_of("e2", "page.html"),
+                edit_of("e3", "page.html"),
+                say("done"),
+            ],
+            crate::Critique::Off,
+            &[],
+            None,
+        );
+        let lenses: Vec<bool> = run
+            .history
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .map(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .unwrap()
+                    .contains("[design lens]")
+            })
+            .collect();
+        assert_eq!(lenses, [false, true, false]);
+        assert!(last_tool_text(&run.seen[2]).contains("theme.css"));
+        assert!(run.briefs.is_empty(), "the critique is off");
+    }
+
+    /// #172: a P1 goes back to the builder for one more round, the rest
+    /// is reported, and the turn is not critiqued twice.
+    #[test]
+    fn a_blocking_finding_buys_one_round_and_no_second_critique() {
+        let run = design_turn(
+            vec![
+                edit_of("e1", "page.html"),
+                say("done"),
+                edit_of("e2", "page.html"),
+                say("added the error state"),
+            ],
+            after_ui_turns(),
+            &[
+                "P1 page.html:1 | desktop | error | nothing shows | say so\nP3 page.html:1 | - | idle | terse | -",
+            ],
+            None,
+        );
+        assert_eq!(run.briefs.len(), 1);
+        assert!(run.briefs[0].contains("page.html"));
+        let outcomes = critiques(&run.events);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].blocking, 1);
+        assert_eq!(outcomes[0].reported.len(), 1);
+        assert_eq!(outcomes[0].usage.input, 100);
+        assert_eq!(run.seen.len(), 4);
+        assert!(last_tool_text(&run.seen[2]).contains("Fix the P1 findings now"));
+        assert!(matches!(run.events.last(), Some(LoopEvent::Done)));
+        assert_paired(&run.history);
+    }
+
+    /// Nothing blocking ends the turn with no further request.
+    #[test]
+    fn a_critique_with_nothing_blocking_ends_the_turn() {
+        let run = design_turn(
+            vec![edit_of("e1", "page.html"), say("done")],
+            after_ui_turns(),
+            &["no findings"],
+            None,
+        );
+        assert_eq!(run.seen.len(), 2);
+        assert_eq!(critiques(&run.events).len(), 1);
+        assert!(matches!(run.events.last(), Some(LoopEvent::Done)));
+    }
+
+    /// The check goes first, and what the critique changes is checked
+    /// again; a turn whose check never passes is not critiqued.
+    #[test]
+    fn the_critique_follows_a_passing_check() {
+        let run = design_turn(
+            vec![
+                edit_of("e1", "page.html"),
+                say("done"),
+                edit_of("e2", "page.html"),
+                say("fixed"),
+            ],
+            after_ui_turns(),
+            &["P1 page.html:1 | desktop | error | nothing shows | say so"],
+            Some(&["ok", "ok"]),
+        );
+        assert_eq!(run.checks, 2);
+        assert_eq!(run.briefs.len(), 1);
+        assert_eq!(run.seen.len(), 4, "the critique costs the model no request");
+        assert_eq!(checked(&run.events), [true, true]);
+        assert!(matches!(run.events.last(), Some(LoopEvent::Done)));
+        assert_paired(&run.history);
+
+        let broken = design_turn(
+            vec![edit_of("e1", "page.html"), say("done"), say("can't fix it")],
+            after_ui_turns(),
+            &[],
+            Some(&["exit 1:\nbroken"]),
+        );
+        assert!(broken.briefs.is_empty());
+        assert!(matches!(broken.events.last(), Some(LoopEvent::Done)));
+    }
+
+    /// Off, on a turn with no UI in it, or with nothing to look at,
+    /// nothing extra runs.
+    #[test]
+    fn no_ui_or_no_option_means_no_critique() {
+        for (path, critique) in [
+            ("lib.rs", after_ui_turns()),
+            ("page.html", crate::Critique::Off),
+            ("gone.css", after_ui_turns()),
+        ] {
+            let run = design_turn(vec![edit_of("e1", path), say("done")], critique, &[], None);
+            assert!(run.briefs.is_empty(), "{path}");
+            assert_eq!(run.seen.len(), 2, "{path}");
+        }
+    }
+
+    /// A critique that can't run says why, at the end of a UI turn.
+    #[test]
+    fn an_unavailable_critique_says_why() {
+        let reasons = |path: &str| {
+            let critique = crate::Critique::Unavailable("no eyes".into());
+            design_turn(vec![edit_of("e1", path), say("done")], critique, &[], None)
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(event, LoopEvent::CritiqueUnavailable { reason } if reason == "no eyes")
+                })
+                .count()
+        };
+        assert_eq!(reasons("page.html"), 1);
+        assert_eq!(reasons("lib.rs"), 0);
     }
 
     fn checked(events: &[LoopEvent]) -> Vec<bool> {

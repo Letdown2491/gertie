@@ -43,6 +43,11 @@ USAGE:
                                      asked, in plain text, and short, with
                                      stand-in tools that post nothing (live
                                      calls); --endpoint NAME as above
+    gertie eval design               score each model on building a page that
+                                     covers its states: without the design
+                                     lens, with it, and with the critique,
+                                     with tokens and time (live calls);
+                                     --endpoint NAME as above
     gertie eval handoff              run one long task three ways per model:
                                      as is, with early compaction, and handed
                                      to a fresh session with a brief (live
@@ -122,6 +127,12 @@ pub enum Command {
     /// `gertie eval nostr` (#108): posting only when asked, and posting
     /// well, per model.
     EvalNostr {
+        config: Option<PathBuf>,
+        endpoints: Vec<String>,
+    },
+    /// `gertie eval design` (#51, #172): a page over async data with the
+    /// design lens, without it, and with the critique, per model.
+    EvalDesign {
         config: Option<PathBuf>,
         endpoints: Vec<String>,
     },
@@ -273,6 +284,16 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
                 }
                 Ok(Command::EvalNostr { config, endpoints })
             }
+            [suite] if suite == "design" => {
+                if !settings.is_empty() {
+                    return Err(UsageError(
+                        "eval design varies the lens and the critique itself; --set belongs to \
+                         eval memory"
+                            .into(),
+                    ));
+                }
+                Ok(Command::EvalDesign { config, endpoints })
+            }
             [suite] if suite == "handoff" => {
                 if !settings.is_empty() {
                     return Err(UsageError(
@@ -285,12 +306,13 @@ pub fn parse(arguments: &[String]) -> Result<Command, UsageError> {
             }
             [] => Err(UsageError(
                 "eval needs a suite: `gertie eval memory`, `gertie eval nav`, `gertie eval \
-                 state`, `gertie eval agents`, `gertie eval nostr` or `gertie eval handoff`"
+                 state`, `gertie eval agents`, `gertie eval nostr`, `gertie eval design` or \
+                 `gertie eval handoff`"
                     .into(),
             )),
             [other, ..] => Err(UsageError(format!(
                 "unknown eval suite: {other} (the suites are `memory`, `nav`, `state`, \
-                 `agents`, `nostr` and `handoff`)"
+                 `agents`, `nostr`, `design` and `handoff`)"
             ))),
         };
     }
@@ -551,6 +573,14 @@ mod tests {
             }
         );
         assert!(parse_arguments(&["eval", "handoff", "--set", "repo_map=false"]).is_err());
+        assert_eq!(
+            parse_arguments(&["eval", "design", "--endpoint", "a"]).unwrap(),
+            Command::EvalDesign {
+                config: None,
+                endpoints: vec!["a".into()],
+            }
+        );
+        assert!(parse_arguments(&["eval", "design", "--set", "repo_map=false"]).is_err());
         assert_eq!(
             parse_arguments(&["eval", "memory", "--baselines"]).unwrap(),
             Command::Eval {

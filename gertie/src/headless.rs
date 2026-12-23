@@ -218,6 +218,7 @@ pub(crate) fn drive_turn(
         grace_rounds: boot.grace_rounds(),
         worker_progress: gertie_core::WorkerProgress::default(),
         verify: boot.verify_command(),
+        design: boot.design().settings,
         tool_guidance: boot.tool_guidance(),
         workspace_state: boot.workspace_state().then(|| {
             let root = boot.workspace_root.clone();
@@ -404,6 +405,20 @@ pub(crate) fn pump(
                         if passed { "passed" } else { "failed" }
                     );
                 }
+                LoopEvent::Critiqued { outcome } => {
+                    // The critic's requests are a worker's; its spend is
+                    // this turn's all the same.
+                    let spent = outcome.usage;
+                    let _ = store.add_usage(session, spent.input, spent.output, spent.cached);
+                    eprintln!(
+                        "· design critique, {} tokens in / {} out, {}s",
+                        spent.input, spent.output, outcome.seconds
+                    );
+                    if let Some(notice) = outcome.notice() {
+                        eprintln!("{notice}");
+                    }
+                }
+                LoopEvent::CritiqueUnavailable { reason } => eprintln!("· {reason}"),
                 LoopEvent::Sent { .. } => {}
                 // A one-shot run has no review card to offer it on.
                 LoopEvent::Procedure { .. } => {}

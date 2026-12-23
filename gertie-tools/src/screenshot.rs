@@ -322,7 +322,7 @@ fn file_url_path(path: &Path) -> String {
 /// 127.x address, or ::1. The authority is cut at the first `/`, `?`
 /// or `#` and any userinfo dropped, so `http://localhost@evil.example`
 /// is evil.example.
-fn is_loopback(url: &str) -> bool {
+pub fn is_loopback(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
@@ -426,7 +426,7 @@ fn capture_url(url: &str, folder: Option<&Path>, args: &ShotArgs, base: &Path) -
     // workspace: its screenshot goes to the model.
     if let Some(folder) = folder {
         browser.gate = folder.canonicalize().ok();
-        browser.web = true;
+        browser.web = Web::Open;
     }
     let tiles = browser.render(url, width, height, scheme, args)?;
     browser.close();
@@ -506,12 +506,47 @@ const MOCKUP_VIEWS: [(&str, Viewport); 2] = [
     ),
 ];
 
+/// What a mockup may fetch besides the workspace's own files (#175).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// Nothing: the default.
+    #[default]
+    Offline,
+    /// http and https. Mockups render with no approval card, so a
+    /// private address stays out unless web_fetch may reach them too
+    /// (`security.allow_private_fetch`): otherwise a page is a way to
+    /// photograph the user's router.
+    Online { allow_private: bool },
+}
+
+/// How an online render's file name ends, so a reopened conversation
+/// can still say which it was.
+const ONLINE_SUFFIX: &str = "-online";
+
+/// Whether `path` is a saved mockup that rendered online.
+pub fn rendered_online(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.starts_with("mockup-") && stem.ends_with(ONLINE_SUFFIX))
+}
+
+/// Whether there is a browser to render pages with.
+pub fn can_render_pages() -> bool {
+    browser().is_some()
+}
+
 /// Renders a workspace HTML file the way the chat shows a mockup: at
-/// desktop and phone width, with the network blocked (it draws from
-/// its own files and fetches nothing). The PNGs are saved under the
-/// cache dir as `mockup-{key}-{view}.png`, so [`mockup_renders`] finds
-/// them again when the conversation reopens.
-pub fn render_mockup(root: &Path, page: &Path, key: &str) -> Result<Vec<PathBuf>, String> {
+/// desktop and phone width, drawing from the workspace's files and,
+/// when `reach` allows, the web. The PNGs are saved under the cache dir
+/// as `mockup-{key}-{view}.png` (`-online` before the extension for
+/// one that could use the web), so [`mockup_renders`] finds them again
+/// when the conversation reopens.
+pub fn render_mockup(
+    root: &Path,
+    page: &Path,
+    key: &str,
+    reach: Reach,
+) -> Result<Vec<PathBuf>, String> {
     let (url, folder) = page_url(root, &page.to_string_lossy())?;
     let mut command = browser().ok_or(
         "no Chromium-family browser found to render the mockup. Install chromium (or Chrome, \
@@ -525,10 +560,20 @@ pub fn render_mockup(root: &Path, page: &Path, key: &str) -> Result<Vec<PathBuf>
     let dir = shots_dir()?;
     let mut browser = Browser::start(&command)?;
     browser.gate = root.canonicalize().ok();
+    let suffix = match reach {
+        Reach::Offline => "",
+        Reach::Online { allow_private } => {
+            browser.web = Web::Checked {
+                allow_private,
+                hosts: Default::default(),
+            };
+            ONLINE_SUFFIX
+        }
+    };
     let mut saved = Vec::new();
     for (view, viewport) in MOCKUP_VIEWS {
         let png = browser.render_whole(&url, viewport, viewport.height * 2)?;
-        let path = dir.join(format!("mockup-{key}-{view}.png"));
+        let path = dir.join(format!("mockup-{key}-{view}{suffix}.png"));
         std::fs::write(&path, png)
             .map_err(|error| format!("can't save {} ({error})", path.display()))?;
         saved.push(path);
@@ -544,9 +589,52 @@ pub fn mockup_renders(key: &str) -> Vec<PathBuf> {
     };
     MOCKUP_VIEWS
         .iter()
-        .map(|(view, _)| dir.join(format!("mockup-{key}-{view}.png")))
-        .filter(|path| path.is_file())
+        .filter_map(|(view, _)| {
+            [ONLINE_SUFFIX, ""]
+                .iter()
+                .map(|suffix| dir.join(format!("mockup-{key}-{view}{suffix}.png")))
+                .find(|path| path.is_file())
+        })
         .collect()
+}
+
+/// What the gate does with a request for the web.
+enum Web {
+    Closed,
+    /// A workspace page's screenshot: the call was approved, or the
+    /// mode covers it.
+    Open,
+    /// An online mockup: public addresses, unless private ones are
+    /// allowed. Each host's answer is kept for the render.
+    Checked {
+        allow_private: bool,
+        hosts: std::collections::HashMap<String, bool>,
+    },
+}
+
+impl Web {
+    fn allows(&mut self, url: &str) -> bool {
+        match self {
+            Self::Closed => false,
+            Self::Open => true,
+            Self::Checked {
+                allow_private,
+                hosts,
+            } => {
+                let Ok(url) = reqwest::Url::parse(url) else {
+                    return false;
+                };
+                if !matches!(url.scheme(), "http" | "https") {
+                    // Inline content (`data:`, `blob:`): nothing leaves.
+                    return matches!(url.scheme(), "data" | "blob" | "about");
+                }
+                let host = url.host_str().unwrap_or_default().to_string();
+                *hosts.entry(host).or_insert_with(|| {
+                    crate::web::WebFetch::check_target(&url, *allow_private).is_ok()
+                })
+            }
+        }
+    }
 }
 
 /// What a render produced: one PNG, or the tiles of a full page.
@@ -572,9 +660,8 @@ struct Browser {
     /// An offline page's workspace: every request the page makes is
     /// paused, and only files under this folder go on (none, unset).
     gate: Option<PathBuf>,
-    /// Whether the gate lets web requests through (a workspace page's
-    /// screenshot may use the web; a mockup may not).
-    web: bool,
+    /// What the gate does with web requests.
+    web: Web,
 }
 
 impl Browser {
@@ -686,7 +773,7 @@ impl Browser {
             watchdog: Some(stop),
             profile,
             gate: None,
-            web: false,
+            web: Web::Closed,
         })
     }
 
@@ -705,7 +792,10 @@ impl Browser {
                     .gate
                     .as_deref()
                     .is_some_and(|folder| file_under(url, folder)),
-                None => self.web,
+                None => {
+                    let url = url.to_string();
+                    self.web.allows(&url)
+                }
             };
             let (method, extra) = if allowed {
                 ("Fetch.continueRequest", serde_json::json!({}))
@@ -909,14 +999,14 @@ impl Browser {
 
     /// Opens `url` in a new page sized to `viewport`, waits for it to
     /// load and its fonts to settle, and returns the page's session.
-    /// `offline` blocks every network request: a mockup renders from
-    /// its own files, fetching nothing.
+    /// A `mockup` also has blocked what the gate can't see (sockets),
+    /// and, unless it renders online, the web outright.
     fn open_page(
         &mut self,
         url: &str,
         viewport: Viewport,
         scheme: Option<&str>,
-        offline: bool,
+        mockup: bool,
     ) -> Result<String, String> {
         let target = self.call(
             "Target.createTarget",
@@ -949,14 +1039,15 @@ impl Browser {
                 Some(session),
             )?;
         }
-        if offline {
-            self.web = false;
+        if mockup {
+            let mut blocked = vec!["ws://*", "wss://*", "ftp://*"];
+            if matches!(self.web, Web::Closed) {
+                blocked.extend(["http://*", "https://*"]);
+            }
             self.call("Network.enable", serde_json::json!({}), Some(session))?;
             self.call(
                 "Network.setBlockedURLs",
-                serde_json::json!({
-                    "urls": ["http://*", "https://*", "ws://*", "wss://*", "ftp://*"],
-                }),
+                serde_json::json!({ "urls": blocked }),
                 Some(session),
             )?;
         }
@@ -1368,7 +1459,7 @@ mod tests {
         .unwrap();
         let root = workspace.path().canonicalize().unwrap();
         let key = format!("test-{}", std::process::id());
-        let renders = render_mockup(&root, &root.join("mock.html"), &key).unwrap();
+        let renders = render_mockup(&root, &root.join("mock.html"), &key, Reach::Offline).unwrap();
         assert_eq!(renders, mockup_renders(&key));
         let sizes: Vec<(u32, u32)> = renders
             .iter()
@@ -1385,6 +1476,105 @@ mod tests {
         for render in renders {
             let _ = std::fs::remove_file(render);
         }
+    }
+
+    /// Live (#175): online, a page's web script runs and its styles
+    /// land at both widths; a private address and a file outside the
+    /// workspace stay out. Needs a Chromium and the web.
+    #[test]
+    #[ignore]
+    fn live_mockup_renders_a_cdn_page_online() {
+        let home = std::env::var("HOME").unwrap();
+        let workspace = tempfile::tempdir_in(&home).unwrap();
+        let outside = tempfile::tempdir_in(&home).unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 255]))
+            .save(outside.path().join("private.png"))
+            .unwrap();
+        // A server on this machine that must never hear from the page.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            workspace.path().join("mock.html"),
+            format!(
+                "<script src=\"https://cdn.tailwindcss.com\"></script>\
+                 <body class=\"m-0 bg-black\"><img src=\"file://{}\" \
+                 style=\"width:100vw;height:200px;display:block\">\
+                 <img src=\"http://127.0.0.1:{port}/x.png\">",
+                outside
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .join("private.png")
+                    .display()
+            ),
+        )
+        .unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let render = |reach: Reach, name: &str| {
+            let key = format!("test-{name}-{}", std::process::id());
+            let renders = render_mockup(&root, &root.join("mock.html"), &key, reach).unwrap();
+            assert_eq!(renders, mockup_renders(&key));
+            let online = renders.iter().all(|path| rendered_online(path));
+            let pixels: Vec<([u8; 3], [u8; 3])> = renders
+                .iter()
+                .map(|path| {
+                    let picture = image::open(path).unwrap().to_rgb8();
+                    let _ = std::fs::remove_file(path);
+                    let (width, height) = picture.dimensions();
+                    (
+                        picture.get_pixel(width / 2, 100).0,
+                        picture.get_pixel(width / 2, height - 20).0,
+                    )
+                })
+                .collect();
+            (online, pixels)
+        };
+        let (online, pixels) = render(
+            Reach::Online {
+                allow_private: false,
+            },
+            "online",
+        );
+        assert!(online);
+        for (image, page) in pixels {
+            assert_eq!(page, [0, 0, 0], "Tailwind's script styled the page");
+            assert_ne!(image, [0, 0, 255], "a file outside the workspace drew");
+        }
+        assert!(listener.accept().is_err(), "the page reached this machine");
+        let (online, pixels) = render(Reach::Offline, "offline");
+        assert!(!online);
+        assert!(pixels.iter().all(|(_, page)| *page == [255, 255, 255]));
+    }
+
+    #[test]
+    fn an_online_mockup_reaches_the_web_and_not_this_network() {
+        let gate = |allow_private| Web::Checked {
+            allow_private,
+            hosts: Default::default(),
+        };
+        // Addresses, not names: the test needs no resolver.
+        assert!(gate(false).allows("https://1.1.1.1/app.js"));
+        assert!(gate(false).allows("data:text/css,a{}"));
+        for private in [
+            "http://127.0.0.1:8080/",
+            "http://localhost/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/",
+            "ws://1.1.1.1/",
+            "chrome://settings",
+            "not a url",
+        ] {
+            assert!(!gate(false).allows(private), "{private}");
+        }
+        assert!(gate(true).allows("http://127.0.0.1:8080/"));
+        assert!(!Web::Closed.allows("https://1.1.1.1/"));
+        assert!(rendered_online(Path::new(
+            "/c/mockup-s1-m2-desktop-online.png"
+        )));
+        assert!(!rendered_online(Path::new("/c/mockup-s1-m2-desktop.png")));
+        assert!(!rendered_online(Path::new("/w/we-are-online.png")));
     }
 
     /// Live: a mockup draws only from its own folder. A page that
@@ -1447,7 +1637,7 @@ mod tests {
         .unwrap();
         let root = workspace.path().canonicalize().unwrap();
         let key = format!("test-outside-{}", std::process::id());
-        let renders = render_mockup(&root, &root.join("mock.html"), &key).unwrap();
+        let renders = render_mockup(&root, &root.join("mock.html"), &key, Reach::Offline).unwrap();
         let desktop = image::open(&renders[0]).unwrap().to_rgb8();
         let own = desktop.get_pixel(640, 200).0;
         let pixel = desktop.get_pixel(640, 600).0;

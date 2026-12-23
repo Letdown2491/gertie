@@ -136,6 +136,38 @@ api_key_env = "MY_API_KEY"
 # [verify.commands]                   # per workspace; "" = off there
 # "/home/me/src/app" = "./scripts/build.sh check"
 
+# Help with UI work. The first edit to a UI file in a session brings the
+# model a short checklist: the states a screen needs, accessibility,
+# wording, timing, and where the project keeps its design system.
+#
+# The critique goes further: when a turn that edited UI ends, the design
+# agent looks at the page and reviews it. What blocks a user (P1) goes
+# back to be fixed, one round at most; the rest is listed for you. It
+# costs a worker's run on each such turn, so it is off by default, and
+# it needs a model that reads images. To use another model for it, add an
+# [[agents]] entry named design with its own endpoint.
+# A repo's .gertie/config.toml may set ui_files and a dev_url on this
+# machine under its own [design]; it can't turn the critique on.
+# [design]
+# lens = false                        # no checklist
+# ui_files = ["*.templ", "!emails/*"] # add to what counts as UI, or take away
+# critique = "after-ui-turns"         # default "off"
+# [design.workspaces."/home/me/src/app"]
+# critique = "after-ui-turns"         # this project only
+# dev_url = "http://localhost:5173"   # where the running app is
+# window = "My App"                   # or a native app's window, by title
+
+# Mockups (HTML pages shown in the chat) render offline. Turn this on
+# for pages styled from a CDN, such as Tailwind's script or web fonts:
+# any public address then loads, so a page can send what it holds
+# anywhere. This computer and your network stay out of reach unless
+# allow_private_fetch is on, and so do files outside the workspace. Your
+# config only: a repo may set network = false, never true.
+# [mockups]
+# network = true                      # every workspace
+# [mockups.workspaces]                # or one at a time
+# "/home/me/src/site" = true
+
 # Web search: web_search explains itself until a backend is configured.
 # [search]
 # backend = "brave"          # or "searxng"
@@ -155,8 +187,8 @@ api_key_env = "MY_API_KEY"
 # Dispatch is by brief file: the leader writes a self-contained brief
 # and passes its workspace path.
 #
-# Eight types ship built in (explore, plan, implement, test, debug,
-# review, research, librarian) and need no config. An entry below with
+# Nine types ship built in (explore, plan, implement, test, debug,
+# review, research, librarian, design) and need no config. An entry below with
 # the same name replaces the built-in; extra names are added on top.
 #
 # [[agents]]

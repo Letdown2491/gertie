@@ -126,6 +126,7 @@ impl WebFetch {
     /// a public name over a private address is the same request
     /// wearing a disguise. The gate re-opens nothing on redirect:
     /// every hop dials through the same checked resolver.
+    /// The mockup gate (#175) asks it the same question.
     pub(crate) fn check_target(url: &reqwest::Url, allow_private: bool) -> Result<(), String> {
         if allow_private {
             return Ok(());
