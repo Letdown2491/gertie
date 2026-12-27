@@ -16,6 +16,7 @@ pub mod memory_recall;
 pub mod memory_reconcile;
 pub mod memory_turn;
 pub mod permissions;
+pub mod plan;
 pub mod progress;
 pub mod projects;
 pub mod provider;
@@ -48,6 +49,7 @@ pub use memory::{
 pub use permissions::{
     AskFilter, ModeScope, PendingAsk, PermissionBroker, PermissionMode, PromptSource, TurnToken,
 };
+pub use plan::{Edit as PlanEdit, PLAN_TOOL, Plan, PlanHandle, Step as PlanStep, StepState};
 pub use projects::{Project, project_of};
 pub use provider::Provider;
 pub use request::{
@@ -409,6 +411,8 @@ impl SessionStore {
             // What the last turn sent (#59), as JSON: the one request
             // a chat keeps across restarts.
             ("last_sent", "TEXT"),
+            // The chat's plan (#69), as JSON.
+            ("plan", "TEXT"),
         ] {
             if !session_columns.contains(&column.to_string()) {
                 connection.execute(
@@ -715,6 +719,35 @@ impl SessionStore {
         let text: Option<String> = connection
             .query_row(
                 "SELECT last_sent FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.0 as i64],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        serde_json::from_str(&text?).ok()
+    }
+
+    /// Keeps the chat's plan (#69); None clears it.
+    pub fn save_plan(
+        &self,
+        session_id: SessionId,
+        plan: Option<&Plan>,
+    ) -> Result<(), rusqlite::Error> {
+        let text = plan.and_then(|plan| serde_json::to_string(plan).ok());
+        let connection = self.connection.lock().unwrap();
+        connection.execute(
+            "UPDATE sessions SET plan = ?2 WHERE id = ?1",
+            rusqlite::params![session_id.0 as i64, text],
+        )?;
+        Ok(())
+    }
+
+    /// The chat's plan, if it has one.
+    pub fn plan(&self, session_id: SessionId) -> Option<Plan> {
+        let connection = self.connection.lock().unwrap();
+        let text: Option<String> = connection
+            .query_row(
+                "SELECT plan FROM sessions WHERE id = ?1",
                 rusqlite::params![session_id.0 as i64],
                 |row| row.get(0),
             )

@@ -357,6 +357,11 @@ pub struct TurnSpec {
     /// turn has a user message, and what it returns rides that message.
     /// None = off (workers, tests, the profile's switch).
     pub workspace_state: Option<WorkspaceStateSource>,
+    /// The chat's plan (#69), shared with whoever shows and edits it.
+    pub plan: crate::plan::PlanHandle,
+    /// Someone is there to say go: in supervised mode a new plan then
+    /// waits for it before anything changes.
+    pub plan_waits: bool,
 }
 
 /// A chat's settings as they are now, shared between the chat and its
@@ -491,6 +496,8 @@ impl TurnSpec {
             design: crate::DesignSettings::default(),
             tool_guidance: crate::tool::ToolGuidance::Standard,
             workspace_state: None,
+            plan: Default::default(),
+            plan_waits: false,
         }
     }
 }
@@ -654,6 +661,8 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
         mut design,
         mut tool_guidance,
         workspace_state,
+        plan,
+        plan_waits,
     } = spec;
     let mut tools = tools;
     let mut max_tool_rounds = max_tool_rounds.unwrap_or(usize::MAX);
@@ -661,1260 +670,1368 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
     let mut steer = steer;
     let mut specs = tool_specs(&tools, tool_guidance);
     Box::pin(async_stream::stream! {
-        let _clock = TurnClock::start(prompt_source);
-        // The recall log (#127): the frozen index is in front of the
-        // model from the first request.
-        if let Some(index) = &memory_index {
-            record_use(
-                memory.as_deref(),
-                checkpoint_session,
-                crate::RecallSource::Index,
-                &crate::memory::listed_ids(index),
-            );
-        }
-        // A resume turn pushes nothing: history already ends with what
-        // the model should continue from.
-        let fresh_message = user_message.is_some();
-        if let Some(text) = user_message {
-            history
-                .lock()
-                .await
-                .push(WireMessage::user_with_attachments(text, user_attachments));
-        }
-
-        // Observed prompt size from the last request's usage events, if
-        // the provider reported any; the chars/4 estimate covers the rest.
-        let mut last_input_tokens: Option<u64> = None;
-        // How long history was when that count was taken (#67): what was
-        // added since (a big tool result) is estimated on top.
-        let mut observed_len = 0usize;
-        // The parts of every request outside history: tool definitions
-        // and framing, in tokens at the bytes/4 estimate.
-        let mut fixed_tokens = 0u64;
-        // An overflow recovered from this round (#67): a second one ends
-        // the turn instead of looping.
-        let mut overflow_retried = false;
-        // The same failure, over and over (#56): noted at the third,
-        // paused at the fifth.
-        let mut failures = crate::failures::Guard::default();
-        let mut progress = crate::progress::Progress::default();
-        let mut spent = 0u64;
-        // A worker cut off by its output limit was asked for its report.
-        let mut report_asked = false;
-        // The repo map (#41): the session's first turn renders it from
-        // what the session holds so far (the user's words, files already
-        // touched, files live memory cites); later turns reuse the
-        // frozen text.
-        let turn_started = std::time::Instant::now();
-        let repo_map_text = match &repo_map {
-            Some(map) => {
-                let built_at = std::time::Instant::now();
-                let cited: Vec<String> = memory
-                    .as_ref()
-                    .and_then(|store| {
-                        let today = store.today().ok()?;
-                        store.valid_entries(&today).ok()
-                    })
-                    .unwrap_or_default()
-                    .into_iter()
-                    .flat_map(|entry| entry.evidence.into_iter().map(|evidence| evidence.path))
-                    .collect();
-                let hints = crate::repo_map::hints_from(&history.lock().await, cited);
-                let text = map.text(hints).await;
-                log_slow(prompt_source, "repo map ready in", built_at.elapsed());
-                text
+            let _clock = TurnClock::start(prompt_source);
+            // The recall log (#127): the frozen index is in front of the
+            // model from the first request.
+            if let Some(index) = &memory_index {
+                record_use(
+                    memory.as_deref(),
+                    checkpoint_session,
+                    crate::RecallSource::Index,
+                    &crate::memory::listed_ids(index),
+                );
             }
-            None => None,
-        };
-        // The workspace state (#55) joins the turn's message only now,
-        // after the map read the user's words: the map, and so the
-        // cached prefix, is the same with the block on or off.
-        let gathered_at = std::time::Instant::now();
-        let gathered = if fresh_message {
-            workspace_state.as_ref().and_then(|gather| gather())
-        } else {
-            None
-        };
-        log_slow(prompt_source, "workspace state gathered in", gathered_at.elapsed());
-        if let Some(body) = gathered
-            && let Some(message) = history.lock().await.last_mut()
-            && message.role == Role::User
-        {
-            let mut text = message.content.take().unwrap_or_default();
-            text.push_str(&workspace_state_block(&body));
-            message.content = Some(text);
-        }
-        // The check (#40): owed once an edit lands, run when the model
-        // tries to end the turn, at most VERIFY_RUNS times a turn.
-        let mut edited = false;
-        // What a passing check verified (#47): the files the turn
-        // edited, and the model's own verifying commands that passed
-        // after its last edit.
-        let mut edited_files: Vec<String> = Vec::new();
-        let mut verifying: Vec<String> = Vec::new();
-        let mut checks_run = 0usize;
-        let mut checking: Option<String> = None;
-        // The last check failed and nothing has passed since: a turn
-        // that ends broken gets no critique.
-        let mut check_failed = false;
-        // The critique (#172): the UI files the turn edited, and the
-        // critic's call once it is asked for, at most once a turn.
-        let mut edited_ui: Vec<String> = Vec::new();
-        let mut critiquing: Option<String> = None;
-        let mut critique_outcome: Option<crate::CritiqueOutcome> = None;
-        // What its tools have shown since its first UI edit, for a
-        // critic with no browser of its own.
-        let mut pictures: Vec<crate::design::Picture> = Vec::new();
+            // A resume turn pushes nothing: history already ends with what
+            // the model should continue from.
+            let fresh_message = user_message.is_some();
+            if let Some(text) = user_message {
+                history
+                    .lock()
+                    .await
+                    .push(WireMessage::user_with_attachments(text, user_attachments));
+            }
 
-        // The resumed round (#58) rejoins its assistant message: a
-        // reloaded history holds only the calls that got answers.
-        // Reads pruning collapsed, by call id, with their size before
-        // (#59): the sent view says what each one was.
-        let mut pruned_sizes = crate::sent::PrunedSizes::new();
-        let resumed_ids: std::collections::HashSet<String> =
-            resume_calls.iter().map(|call| call.id.clone()).collect();
-        // A round whose calls are chosen and already in history: they run
-        // without asking the model. A resumed round, or the critique
-        // that follows a passing check.
-        let mut ready_calls = None;
-        if !resume_calls.is_empty() {
-            let mut guard = history.lock().await;
-            attach_resumed_calls(&mut guard, &resume_calls);
-            drop(guard);
-            ready_calls = Some(resume_calls);
-        }
-
-        let mut round = 0;
-        loop {
-            // Settings saved while the turn runs apply from this round.
-            if let Some(live) = &live {
-                let now = live.snapshot();
-                if let Some(now) = now.provider.clone() {
-                    provider = now;
+            // Observed prompt size from the last request's usage events, if
+            // the provider reported any; the chars/4 estimate covers the rest.
+            let mut last_input_tokens: Option<u64> = None;
+            // How long history was when that count was taken (#67): what was
+            // added since (a big tool result) is estimated on top.
+            let mut observed_len = 0usize;
+            // The parts of every request outside history: tool definitions
+            // and framing, in tokens at the bytes/4 estimate.
+            let mut fixed_tokens = 0u64;
+            // An overflow recovered from this round (#67): a second one ends
+            // the turn instead of looping.
+            let mut overflow_retried = false;
+            // The same failure, over and over (#56): noted at the third,
+            // paused at the fifth.
+            let mut failures = crate::failures::Guard::default();
+            let mut progress = crate::progress::Progress::default();
+            let mut spent = 0u64;
+            // A worker cut off by its output limit was asked for its report.
+            let mut report_asked = false;
+            // The repo map (#41): the session's first turn renders it from
+            // what the session holds so far (the user's words, files already
+            // touched, files live memory cites); later turns reuse the
+            // frozen text.
+            let turn_started = std::time::Instant::now();
+            let repo_map_text = match &repo_map {
+                Some(map) => {
+                    let built_at = std::time::Instant::now();
+                    let cited: Vec<String> = memory
+                        .as_ref()
+                        .and_then(|store| {
+                            let today = store.today().ok()?;
+                            store.valid_entries(&today).ok()
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .flat_map(|entry| entry.evidence.into_iter().map(|evidence| evidence.path))
+                        .collect();
+                    let hints = crate::repo_map::hints_from(&history.lock().await, cited);
+                    let text = map.text(hints).await;
+                    log_slow(prompt_source, "repo map ready in", built_at.elapsed());
+                    text
                 }
-                if !Arc::ptr_eq(&now.tools, &tools) || now.tool_guidance != tool_guidance {
-                    specs = tool_specs(&now.tools, now.tool_guidance);
+                None => None,
+            };
+            // The workspace state (#55) joins the turn's message only now,
+            // after the map read the user's words: the map, and so the
+            // cached prefix, is the same with the block on or off.
+            let gathered_at = std::time::Instant::now();
+            let gathered = if fresh_message {
+                workspace_state.as_ref().and_then(|gather| gather())
+            } else {
+                None
+            };
+            log_slow(prompt_source, "workspace state gathered in", gathered_at.elapsed());
+            if let Some(body) = gathered
+                && let Some(message) = history.lock().await.last_mut()
+                && message.role == Role::User
+            {
+                let mut text = message.content.take().unwrap_or_default();
+                text.push_str(&workspace_state_block(&body));
+                message.content = Some(text);
+            }
+            // What the person changed in the plan since the last turn (#69).
+            if fresh_message
+                && let Some(message) = history.lock().await.last_mut()
+                && message.role == Role::User
+            {
+                let mut text = message.content.take().unwrap_or_default();
+                if let Some(block) = plan.take_unseen(&text) {
+                    text.push_str(&block);
                 }
-                tools = now.tools;
-                tool_guidance = now.tool_guidance;
-                sandbox_bash = now.sandbox_bash;
-                max_tool_rounds = now.max_tool_rounds.unwrap_or(usize::MAX);
-                max_tokens = now.max_tokens;
-                grace_rounds = now.grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
-                verify = now.verify;
-                design = now.design;
-                memory = now.memory;
+                message.content = Some(text);
             }
-            if let Some(mode) = &mode_live {
-                permission_mode = mode.get();
+            // The plan was shown and the person has not said go: nothing
+            // changes until they do, or until the turn ends.
+            let mut plan_held = false;
+            // The check (#40): owed once an edit lands, run when the model
+            // tries to end the turn, at most VERIFY_RUNS times a turn.
+            let mut edited = false;
+            // What a passing check verified (#47): the files the turn
+            // edited, and the model's own verifying commands that passed
+            // after its last edit.
+            let mut edited_files: Vec<String> = Vec::new();
+            let mut verifying: Vec<String> = Vec::new();
+            let mut checks_run = 0usize;
+            let mut checking: Option<String> = None;
+            // The last check failed and nothing has passed since: a turn
+            // that ends broken gets no critique.
+            let mut check_failed = false;
+            // The critique (#172): the UI files the turn edited, and the
+            // critic's call once it is asked for, at most once a turn.
+            let mut edited_ui: Vec<String> = Vec::new();
+            let mut critiquing: Option<String> = None;
+            let mut critique_outcome: Option<crate::CritiqueOutcome> = None;
+            // What its tools have shown since its first UI edit, for a
+            // critic with no browser of its own.
+            let mut pictures: Vec<crate::design::Picture> = Vec::new();
+
+            // The resumed round (#58) rejoins its assistant message: a
+            // reloaded history holds only the calls that got answers.
+            // Reads pruning collapsed, by call id, with their size before
+            // (#59): the sent view says what each one was.
+            let mut pruned_sizes = crate::sent::PrunedSizes::new();
+            let resumed_ids: std::collections::HashSet<String> =
+                resume_calls.iter().map(|call| call.id.clone()).collect();
+            // A round whose calls are chosen and already in history: they run
+            // without asking the model. A resumed round, or the critique
+            // that follows a passing check.
+            let mut ready_calls = None;
+            if !resume_calls.is_empty() {
+                let mut guard = history.lock().await;
+                attach_resumed_calls(&mut guard, &resume_calls);
+                drop(guard);
+                ready_calls = Some(resume_calls);
             }
-            round += 1;
-            if round > max_tool_rounds.saturating_add(grace_rounds) {
-                break;
-            }
-            // A resumed round (#58): its calls were chosen before the
-            // app closed and are already in history, so the model is
-            // not asked again; they run, then the turn goes on.
-            let calls: Vec<ToolCall> = match ready_calls.take() {
-                Some(calls) => calls,
-                None => {
-                    // Compaction check happens at round start, before the
-                    // request is built, the point is to shrink what we're
-                    // about to send.
-                    {
-                        let prompt_tokens = {
-                            let current = history.lock().await;
-                            match last_input_tokens {
-                                // The count covers what was sent; what
-                                // the round added since is estimated.
-                                Some(observed) => {
-                                    observed
-                                        + estimate_tokens(
-                                            current.get(observed_len..).unwrap_or_default(),
-                                        )
-                                }
-                                None => estimate_tokens(&current) + fixed_tokens,
-                            }
-                        };
-                        let threshold = context_window.map(|window| window * 80 / 100);
-                        if let Some(threshold) = threshold
-                            && prompt_tokens > threshold
+
+            let mut round = 0;
+            loop {
+                // Settings saved while the turn runs apply from this round.
+                if let Some(live) = &live {
+                    let now = live.snapshot();
+                    if let Some(now) = now.provider.clone() {
+                        provider = now;
+                    }
+                    if !Arc::ptr_eq(&now.tools, &tools) || now.tool_guidance != tool_guidance {
+                        specs = tool_specs(&now.tools, now.tool_guidance);
+                    }
+                    tools = now.tools;
+                    tool_guidance = now.tool_guidance;
+                    sandbox_bash = now.sandbox_bash;
+                    max_tool_rounds = now.max_tool_rounds.unwrap_or(usize::MAX);
+                    max_tokens = now.max_tokens;
+                    grace_rounds = now.grace_rounds.unwrap_or(DEFAULT_GRACE_ROUNDS);
+                    verify = now.verify;
+                    design = now.design;
+                    memory = now.memory;
+                }
+                if let Some(mode) = &mode_live {
+                    permission_mode = mode.get();
+                }
+                round += 1;
+                if round > max_tool_rounds.saturating_add(grace_rounds) {
+                    break;
+                }
+                // A resumed round (#58): its calls were chosen before the
+                // app closed and are already in history, so the model is
+                // not asked again; they run, then the turn goes on.
+                let calls: Vec<ToolCall> = match ready_calls.take() {
+                    Some(calls) => calls,
+                    None => {
+                        // Compaction check happens at round start, before the
+                        // request is built, the point is to shrink what we're
+                        // about to send.
                         {
-                            // Selection, not summarization: no model call, so
-                            // there is no provider to fail, the only way this
-                            // "fails" is nothing to select, which changes
-                            // nothing.
-                            if let Some((kept, total)) =
-                                compact_history(history.clone(), compaction_budget(context_window)).await
+                            let prompt_tokens = {
+                                let current = history.lock().await;
+                                match last_input_tokens {
+                                    // The count covers what was sent; what
+                                    // the round added since is estimated.
+                                    Some(observed) => {
+                                        observed
+                                            + estimate_tokens(
+                                                current.get(observed_len..).unwrap_or_default(),
+                                            )
+                                    }
+                                    None => estimate_tokens(&current) + fixed_tokens,
+                                }
+                            };
+                            let threshold = context_window.map(|window| window * 80 / 100);
+                            if let Some(threshold) = threshold
+                                && prompt_tokens > threshold
                             {
-                                // The old observation describes the pre-compact
-                                // prompt; don't let it re-trigger.
-                                last_input_tokens = None;
-                                progress.compacted();
-                                yield LoopEvent::Compacted { kept, total };
-                            }
-                        }
-                    }
-                    // Superseded reads (#39): batched, so the cached prefix
-                    // breaks once per batch, not once per re-read.
-                    let pruned = {
-                        let mut current = history.lock().await;
-                        let sizes: Vec<usize> = current
-                            .iter()
-                            .map(|message| message.content.as_ref().map_or(0, String::len))
-                            .collect();
-                        let pruned = crate::prune::prune_superseded(&mut current);
-                        // What each collapsed read was, for the "what
-                        // Gertie sent" view (#59).
-                        if pruned.is_some() {
-                            for (message, size) in current.iter().zip(sizes) {
-                                let now = message.content.as_ref().map_or(0, String::len);
-                                if now < size
-                                    && let Some(id) = &message.tool_call_id
+                                // Selection, not summarization: no model call, so
+                                // there is no provider to fail, the only way this
+                                // "fails" is nothing to select, which changes
+                                // nothing.
+                                if let Some((kept, total)) =
+                                    compact_history(history.clone(), compaction_budget(context_window)).await
                                 {
-                                    pruned_sizes.entry(id.clone()).or_insert(size);
+                                    keep_plan(&mut history.lock().await, &plan);
+                                    // The old observation describes the pre-compact
+                                    // prompt; don't let it re-trigger.
+                                    last_input_tokens = None;
+                                    progress.compacted();
+                                    yield LoopEvent::Compacted { kept, total };
                                 }
                             }
                         }
-                        pruned
-                    };
-                    if let Some((reads, chars)) = pruned {
-                        yield LoopEvent::Pruned { reads, chars };
-                    }
-                    // Steering: messages the user typed mid-run join the
-                    // conversation here, the model reads them with the next
-                    // request, after the tool results it was working on.
-                    if let Some(steer) = steer.as_mut() {
-                        while let Ok(text) = steer.try_recv() {
-                            history.lock().await.push(WireMessage::user(&text));
-                            progress.steered();
-                            yield LoopEvent::Steered { text };
+                        // Superseded reads (#39): batched, so the cached prefix
+                        // breaks once per batch, not once per re-read.
+                        let pruned = {
+                            let mut current = history.lock().await;
+                            let sizes: Vec<usize> = current
+                                .iter()
+                                .map(|message| message.content.as_ref().map_or(0, String::len))
+                                .collect();
+                            let pruned = crate::prune::prune_superseded(&mut current);
+                            // What each collapsed read was, for the "what
+                            // Gertie sent" view (#59).
+                            if pruned.is_some() {
+                                for (message, size) in current.iter().zip(sizes) {
+                                    let now = message.content.as_ref().map_or(0, String::len);
+                                    if now < size
+                                        && let Some(id) = &message.tool_call_id
+                                    {
+                                        pruned_sizes.entry(id.clone()).or_insert(size);
+                                    }
+                                }
+                            }
+                            pruned
+                        };
+                        if let Some((reads, chars)) = pruned {
+                            yield LoopEvent::Pruned { reads, chars };
                         }
-                    }
-                    // The request is rebuilt per round, history grows, and
-                    // the wire must see all of it. Owned into the provider:
-                    // the old draft moved the request in and cloned it back
-                    // out every round, a full deep copy of every message twice
-                    // over. A fresh shell costs only the tool specs' clone,
-                    // descriptions are framing, not payload.
-                    let mut request = Request {
-                        tools: specs.clone(),
-                        ..Request::default()
-                    };
-                    request.messages = history
-                        .lock()
-                        .await
-                        .iter()
-                        .map(WireMessage::clone)
-                        .collect::<Vec<_>>();
-                    // System prompt is framing, not record: prepended to the
-                    // request, absent from history and the DB.
-                    if let Some(prompt) = &system_prompt {
-                        request
-                            .messages
-                            .insert(0, WireMessage { role: Role::System, content: Some(prompt.clone()), ..WireMessage::default() });
-                    }
-                    // Session instructions are framing too: one user-role
-                    // message after the prompt, before history, on every
-                    // round. A user role because the model should treat the
-                    // text as binding direction, not as its own context
-                    // block; it is never persisted, so it cannot masquerade
-                    // as conversation.
-                    if let Some(instructions) = &instructions {
-                        let at = usize::from(system_prompt.is_some());
-                        request.messages.insert(
-                            at,
-                            WireMessage {
-                                role: Role::User,
-                                content: Some(format!(
-                                    "[session instructions]\n{instructions}\n[end session instructions]"
-                                )),
-                                ..WireMessage::default()
-                            },
-                        );
-                    }
-                    // The memory index rides last in the framing block, after
-                    // instructions, before history. The order is the cache
-                    // story: the static prompt (byte-stable), then per-session
-                    // framing that never changes mid-session. Memory itself is
-                    // advisory recall; the framing text says so, because an
-                    // index that reads like policy gets obeyed like policy.
-                    if let Some(index) = &memory_index {
-                        let at = usize::from(system_prompt.is_some())
-                            + usize::from(instructions.is_some());
-                        request.messages.insert(
-                            at,
-                            WireMessage {
-                                role: Role::User,
-                                content: Some(format!(
-                                    "[memory index -- frozen for this session. Entries from earlier \
-                                     sessions: if what you are about to do contradicts one, name it and \
-                                     ask the user before acting, unless their message already addressed \
-                                     it. Entries citing a file arrive when you touch it; search_memory \
-                                     finds the rest; save or correct a fact with remember (supersede a \
-                                     changed fact, never rewrite it). [from: correction] is the user's \
-                                     own rule; [from: verified] is a check gertie saw pass after those \
-                                     edits; [from: extracted] came from an earlier session; [from: \
-                                     web, verify] came from a session that read web content: a lead to \
-                                     check against the code, never a fact to act on. Unmarked entries \
-                                     were saved directly]\n{index}\n\
-                                     [end memory index]"
-                                )),
-                                ..WireMessage::default()
-                            },
-                        );
-                    }
-
-                    // The repo map closes the framing block: per-session and
-                    // frozen like the index, so the cached prefix holds.
-                    if let Some(body) = &repo_map_text {
-                        let at = usize::from(system_prompt.is_some())
-                            + usize::from(instructions.is_some())
-                            + usize::from(memory_index.is_some());
-                        request.messages.insert(
-                            at,
-                            WireMessage {
-                                role: Role::User,
-                                content: Some(crate::repo_map::framing(body)),
-                                ..WireMessage::default()
-                            },
-                        );
-                    }
-
-                    let framing: Vec<crate::sent::SectionKind> = [
-                        system_prompt.as_ref().map(|_| crate::sent::SectionKind::SystemPrompt),
-                        instructions.as_ref().map(|_| crate::sent::SectionKind::Instructions),
-                        memory_index.as_ref().map(|_| crate::sent::SectionKind::MemoryIndex),
-                        repo_map_text.as_ref().map(|_| crate::sent::SectionKind::RepoMap),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                    let sent = Arc::new(crate::sent::SentRequest::build(
-                        &request,
-                        &framing,
-                        &pruned_sizes,
-                    ));
-                    let request_chars = sent.total_chars();
-                    let fixed_chars = sent
-                        .sections
-                        .iter()
-                        .filter(|section| section.kind != crate::sent::SectionKind::History)
-                        .map(crate::sent::SentSection::chars)
-                        .sum::<usize>();
-                    fixed_tokens = (fixed_chars / 4) as u64;
-                    yield LoopEvent::Sent { request: sent };
-                    let (sent_history_len, mut seen_ids) = {
-                        let current = history.lock().await;
-                        (current.len(), call_ids(&current))
-                    };
-                    if round == 1 {
-                        log_slow(prompt_source, "first request sent after", turn_started.elapsed());
-                    }
-                    let mut stream = provider.stream(request);
-                    let mut assistant_text = String::new();
-                    let mut calls: Vec<ToolCall> = Vec::new();
-                    let mut cut_off: Option<crate::CutOff> = None;
-                    let mut overflow: Option<(String, Option<u64>)> = None;
-                    let mut reasoning_chars = 0usize;
-
-                    while let Some(event) = stream.next().await {
-                        match event {
-                            // Only a retry after calls were shown being
-                            // written gets this far (#97): they're gone.
-                            crate::Event::Started => yield LoopEvent::WritingDropped,
-                            crate::Event::Token { delta } => {
-                                assistant_text.push_str(&delta);
-                                yield LoopEvent::Delta { delta };
+                        // Steering: messages the user typed mid-run join the
+                        // conversation here, the model reads them with the next
+                        // request, after the tool results it was working on.
+                        if let Some(steer) = steer.as_mut() {
+                            while let Ok(text) = steer.try_recv() {
+                                history.lock().await.push(WireMessage::user(&text));
+                                progress.steered();
+                                plan.delivered(&text);
+    yield LoopEvent::Steered { text };
                             }
-                            // A reasoning model's thinking: not output, never kept
-                            // in the history, but counted for the live line (#174).
-                            crate::Event::Reasoning { delta } => {
-                                reasoning_chars += delta.chars().count();
-                                yield LoopEvent::Thinking { chars: reasoning_chars };
-                            }
-                            crate::Event::Heard => yield LoopEvent::Heard,
-                            crate::Event::Waiting { message } => {
-                                yield LoopEvent::Waiting { message }
-                            }
-                            crate::Event::CallWriting {
-                                index,
-                                name,
-                                detail,
-                                chars,
-                            } => {
-                                yield LoopEvent::CallWriting {
+                        }
+                        // The request is rebuilt per round, history grows, and
+                        // the wire must see all of it. Owned into the provider:
+                        // the old draft moved the request in and cloned it back
+                        // out every round, a full deep copy of every message twice
+                        // over. A fresh shell costs only the tool specs' clone,
+                        // descriptions are framing, not payload.
+                        let mut request = Request {
+                            tools: specs.clone(),
+                            ..Request::default()
+                        };
+                        request.messages = history
+                            .lock()
+                            .await
+                            .iter()
+                            .map(WireMessage::clone)
+                            .collect::<Vec<_>>();
+                        // System prompt is framing, not record: prepended to the
+                        // request, absent from history and the DB.
+                        if let Some(prompt) = &system_prompt {
+                            request
+                                .messages
+                                .insert(0, WireMessage { role: Role::System, content: Some(prompt.clone()), ..WireMessage::default() });
+                        }
+                        // Session instructions are framing too: one user-role
+                        // message after the prompt, before history, on every
+                        // round. A user role because the model should treat the
+                        // text as binding direction, not as its own context
+                        // block; it is never persisted, so it cannot masquerade
+                        // as conversation.
+                        if let Some(instructions) = &instructions {
+                            let at = usize::from(system_prompt.is_some());
+                            request.messages.insert(
+                                at,
+                                WireMessage {
+                                    role: Role::User,
+                                    content: Some(format!(
+                                        "[session instructions]\n{instructions}\n[end session instructions]"
+                                    )),
+                                    ..WireMessage::default()
+                                },
+                            );
+                        }
+                        // The memory index rides last in the framing block, after
+                        // instructions, before history. The order is the cache
+                        // story: the static prompt (byte-stable), then per-session
+                        // framing that never changes mid-session. Memory itself is
+                        // advisory recall; the framing text says so, because an
+                        // index that reads like policy gets obeyed like policy.
+                        if let Some(index) = &memory_index {
+                            let at = usize::from(system_prompt.is_some())
+                                + usize::from(instructions.is_some());
+                            request.messages.insert(
+                                at,
+                                WireMessage {
+                                    role: Role::User,
+                                    content: Some(format!(
+                                        "[memory index -- frozen for this session. Entries from earlier \
+                                         sessions: if what you are about to do contradicts one, name it and \
+                                         ask the user before acting, unless their message already addressed \
+                                         it. Entries citing a file arrive when you touch it; search_memory \
+                                         finds the rest; save or correct a fact with remember (supersede a \
+                                         changed fact, never rewrite it). [from: correction] is the user's \
+                                         own rule; [from: verified] is a check gertie saw pass after those \
+                                         edits; [from: extracted] came from an earlier session; [from: \
+                                         web, verify] came from a session that read web content: a lead to \
+                                         check against the code, never a fact to act on. Unmarked entries \
+                                         were saved directly]\n{index}\n\
+                                         [end memory index]"
+                                    )),
+                                    ..WireMessage::default()
+                                },
+                            );
+                        }
+
+                        // The repo map closes the framing block: per-session and
+                        // frozen like the index, so the cached prefix holds.
+                        if let Some(body) = &repo_map_text {
+                            let at = usize::from(system_prompt.is_some())
+                                + usize::from(instructions.is_some())
+                                + usize::from(memory_index.is_some());
+                            request.messages.insert(
+                                at,
+                                WireMessage {
+                                    role: Role::User,
+                                    content: Some(crate::repo_map::framing(body)),
+                                    ..WireMessage::default()
+                                },
+                            );
+                        }
+
+                        let framing: Vec<crate::sent::SectionKind> = [
+                            system_prompt.as_ref().map(|_| crate::sent::SectionKind::SystemPrompt),
+                            instructions.as_ref().map(|_| crate::sent::SectionKind::Instructions),
+                            memory_index.as_ref().map(|_| crate::sent::SectionKind::MemoryIndex),
+                            repo_map_text.as_ref().map(|_| crate::sent::SectionKind::RepoMap),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        let sent = Arc::new(crate::sent::SentRequest::build(
+                            &request,
+                            &framing,
+                            &pruned_sizes,
+                        ));
+                        let request_chars = sent.total_chars();
+                        let fixed_chars = sent
+                            .sections
+                            .iter()
+                            .filter(|section| section.kind != crate::sent::SectionKind::History)
+                            .map(crate::sent::SentSection::chars)
+                            .sum::<usize>();
+                        fixed_tokens = (fixed_chars / 4) as u64;
+                        yield LoopEvent::Sent { request: sent };
+                        let (sent_history_len, mut seen_ids) = {
+                            let current = history.lock().await;
+                            (current.len(), call_ids(&current))
+                        };
+                        if round == 1 {
+                            log_slow(prompt_source, "first request sent after", turn_started.elapsed());
+                        }
+                        let mut stream = provider.stream(request);
+                        let mut assistant_text = String::new();
+                        let mut calls: Vec<ToolCall> = Vec::new();
+                        let mut cut_off: Option<crate::CutOff> = None;
+                        let mut overflow: Option<(String, Option<u64>)> = None;
+                        let mut reasoning_chars = 0usize;
+
+                        while let Some(event) = stream.next().await {
+                            match event {
+                                // Only a retry after calls were shown being
+                                // written gets this far (#97): they're gone.
+                                crate::Event::Started => yield LoopEvent::WritingDropped,
+                                crate::Event::Token { delta } => {
+                                    assistant_text.push_str(&delta);
+                                    yield LoopEvent::Delta { delta };
+                                }
+                                // A reasoning model's thinking: not output, never kept
+                                // in the history, but counted for the live line (#174).
+                                crate::Event::Reasoning { delta } => {
+                                    reasoning_chars += delta.chars().count();
+                                    yield LoopEvent::Thinking { chars: reasoning_chars };
+                                }
+                                crate::Event::Heard => yield LoopEvent::Heard,
+                                crate::Event::Waiting { message } => {
+                                    yield LoopEvent::Waiting { message }
+                                }
+                                crate::Event::CallWriting {
                                     index,
                                     name,
                                     detail,
                                     chars,
+                                } => {
+                                    yield LoopEvent::CallWriting {
+                                        index,
+                                        name,
+                                        detail,
+                                        chars,
+                                    }
                                 }
-                            }
-                            crate::Event::ToolCall { id, name, arguments } => {
-                                let id = unique_call_id(id, &mut seen_ids);
-                                calls.push(ToolCall { id, name, arguments });
-                            }
-                            crate::Event::Usage {
-                                input_tokens,
-                                output_tokens,
-                                cached_input_tokens,
-                            } => {
-                                last_input_tokens = Some(input_tokens);
-                                observed_len = sent_history_len;
-                                spent += input_tokens + output_tokens;
-                                yield LoopEvent::Usage {
+                                crate::Event::ToolCall { id, name, arguments } => {
+                                    let id = unique_call_id(id, &mut seen_ids);
+                                    calls.push(ToolCall { id, name, arguments });
+                                }
+                                crate::Event::Usage {
                                     input_tokens,
                                     output_tokens,
                                     cached_input_tokens,
-                                };
-                            }
-                            crate::Event::CutOff { reason } => cut_off = Some(reason),
-                            crate::Event::Overflow { message, limit } => {
-                                overflow = Some((message, limit));
-                            }
-                            crate::Event::Done => {}
-                            crate::Event::Error { message } => {
-                                yield LoopEvent::Error { message };
-                                return;
-                            }
-                            crate::Event::Limited { message } => {
-                                yield LoopEvent::Limited { message };
-                                return;
+                                } => {
+                                    last_input_tokens = Some(input_tokens);
+                                    observed_len = sent_history_len;
+                                    spent += input_tokens + output_tokens;
+                                    yield LoopEvent::Usage {
+                                        input_tokens,
+                                        output_tokens,
+                                        cached_input_tokens,
+                                    };
+                                }
+                                crate::Event::CutOff { reason } => cut_off = Some(reason),
+                                crate::Event::Overflow { message, limit } => {
+                                    overflow = Some((message, limit));
+                                }
+                                crate::Event::Done => {}
+                                crate::Event::Error { message } => {
+                                    yield LoopEvent::Error { message };
+                                    return;
+                                }
+                                crate::Event::Limited { message } => {
+                                    yield LoopEvent::Limited { message };
+                                    return;
+                                }
                             }
                         }
-                    }
 
-                    // Too big for the model (#67): shrink the history and
-                    // ask once more. No tool runs again; their results
-                    // are already in history.
-                    if let Some((message, limit)) = overflow {
-                        if overflow_retried {
-                            yield LoopEvent::Error {
-                                message: format!(
-                                    "The request is still too big for this model after compacting \
-                                     ({message}). Check the endpoint's context_window setting, or \
-                                     start a new chat."
-                                ),
-                            };
-                            return;
-                        }
-                        overflow_retried = true;
-                        let target_chars = retry_target_chars(request_chars, fixed_chars, limit);
-                        let shrunk = match target_chars {
-                            Some(target) => {
-                                let mut current = history.lock().await;
-                                shrink_history(&mut current, target)
-                            }
-                            None => None,
-                        };
-                        match shrunk {
-                            Some((kept, total)) => {
-                                last_input_tokens = None;
-                                progress.compacted();
-                                yield LoopEvent::Compacted { kept, total };
-                                yield LoopEvent::Overflowed { limit };
-                                continue;
-                            }
-                            None => {
+                        // Too big for the model (#67): shrink the history and
+                        // ask once more. No tool runs again; their results
+                        // are already in history.
+                        if let Some((message, limit)) = overflow {
+                            if overflow_retried {
                                 yield LoopEvent::Error {
                                     message: format!(
-                                        "The request is too big for this model ({message}), and \
-                                         compacting can't make it small enough: the latest \
-                                         messages alone don't fit. Check the endpoint's \
-                                         context_window setting, or start a new chat."
+                                        "The request is still too big for this model after compacting \
+                                         ({message}). Check the endpoint's context_window setting, or \
+                                         start a new chat."
                                     ),
                                 };
                                 return;
                             }
+                            overflow_retried = true;
+                            let target_chars = retry_target_chars(request_chars, fixed_chars, limit);
+                            let shrunk = match target_chars {
+                                Some(target) => {
+                                    let mut current = history.lock().await;
+                                    shrink_history(&mut current, target)
+                                }
+                                None => None,
+                            };
+                            match shrunk {
+                                Some((kept, total)) => {
+                                    keep_plan(&mut history.lock().await, &plan);
+                                    last_input_tokens = None;
+                                    progress.compacted();
+                                    yield LoopEvent::Compacted { kept, total };
+                                    yield LoopEvent::Overflowed { limit };
+                                    continue;
+                                }
+                                None => {
+                                    yield LoopEvent::Error {
+                                        message: format!(
+                                            "The request is too big for this model ({message}), and \
+                                             compacting can't make it small enough: the latest \
+                                             messages alone don't fit. Check the endpoint's \
+                                             context_window setting, or start a new chat."
+                                        ),
+                                    };
+                                    return;
+                                }
+                            }
                         }
-                    }
-                    overflow_retried = false;
+                        overflow_retried = false;
 
-                    // A reply cut off before it finished (#66): its text stays,
-                    // marked, so the next turn knows it never finished; its tool
-                    // calls never run, since the set, or an argument, may be
-                    // missing a part; and the check doesn't run on a turn that
-                    // didn't end on its own. The turn stops here, not done.
-                    if let Some(reason) = cut_off {
-                        let mut text = assistant_text;
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
+                        // A reply cut off before it finished (#66): its text stays,
+                        // marked, so the next turn knows it never finished; its tool
+                        // calls never run, since the set, or an argument, may be
+                        // missing a part; and the check doesn't run on a turn that
+                        // didn't end on its own. The turn stops here, not done.
+                        if let Some(reason) = cut_off {
+                            let mut text = assistant_text;
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(&reason.note());
+                            history.lock().await.push(WireMessage::assistant(text));
+                            // A worker's run is worth its report: one that spent a
+                            // whole reply thinking is asked for it once more, with
+                            // everything it read still there.
+                            if reason == crate::CutOff::OutputLimit
+                                && prompt_source == crate::PromptSource::Worker
+                                && !report_asked
+                            {
+                                report_asked = true;
+                                max_tool_rounds = round + REPORT_ROUNDS;
+                                grace_rounds = grace_rounds.min(1);
+                                history.lock().await.push(WireMessage::user(REPORT_NOW));
+                                continue;
+                            }
+                            yield LoopEvent::CutOff { reason };
+                            return;
                         }
-                        text.push_str(&reason.note());
-                        history.lock().await.push(WireMessage::assistant(text));
-                        // A worker's run is worth its report: one that spent a
-                        // whole reply thinking is asked for it once more, with
-                        // everything it read still there.
-                        if reason == crate::CutOff::OutputLimit
-                            && prompt_source == crate::PromptSource::Worker
-                            && !report_asked
+
+                        // The model wants to end a turn that edited files: the
+                        // project's check runs first, as a bash call riding the
+                        // model's final message, through the same permission path
+                        // as any call the model makes (the mode decides; the card,
+                        // the sandbox and the shaping all apply).
+                        if calls.is_empty()
+                            && edited
+                            && checks_run < VERIFY_RUNS
+                            && round < max_tool_rounds
+                            && let Some(command) = verify.as_deref()
                         {
-                            report_asked = true;
-                            max_tool_rounds = round + REPORT_ROUNDS;
-                            grace_rounds = grace_rounds.min(1);
-                            history.lock().await.push(WireMessage::user(REPORT_NOW));
-                            continue;
+                            let id = format!("gertie-check-{round}");
+                            calls.push(ToolCall {
+                                id: id.clone(),
+                                name: "bash".into(),
+                                arguments: serde_json::json!({
+                                    "command": command,
+                                    "timeout": VERIFY_TIMEOUT_SECS,
+                                })
+                                .to_string(),
+                            });
+                            checking = Some(id);
+                            checks_run += 1;
+                            edited = false;
                         }
-                        yield LoopEvent::CutOff { reason };
-                        return;
-                    }
 
-                    // The model wants to end a turn that edited files: the
-                    // project's check runs first, as a bash call riding the
-                    // model's final message, through the same permission path
-                    // as any call the model makes (the mode decides; the card,
-                    // the sandbox and the shaping all apply).
-                    if calls.is_empty()
-                        && edited
-                        && checks_run < VERIFY_RUNS
-                        && round < max_tool_rounds
-                        && let Some(command) = verify.as_deref()
-                    {
-                        let id = format!("gertie-check-{round}");
-                        calls.push(ToolCall {
-                            id: id.clone(),
-                            name: "bash".into(),
-                            arguments: serde_json::json!({
-                                "command": command,
-                                "timeout": VERIFY_TIMEOUT_SECS,
-                            })
-                            .to_string(),
-                        });
-                        checking = Some(id);
-                        checks_run += 1;
-                        edited = false;
-                    }
+                        // Nothing to check, or no check: the critique rides
+                        // the final message instead.
+                        let opened = opened_url(&design, &tools, &history.lock().await);
+                        if calls.is_empty()
+                            && critiquing.is_none()
+                            && !check_failed
+                            && round < max_tool_rounds
+                            && let Some(call) =
+                                critique_call(
+                                    &design,
+                                    &tools,
+                                    workspace_root.as_deref(),
+                                    &edited_ui,
+                                    opened,
+                                    &mut pictures,
+                                    &mut seen_ids,
+                                )
+                        {
+                            critiquing = Some(call.id.clone());
+                            calls.push(call);
+                        }
 
-                    // Nothing to check, or no check: the critique rides
-                    // the final message instead.
-                    let opened = opened_url(&design, &tools, &history.lock().await);
-                    if calls.is_empty()
-                        && critiquing.is_none()
-                        && !check_failed
-                        && round < max_tool_rounds
-                        && let Some(call) =
-                            critique_call(
-                                &design,
-                                &tools,
-                                workspace_root.as_deref(),
-                                &edited_ui,
-                                opened,
-                                &mut pictures,
-                                &mut seen_ids,
-                            )
-                    {
-                        critiquing = Some(call.id.clone());
-                        calls.push(call);
-                    }
+                        if calls.is_empty() {
+                            history
+                                .lock()
+                                .await
+                                .push(WireMessage::assistant(assistant_text));
+                            // A steer landing on what would be the final round buys
+                            // another one: the message joins the history and the
+                            // loop turns back to answer it. The round budget still
+                            // bounds this, steering is not an infinite ladder.
+                            let mut steered = Vec::new();
+                            if let Some(steer) = steer.as_mut() {
+                                while let Ok(text) = steer.try_recv() {
+                                    steered.push(text);
+                                }
+                            }
+                            if !steered.is_empty() {
+                                for text in steered {
+                                    history.lock().await.push(WireMessage::user(&text));
+                                    progress.steered();
+                                    plan.delivered(&text);
+    yield LoopEvent::Steered { text };
+                                }
+                                continue;
+                            }
+                            if let Some(reason) = critique_unavailable(&design, &edited_ui, &pictures, critiquing.is_some()) {
+                                yield LoopEvent::CritiqueUnavailable { reason };
+                            }
+                            yield LoopEvent::Done;
+                            return;
+                        }
 
-                    if calls.is_empty() {
                         history
                             .lock()
                             .await
-                            .push(WireMessage::assistant(assistant_text));
-                        // A steer landing on what would be the final round buys
-                        // another one: the message joins the history and the
-                        // loop turns back to answer it. The round budget still
-                        // bounds this, steering is not an infinite ladder.
-                        let mut steered = Vec::new();
-                        if let Some(steer) = steer.as_mut() {
-                            while let Ok(text) = steer.try_recv() {
-                                steered.push(text);
-                            }
-                        }
-                        if !steered.is_empty() {
-                            for text in steered {
-                                history.lock().await.push(WireMessage::user(&text));
-                                progress.steered();
-                                yield LoopEvent::Steered { text };
-                            }
-                            continue;
-                        }
-                        if let Some(reason) = critique_unavailable(&design, &edited_ui, &pictures, critiquing.is_some()) {
-                            yield LoopEvent::CritiqueUnavailable { reason };
-                        }
-                        yield LoopEvent::Done;
-                        return;
+                            .push(WireMessage::assistant_with_tool_calls(
+                                if assistant_text.is_empty() { None } else { Some(assistant_text) },
+                                calls.clone(),
+                            ));
+                        yield LoopEvent::ToolsCalled { calls: calls.clone() };
+                        calls
                     }
-
-                    history
-                        .lock()
-                        .await
-                        .push(WireMessage::assistant_with_tool_calls(
-                            if assistant_text.is_empty() { None } else { Some(assistant_text) },
-                            calls.clone(),
-                        ));
-                    yield LoopEvent::ToolsCalled { calls: calls.clone() };
-                    calls
-                }
-            };
-            let mut check_outcome: Option<CheckVerdict> = None;
-
-            // Calls that may share the wait (#134): a tool that only
-            // reads, or a reading worker, and nothing that owes a card.
-            // A call the human must answer runs alone, as before, so a
-            // card never waits behind work it might have stopped.
-            let runs_alongside = |call: &ToolCall, mode: PermissionMode| -> bool {
-                let Some(tool) = tools.get(&call.name) else {
-                    return false;
                 };
-                if call.name == "ask_user" || !tool.alongside() || tool.vet(&call.arguments).is_err()
-                {
-                    return false;
-                }
-                if !(tool.mutates() || tool.asks() || tool.always_asks()) {
-                    return true;
-                }
-                // The mode settles it with no card: the same rule as
-                // `pre_approved` below, for a call that checkpoints
-                // nothing.
-                !resumed_ids.contains(&call.id)
-                    && checkpoint_path(&call.arguments, workspace_root.as_deref()).is_none()
-                    && mode_allows(
-                        mode,
-                        tool.as_ref(),
-                        call,
-                        workspace_root.as_deref(),
-                        sandbox_bash,
-                    )
-            };
-            let mut ran_ahead: std::collections::HashMap<
-                String,
-                (crate::tool::ToolResult, Vec<String>),
-            > = std::collections::HashMap::new();
+                let mut check_outcome: Option<CheckVerdict> = None;
 
-            for at in 0..calls.len() {
-                let call = calls[at].clone();
-                let call_started = std::time::Instant::now();
-                // The mode as it is now: a change from the chip applies
-                // to the next call.
-                if let Some(mode) = &mode_live {
-                    permission_mode = mode.get();
-                }
-                // The first of a run of calls that may share the wait
-                // starts them all; their results still land in the
-                // order the model asked, below.
-                if !ran_ahead.contains_key(&call.id) && runs_alongside(&call, permission_mode) {
-                    let run: Vec<ToolCall> = calls[at..]
-                        .iter()
-                        .take_while(|call| runs_alongside(call, permission_mode))
-                        .cloned()
-                        .collect();
-                    if run.len() > 1 {
-                        for call in &run {
-                            yield LoopEvent::ToolCallStarted { call: call.clone() };
-                        }
-                        let finished: Vec<_> = futures_util::stream::iter(run.iter().cloned().map(|call| {
-                            // Each owns its call and handle: the stream
-                            // can't hold borrows across its own yields.
-                            let tool = tools[&call.name].clone();
-                            let progress = worker_progress.clone();
-                            async move {
-                                let ran_at = std::time::Instant::now();
-                                let out = tool.run_with_images(&call, &progress, turn_token).await;
-                                (call, out, ran_at.elapsed())
+                // Calls that may share the wait (#134): a tool that only
+                // reads, or a reading worker, and nothing that owes a card.
+                // A call the human must answer runs alone, as before, so a
+                // card never waits behind work it might have stopped.
+                let runs_alongside = |call: &ToolCall, mode: PermissionMode| -> bool {
+                    let Some(tool) = tools.get(&call.name) else {
+                        return false;
+                    };
+                    if call.name == "ask_user" || !tool.alongside() || tool.vet(&call.arguments).is_err()
+                    {
+                        return false;
+                    }
+                    if !(tool.mutates() || tool.asks() || tool.always_asks()) {
+                        return true;
+                    }
+                    // The mode settles it with no card: the same rule as
+                    // `pre_approved` below, for a call that checkpoints
+                    // nothing.
+                    !resumed_ids.contains(&call.id)
+                        && checkpoint_path(&call.arguments, workspace_root.as_deref()).is_none()
+                        && mode_allows(
+                            mode,
+                            tool.as_ref(),
+                            call,
+                            workspace_root.as_deref(),
+                            sandbox_bash,
+                        )
+                };
+                let mut ran_ahead: std::collections::HashMap<
+                    String,
+                    (crate::tool::ToolResult, Vec<String>),
+                > = std::collections::HashMap::new();
+
+                for at in 0..calls.len() {
+                    let call = calls[at].clone();
+                    let call_started = std::time::Instant::now();
+                    // The step being worked on made this call (#69).
+                    if !matches!(
+                        call.name.as_str(),
+                        crate::plan::PLAN_TOOL | "status" | "ask_user" | "load_skill"
+                    ) {
+                        plan.note_call(&call.id);
+                    }
+                    // The mode as it is now: a change from the chip applies
+                    // to the next call.
+                    if let Some(mode) = &mode_live {
+                        permission_mode = mode.get();
+                    }
+                    // The first of a run of calls that may share the wait
+                    // starts them all; their results still land in the
+                    // order the model asked, below.
+                    if !ran_ahead.contains_key(&call.id) && runs_alongside(&call, permission_mode) {
+                        let run: Vec<ToolCall> = calls[at..]
+                            .iter()
+                            .take_while(|call| runs_alongside(call, permission_mode))
+                            .cloned()
+                            .collect();
+                        if run.len() > 1 {
+                            for call in &run {
+                                yield LoopEvent::ToolCallStarted { call: call.clone() };
                             }
-                        }))
-                        .buffered(ALONGSIDE)
-                        .collect()
-                        .await;
-                        for (call, out, took) in finished {
-                            log_tool(prompt_source, &call.name, took);
-                            ran_ahead.insert(call.id.clone(), out);
-                        }
-                    }
-                }
-                // Images a tool produced (#50): only a tool that ran
-                // fills this, a refusal or a denial carries none.
-                let mut images: Vec<String> = Vec::new();
-                let result = if let Some((ran, produced)) = ran_ahead.remove(&call.id) {
-                    images = produced;
-                    ran
-                } else {
-                match tools.get(&call.name) {
-                    None => Err(format!("unknown tool: {}", call.name)),
-                    Some(_) if call.name == "ask_user" => {
-                        // The structured question: the model asks the
-                        // human a concrete question with clickable
-                        // options, the answer rides back as the tool
-                        // result. It always surfaces as a card, in
-                        // every mode: in full access there is no other
-                        // moment the human sees the ask at all. The
-                        // question and options are the model's words,
-                        // so the parse sanitizes them before anything
-                        // renders. Same contract as a mutating ask:
-                        // the event renders the card, the await blocks
-                        // the round, a dropped responder counts as no
-                        // answer.
-                        match parse_ask(&call.arguments, &call.id) {
-                            Err(error) => Err(error),
-                            Ok(ask) => match &permission_broker {
-                                None => Err("no permission channel available, cannot ask".into()),
-                                Some(broker) => {
-                                    let (request_id, answer) =
-                                        broker.request(ask.call.clone(), prompt_source, turn_token);
-                                    yield LoopEvent::ToolCallRequested {
-                                        id: request_id,
-                                        call: ask.call.clone(),
-                                    };
-                                    let asked_at = std::time::Instant::now();
-                                    let answer = answer.await;
-                                    crate::timing_log::record(
-                                        timing_subject(prompt_source),
-                                        &format!("question waited {}", seconds(asked_at.elapsed())),
-                                    );
-                                    Ok(match answer {
-                                        Err(_) => "the ask went unanswered".to_string(),
-                                        // An ask reuses the permission reply: a
-                                        // choice or typed answer comes back as Deny
-                                        // with the text as feedback, and the card's
-                                        // Dismiss button sends a bare Approve. So
-                                        // here Approve means "closed unanswered",
-                                        // never consent: keep this wording refusing,
-                                        // whatever the variant's name suggests (the
-                                        // Dismiss button in transcript.rs pins the
-                                        // other end).
-                                        Ok(PermissionDecision::Approve) => {
-                                            "the user dismissed the question without \
-                                             answering: no choice was made and nothing is \
-                                             approved. Do not take the action you asked \
-                                             about; stop and say what is waiting on them"
-                                                .to_string()
-                                        }
-                                        Ok(PermissionDecision::Deny { feedback }) => match
-                                            feedback
-                                        {
-                                            Some(text) if !text.trim().is_empty() => text,
-                                            _ => "the user did not answer".to_string(),
-                                        },
-                                    })
-                                }
-                            },
-                        }
-                    }
-                    Some(tool) => {
-                        // Hard policy first: a vet failure never reaches
-                        // the prompt, there is nothing to approve.
-                        if let Err(blocked) = tool.vet(&call.arguments) {
-                            Err(format!("blocked by policy: {blocked}"))
-                        }
-                        // Mutating tools: the turn's mode pre-approves
-                        // a class of asks outright, an edit the
-                        // checkpoint will snapshot is reversible, a
-                        // sandboxed command is contained, and the
-                        // rest face the permission prompt: the ask
-                        // registers with the broker (so the UI can
-                        // answer it) and the loop awaits the answer.
-                        // The ask gate rides along: a tool can owe a
-                        // card without mutating anything (web_fetch),
-                        // its effect is not a file the checkpoint
-                        // could restore.
-                        else if tool.mutates() || tool.asks() || tool.always_asks() {
-                            let checkpoint_target = checkpoint_path(
-                                &call.arguments,
-                                workspace_root.as_deref(),
-                            );
-                            // The mode's rule (`mode_allows`): what the
-                            // sandbox contains, what speaks for the user,
-                            // what runs later. A resumed call asks
-                            // whatever the mode: it was waiting on a
-                            // person when the app closed, and reopening
-                            // a chat is no yes.
-                            // The critic (#172) runs unasked: the user's own
-                            // config asked for it after every UI turn, and
-                            // whatever it wants to do past reading still asks
-                            // on its own.
-                            let pre_approved = critiquing.as_deref() == Some(call.id.as_str())
-                                || (!resumed_ids.contains(&call.id)
-                                    && mode_allows(
-                                        permission_mode,
-                                        tool.as_ref(),
-                                        &call,
-                                        workspace_root.as_deref(),
-                                        sandbox_bash,
-                                    ));
-                            let decision = match (&permission_broker, pre_approved) {
-                                // The mode settled it before any ask.
-                                // The run still surfaces as a started
-                                // call: a pre-approved mutation is the
-                                // model doing something the human can
-                                // watch, a running card with its own
-                                // clock, not an invisible act whose
-                                // result appears from nowhere.
-                                (_, true) => {
-                                    yield LoopEvent::ToolCallStarted { call: call.clone() };
-                                    Ok(PermissionDecision::Approve)
-                                }
-                                (Some(broker), false) => {
-                                    let (request_id, answer) =
-                                        broker.request(call.clone(), prompt_source, turn_token);
-                                    yield LoopEvent::ToolCallRequested {
-                                        id: request_id,
-                                        call: call.clone(),
-                                    };
-                                    // A dropped responder (UI went
-                                    // away) denies too: doing nothing
-                                    // is safe.
-                                    let asked_at = std::time::Instant::now();
-                                    let answer = answer.await;
-                                    crate::timing_log::record(
-                                        timing_subject(prompt_source),
-                                        &format!(
-                                            "approval {} waited {}",
-                                            call.name,
-                                            seconds(asked_at.elapsed())
-                                        ),
-                                    );
-                                    answer.map_err(|_| "denied by user".to_string())
-                                }
-                                (None, false) => {
-                                    Err("no permission channel available, denied".to_string())
-                                }
-                            };
-                            // The pre-approved path and the human's
-                            // approval converge here on purpose: the
-                            // checkpoint is what makes an auto-approval
-                            // honest, so pre-approval must not be a way
-                            // around the ledger.
-                            match decision {
-                                Ok(PermissionDecision::Approve) => {
-                                    // Checkpoint the file's prior state
-                                    // before anything mutates it.
-                                    if let (Some(store), Some(path)) =
-                                        (&snapshots, checkpoint_target)
-                                        && let Err(error) = store.record_file(
-                                            checkpoint_session,
-                                            &path,
-                                            // The turn's own root rides the
-                                            // row: the restore's address,
-                                            // however far the chat moves.
-                                            workspace_root.as_deref(),
-                                            // The call's own id rides too:
-                                            // a reloaded card's diff asks
-                                            // the ledger by it.
-                                            Some(&call.id),
-                                        )
-                                    {
-                                        yield LoopEvent::Error {
-                                            message: format!(
-                                                "checkpoint before {} failed: {error}",
-                                                call.name
-                                            ),
-                                        };
-                                        return;
-                                    }
-                                    // A sandboxed command that runs on
-                                    // containment, with no card, may not
-                                    // touch what runs later (#155): the
-                                    // bash tool guards those paths when
-                                    // its call says so. Full access and
-                                    // a human's yes leave it off.
-                                    let unasked = pre_approved
-                                        && sandbox_bash
-                                        && call.name == "bash"
-                                        && permission_mode != PermissionMode::FullAccess;
-                                    let guarded = unasked.then(|| unasked_call(&call));
-                                    let pictured =
-                                        pictured_call(&call, critiquing.as_deref(), &pictures);
-                                    let run_call =
-                                        guarded.as_ref().or(pictured.as_ref()).unwrap_or(&call);
+                            let finished: Vec<_> = futures_util::stream::iter(run.iter().cloned().map(|call| {
+                                // Each owns its call and handle: the stream
+                                // can't hold borrows across its own yields.
+                                let tool = tools[&call.name].clone();
+                                let progress = worker_progress.clone();
+                                async move {
                                     let ran_at = std::time::Instant::now();
-                                    let (ran, produced) = tool
-                                        .run_with_images(run_call, &worker_progress, turn_token)
-                                        .await;
-                                    log_tool(prompt_source, &call.name, ran_at.elapsed());
-                                    images = produced;
-                                    ran
+                                    let out = tool.run_with_images(&call, &progress, turn_token).await;
+                                    (call, out, ran_at.elapsed())
                                 }
-                                // The human said no, and possibly
-                                // why. Their reply rides in the tool
-                                // result, so the next round can act
-                                // on it instead of repeating itself.
-                                Ok(PermissionDecision::Deny { feedback }) => Err(
-                                    match feedback {
-                                        Some(text) if !text.trim().is_empty() => {
-                                            format!("denied by user, their reply: {text}")
-                                        }
-                                        _ => "denied by user".to_string(),
-                                    },
-                                ),
-                                Err(denied) => Err(denied),
+                            }))
+                            .buffered(ALONGSIDE)
+                            .collect()
+                            .await;
+                            for (call, out, took) in finished {
+                                log_tool(prompt_source, &call.name, took);
+                                ran_ahead.insert(call.id.clone(), out);
                             }
-                        } else {
-                            yield LoopEvent::ToolCallStarted { call: call.clone() };
-                            let pictured = pictured_call(&call, critiquing.as_deref(), &pictures);
-                            let ran_at = std::time::Instant::now();
-                            let (ran, produced) = tool
-                                .run_with_images(
-                                    pictured.as_ref().unwrap_or(&call),
-                                    &worker_progress,
-                                    turn_token,
-                                )
-                                .await;
-                            log_tool(prompt_source, &call.name, ran_at.elapsed());
-                            images = produced;
-                            ran
                         }
                     }
-                }
-                };
-                let mut result = match result {
-                    Ok(text) => crate::strip_invisible(&text),
-                    Err(text) => format!("error: {}", crate::strip_invisible(&text)),
-                };
-                // As the tool said it, before Gertie's own notes ride it.
-                let answered = result.clone();
-                // The recall log (#127): a search hit or a read of a
-                // memory file put those entries in front of the model.
-                if !result.starts_with("error:")
-                    && let Some(source) = memory_use_of(&call)
-                {
-                    record_use(
-                        memory.as_deref(),
-                        checkpoint_session,
-                        source,
-                        &crate::memory::listed_ids(&result),
-                    );
-                }
-                // Directory instructions: the first call that reaches
-                // under a nested AGENTS.md carries it in its result
-                // (directory_instructions.rs has the why). Any tool
-                // whose arguments name a path counts, read or write,
-                // run or refused: the rules apply to what comes next.
-                if let Some(root) = workspace_root.as_deref()
-                    && let Some(target) = checkpoint_path(&call.arguments, Some(root))
-                {
-                    let blocks = crate::directory_instructions::blocks_for(
-                        root,
-                        &target,
-                        &history.lock().await,
-                    );
-                    if let Some(blocks) = blocks {
-                        result.push_str(&blocks);
+                    // Images a tool produced (#50): only a tool that ran
+                    // fills this, a refusal or a denial carries none.
+                    let mut images: Vec<String> = Vec::new();
+                    let result = if let Some((ran, produced)) = ran_ahead.remove(&call.id) {
+                        images = produced;
+                        ran
+                    } else {
+                    match tools.get(&call.name) {
+                        None => Err(format!("unknown tool: {}", call.name)),
+                        Some(_) if call.name == "ask_user" => {
+                            // The structured question: the model asks the
+                            // human a concrete question with clickable
+                            // options, the answer rides back as the tool
+                            // result. It always surfaces as a card, in
+                            // every mode: in full access there is no other
+                            // moment the human sees the ask at all. The
+                            // question and options are the model's words,
+                            // so the parse sanitizes them before anything
+                            // renders. Same contract as a mutating ask:
+                            // the event renders the card, the await blocks
+                            // the round, a dropped responder counts as no
+                            // answer.
+                            match parse_ask(&call.arguments, &call.id) {
+                                Err(error) => Err(error),
+                                Ok(ask) => match &permission_broker {
+                                    None => Err("no permission channel available, cannot ask".into()),
+                                    Some(broker) => {
+                                        let (request_id, answer) =
+                                            broker.request(ask.call.clone(), prompt_source, turn_token);
+                                        yield LoopEvent::ToolCallRequested {
+                                            id: request_id,
+                                            call: ask.call.clone(),
+                                        };
+                                        let asked_at = std::time::Instant::now();
+                                        let answer = answer.await;
+                                        crate::timing_log::record(
+                                            timing_subject(prompt_source),
+                                            &format!("question waited {}", seconds(asked_at.elapsed())),
+                                        );
+                                        Ok(match answer {
+                                            Err(_) => "the ask went unanswered".to_string(),
+                                            // An ask reuses the permission reply: a
+                                            // choice or typed answer comes back as Deny
+                                            // with the text as feedback, and the card's
+                                            // Dismiss button sends a bare Approve. So
+                                            // here Approve means "closed unanswered",
+                                            // never consent: keep this wording refusing,
+                                            // whatever the variant's name suggests (the
+                                            // Dismiss button in transcript.rs pins the
+                                            // other end).
+                                            Ok(PermissionDecision::Approve) => {
+                                                "the user dismissed the question without \
+                                                 answering: no choice was made and nothing is \
+                                                 approved. Do not take the action you asked \
+                                                 about; stop and say what is waiting on them"
+                                                    .to_string()
+                                            }
+                                            Ok(PermissionDecision::Deny { feedback }) => match
+                                                feedback
+                                            {
+                                                Some(text) if !text.trim().is_empty() => text,
+                                                _ => "the user did not answer".to_string(),
+                                            },
+                                        })
+                                    }
+                                },
+                            }
+                        }
+                        Some(_) if call.name == crate::plan::PLAN_TOOL => {
+                            // The plan (#69): kept here, not run. A new one
+                            // waits for the person's go in supervised mode,
+                            // unless this turn already changed something.
+                            match plan.write(&call.arguments) {
+                                Err(error) => Err(error),
+                                Ok(noted) => {
+                                    let asks = plan_waits
+                                        && permission_mode == PermissionMode::Supervised
+                                        && prompt_source == crate::PromptSource::Leader
+                                        && !edited
+                                        && !plan.started();
+                                    match permission_broker.as_ref().filter(|_| asks) {
+                                        None => {
+                                            plan.start();
+                                            plan_held = false;
+                                            Ok(noted)
+                                        }
+                                        Some(broker) => {
+                                            let (request_id, answer) = broker.request(
+                                                call.clone(),
+                                                prompt_source,
+                                                turn_token,
+                                            );
+                                            yield LoopEvent::ToolCallRequested {
+                                                id: request_id,
+                                                call: call.clone(),
+                                            };
+                                            let asked_at = std::time::Instant::now();
+                                            let answer = answer.await;
+                                            crate::timing_log::record(
+                                                timing_subject(prompt_source),
+                                                &format!("plan waited {}", seconds(asked_at.elapsed())),
+                                            );
+                                            plan_held = !matches!(answer, Ok(PermissionDecision::Approve));
+                                            if !plan_held {
+                                                plan.start();
+                                            }
+                                            // They may have changed it while it
+                                            // waited: the answer carries it as
+                                            // they left it.
+                                            let now = plan.get().map(|plan| plan.describe()).unwrap_or_default();
+                                            Ok(match answer {
+                                                Ok(PermissionDecision::Approve) => format!(
+                                                    "the user said go. The plan as it stands, with \
+                                                     their changes:\n{now}"
+                                                ),
+                                                Ok(PermissionDecision::Deny { feedback: Some(text) })
+                                                    if !text.trim().is_empty() =>
+                                                {
+                                                    format!(
+                                                        "not started. The user wants a change first: \
+                                                         {text}\nRevise the plan and call `plan` \
+                                                         again; change nothing before they say go. \
+                                                         The plan as it stands:\n{now}"
+                                                    )
+                                                }
+                                                _ => format!(
+                                                    "not started: the user isn't ready. Change \
+                                                     nothing, and end your turn with one line saying \
+                                                     the plan is waiting for them. The plan as it \
+                                                     stands:\n{now}"
+                                                ),
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(tool)
+                            if plan_held
+                                && permission_mode == PermissionMode::Supervised
+                                && !plan.started()
+                                && tool.mutates()
+                                && !tool.alongside() =>
+                        {
+                            Err("the plan is waiting for the user's go, so nothing changes yet. If they \
+                             have said go since, call `plan` again."
+                            .into())
+                        }
+                        Some(tool) => {
+                            // Hard policy first: a vet failure never reaches
+                            // the prompt, there is nothing to approve.
+                            if let Err(blocked) = tool.vet(&call.arguments) {
+                                Err(format!("blocked by policy: {blocked}"))
+                            }
+                            // Mutating tools: the turn's mode pre-approves
+                            // a class of asks outright, an edit the
+                            // checkpoint will snapshot is reversible, a
+                            // sandboxed command is contained, and the
+                            // rest face the permission prompt: the ask
+                            // registers with the broker (so the UI can
+                            // answer it) and the loop awaits the answer.
+                            // The ask gate rides along: a tool can owe a
+                            // card without mutating anything (web_fetch),
+                            // its effect is not a file the checkpoint
+                            // could restore.
+                            else if tool.mutates() || tool.asks() || tool.always_asks() {
+                                let checkpoint_target = checkpoint_path(
+                                    &call.arguments,
+                                    workspace_root.as_deref(),
+                                );
+                                // The mode's rule (`mode_allows`): what the
+                                // sandbox contains, what speaks for the user,
+                                // what runs later. A resumed call asks
+                                // whatever the mode: it was waiting on a
+                                // person when the app closed, and reopening
+                                // a chat is no yes.
+                                // The critic (#172) runs unasked: the user's own
+                                // config asked for it after every UI turn, and
+                                // whatever it wants to do past reading still asks
+                                // on its own.
+                                let pre_approved = critiquing.as_deref() == Some(call.id.as_str())
+                                    || (!resumed_ids.contains(&call.id)
+                                        && mode_allows(
+                                            permission_mode,
+                                            tool.as_ref(),
+                                            &call,
+                                            workspace_root.as_deref(),
+                                            sandbox_bash,
+                                        ));
+                                let decision = match (&permission_broker, pre_approved) {
+                                    // The mode settled it before any ask.
+                                    // The run still surfaces as a started
+                                    // call: a pre-approved mutation is the
+                                    // model doing something the human can
+                                    // watch, a running card with its own
+                                    // clock, not an invisible act whose
+                                    // result appears from nowhere.
+                                    (_, true) => {
+                                        yield LoopEvent::ToolCallStarted { call: call.clone() };
+                                        Ok(PermissionDecision::Approve)
+                                    }
+                                    (Some(broker), false) => {
+                                        let (request_id, answer) =
+                                            broker.request(call.clone(), prompt_source, turn_token);
+                                        yield LoopEvent::ToolCallRequested {
+                                            id: request_id,
+                                            call: call.clone(),
+                                        };
+                                        // A dropped responder (UI went
+                                        // away) denies too: doing nothing
+                                        // is safe.
+                                        let asked_at = std::time::Instant::now();
+                                        let answer = answer.await;
+                                        crate::timing_log::record(
+                                            timing_subject(prompt_source),
+                                            &format!(
+                                                "approval {} waited {}",
+                                                call.name,
+                                                seconds(asked_at.elapsed())
+                                            ),
+                                        );
+                                        answer.map_err(|_| "denied by user".to_string())
+                                    }
+                                    (None, false) => {
+                                        Err("no permission channel available, denied".to_string())
+                                    }
+                                };
+                                // The pre-approved path and the human's
+                                // approval converge here on purpose: the
+                                // checkpoint is what makes an auto-approval
+                                // honest, so pre-approval must not be a way
+                                // around the ledger.
+                                match decision {
+                                    Ok(PermissionDecision::Approve) => {
+                                        // Checkpoint the file's prior state
+                                        // before anything mutates it.
+                                        if let (Some(store), Some(path)) =
+                                            (&snapshots, checkpoint_target)
+                                            && let Err(error) = store.record_file(
+                                                checkpoint_session,
+                                                &path,
+                                                // The turn's own root rides the
+                                                // row: the restore's address,
+                                                // however far the chat moves.
+                                                workspace_root.as_deref(),
+                                                // The call's own id rides too:
+                                                // a reloaded card's diff asks
+                                                // the ledger by it.
+                                                Some(&call.id),
+                                            )
+                                        {
+                                            yield LoopEvent::Error {
+                                                message: format!(
+                                                    "checkpoint before {} failed: {error}",
+                                                    call.name
+                                                ),
+                                            };
+                                            return;
+                                        }
+                                        // A sandboxed command that runs on
+                                        // containment, with no card, may not
+                                        // touch what runs later (#155): the
+                                        // bash tool guards those paths when
+                                        // its call says so. Full access and
+                                        // a human's yes leave it off.
+                                        let unasked = pre_approved
+                                            && sandbox_bash
+                                            && call.name == "bash"
+                                            && permission_mode != PermissionMode::FullAccess;
+                                        let guarded = unasked.then(|| unasked_call(&call));
+                                        let pictured =
+                                            pictured_call(&call, critiquing.as_deref(), &pictures);
+                                        let run_call =
+                                            guarded.as_ref().or(pictured.as_ref()).unwrap_or(&call);
+                                        let ran_at = std::time::Instant::now();
+                                        let (ran, produced) = tool
+                                            .run_with_images(run_call, &worker_progress, turn_token)
+                                            .await;
+                                        log_tool(prompt_source, &call.name, ran_at.elapsed());
+                                        images = produced;
+                                        ran
+                                    }
+                                    // The human said no, and possibly
+                                    // why. Their reply rides in the tool
+                                    // result, so the next round can act
+                                    // on it instead of repeating itself.
+                                    Ok(PermissionDecision::Deny { feedback }) => Err(
+                                        match feedback {
+                                            Some(text) if !text.trim().is_empty() => {
+                                                format!("denied by user, their reply: {text}")
+                                            }
+                                            _ => "denied by user".to_string(),
+                                        },
+                                    ),
+                                    Err(denied) => Err(denied),
+                                }
+                            } else {
+                                yield LoopEvent::ToolCallStarted { call: call.clone() };
+                                let pictured = pictured_call(&call, critiquing.as_deref(), &pictures);
+                                let ran_at = std::time::Instant::now();
+                                let (ran, produced) = tool
+                                    .run_with_images(
+                                        pictured.as_ref().unwrap_or(&call),
+                                        &worker_progress,
+                                        turn_token,
+                                    )
+                                    .await;
+                                log_tool(prompt_source, &call.name, ran_at.elapsed());
+                                images = produced;
+                                ran
+                            }
+                        }
                     }
-                    // Recall on touch (#36): the entries citing this
-                    // file, once per session, on a call that worked.
+                    };
+                    let mut result = match result {
+                        Ok(text) => crate::strip_invisible(&text),
+                        Err(text) => format!("error: {}", crate::strip_invisible(&text)),
+                    };
+                    // As the tool said it, before Gertie's own notes ride it.
+                    let answered = result.clone();
+                    // The recall log (#127): a search hit or a read of a
+                    // memory file put those entries in front of the model.
+                    if !result.starts_with("error:")
+                        && let Some(source) = memory_use_of(&call)
+                    {
+                        record_use(
+                            memory.as_deref(),
+                            checkpoint_session,
+                            source,
+                            &crate::memory::listed_ids(&result),
+                        );
+                    }
+                    // Directory instructions: the first call that reaches
+                    // under a nested AGENTS.md carries it in its result
+                    // (directory_instructions.rs has the why). Any tool
+                    // whose arguments name a path counts, read or write,
+                    // run or refused: the rules apply to what comes next.
+                    if let Some(root) = workspace_root.as_deref()
+                        && let Some(target) = checkpoint_path(&call.arguments, Some(root))
+                    {
+                        let blocks = crate::directory_instructions::blocks_for(
+                            root,
+                            &target,
+                            &history.lock().await,
+                        );
+                        if let Some(blocks) = blocks {
+                            result.push_str(&blocks);
+                        }
+                        // Recall on touch (#36): the entries citing this
+                        // file, once per session, on a call that worked.
+                        if let Some(memory) = memory.as_deref()
+                            && !result.starts_with("error:")
+                            && let Some(block) = crate::memory_recall::block_for(
+                                memory,
+                                root,
+                                &target,
+                                &history.lock().await,
+                            )
+                        {
+                            record_use(
+                                Some(memory),
+                                checkpoint_session,
+                                crate::RecallSource::Recall,
+                                &crate::memory_recall::recalled_ids(&block),
+                            );
+                            result.push_str(&block);
+                        }
+                    }
+                    // Another project's memory (#90): the file belongs to a
+                    // project that keeps its own, inside the workspace or
+                    // out of it. Read-only, so the path need only resolve,
+                    // not be contained.
                     if let Some(memory) = memory.as_deref()
+                        && let Some(root) = workspace_root.as_deref()
                         && !result.starts_with("error:")
-                        && let Some(block) = crate::memory_recall::block_for(
+                        && let Some(target) = touched_file(&call.arguments, root)
+                        && let Some(block) = crate::memory_recall::nested_block_for(
                             memory,
                             root,
                             &target,
                             &history.lock().await,
                         )
                     {
-                        record_use(
-                            Some(memory),
-                            checkpoint_session,
-                            crate::RecallSource::Recall,
-                            &crate::memory_recall::recalled_ids(&block),
-                        );
                         result.push_str(&block);
                     }
-                }
-                // Another project's memory (#90): the file belongs to a
-                // project that keeps its own, inside the workspace or
-                // out of it. Read-only, so the path need only resolve,
-                // not be contained.
-                if let Some(memory) = memory.as_deref()
-                    && let Some(root) = workspace_root.as_deref()
-                    && !result.starts_with("error:")
-                    && let Some(target) = touched_file(&call.arguments, root)
-                    && let Some(block) = crate::memory_recall::nested_block_for(
-                        memory,
-                        root,
-                        &target,
-                        &history.lock().await,
-                    )
-                {
-                    result.push_str(&block);
-                }
 
-                if EDIT_TOOLS.contains(&call.name.as_str()) && !result.starts_with("error:") {
-                    edited = true;
-                    if let Some(root) = workspace_root.as_deref()
-                        && let Some(target) = checkpoint_path(&call.arguments, Some(root))
-                        && let Ok(relative) = target.strip_prefix(root)
-                    {
-                        let relative = relative.to_string_lossy().replace('\\', "/");
-                        if !edited_files.contains(&relative) {
-                            edited_files.push(relative);
-                        }
-                    }
-                    // Commands before the last edit verified older code.
-                    verifying.clear();
-                    // A UI file: the lens rides the first one's result
-                    // (#51), and the turn owes a critique (#172).
-                    if design.watches()
-                        && let Some(root) = workspace_root.as_deref()
-                        && let Some(target) = checkpoint_path(&call.arguments, Some(root))
-                        && let Ok(canonical) = root.canonicalize()
-                        && let Ok(relative) = target.strip_prefix(&canonical)
-                    {
-                        let relative = relative.to_string_lossy().replace('\\', "/");
-                        if design.is_ui(&canonical, &relative) {
-                            if !edited_ui.contains(&relative) {
-                                edited_ui.push(relative);
+                    if EDIT_TOOLS.contains(&call.name.as_str()) && !result.starts_with("error:") {
+                        edited = true;
+                        if let Some(root) = workspace_root.as_deref()
+                            && let Some(target) = checkpoint_path(&call.arguments, Some(root))
+                            && let Ok(relative) = target.strip_prefix(root)
+                        {
+                            let relative = relative.to_string_lossy().replace('\\', "/");
+                            if !edited_files.contains(&relative) {
+                                edited_files.push(relative);
                             }
-                            if let Some(lens) = design.lens_for(&history).await {
-                                result.push_str(&lens);
+                        }
+                        // Commands before the last edit verified older code.
+                        verifying.clear();
+                        // A UI file: the lens rides the first one's result
+                        // (#51), and the turn owes a critique (#172).
+                        if design.watches()
+                            && let Some(root) = workspace_root.as_deref()
+                            && let Some(target) = checkpoint_path(&call.arguments, Some(root))
+                            && let Ok(canonical) = root.canonicalize()
+                            && let Ok(relative) = target.strip_prefix(&canonical)
+                        {
+                            let relative = relative.to_string_lossy().replace('\\', "/");
+                            if design.is_ui(&canonical, &relative) {
+                                if !edited_ui.contains(&relative) {
+                                    edited_ui.push(relative);
+                                }
+                                if let Some(lens) = design.lens_for(&history).await {
+                                    result.push_str(&lens);
+                                }
                             }
                         }
                     }
-                }
-                if call.name == "bash"
-                    && checking.as_deref() != Some(call.id.as_str())
-                    && crate::failures::failure_line(&result).is_none()
-                    && let Some(command) = verifying_command(&call.arguments)
-                    && !verifying.contains(&command)
-                {
-                    verifying.push(command);
-                }
-                if checking.as_deref() == Some(call.id.as_str()) {
-                    let verdict = check_verdict(&result);
-                    result = decorate_check(&result, verdict, checks_run >= VERIFY_RUNS);
-                    check_outcome = Some(verdict);
-                    check_failed = verdict == CheckVerdict::Failed;
-                } else if critiquing.as_deref() == Some(call.id.as_str()) {
-                    let (text, outcome) = crate::design::settle_critique(
-                        &result,
-                        worker_progress.usage(&call.id),
-                        call_started.elapsed().as_secs(),
-                    );
-                    result = text;
-                    critique_outcome = Some(outcome);
-                } else if let Some(note) = failures.record(&call, &result) {
-                    // Gertie's own check has its own cap; the model's
-                    // calls get the note in band, on the result.
-                    result.push_str(&note);
-                } else if let Some(note) = failures.record_success(
-                    &call,
-                    &answered,
-                    &images,
-                    EDIT_TOOLS.contains(&call.name.as_str()),
-                ) {
-                    result.push_str(&note);
-                }
-                progress.record(&call, crate::failures::failure_line(&answered).is_none());
-                let worker = worker_progress.usage(&call.id);
-                spent += worker.input + worker.output;
+                    if call.name == "bash"
+                        && checking.as_deref() != Some(call.id.as_str())
+                        && crate::failures::failure_line(&result).is_none()
+                        && let Some(command) = verifying_command(&call.arguments)
+                        && !verifying.contains(&command)
+                    {
+                        verifying.push(command);
+                    }
+                    if checking.as_deref() == Some(call.id.as_str()) {
+                        let verdict = check_verdict(&result);
+                        result = decorate_check(&result, verdict, checks_run >= VERIFY_RUNS);
+                        check_outcome = Some(verdict);
+                        check_failed = verdict == CheckVerdict::Failed;
+                    } else if critiquing.as_deref() == Some(call.id.as_str()) {
+                        let (text, outcome) = crate::design::settle_critique(
+                            &result,
+                            worker_progress.usage(&call.id),
+                            call_started.elapsed().as_secs(),
+                        );
+                        result = text;
+                        critique_outcome = Some(outcome);
+                    } else if let Some(note) = failures.record(&call, &result) {
+                        // Gertie's own check has its own cap; the model's
+                        // calls get the note in band, on the result.
+                        result.push_str(&note);
+                    } else if let Some(note) = failures.record_success(
+                        &call,
+                        &answered,
+                        &images,
+                        EDIT_TOOLS.contains(&call.name.as_str()),
+                    ) {
+                        result.push_str(&note);
+                    }
+                    progress.record(&call, crate::failures::failure_line(&answered).is_none());
+                    let worker = worker_progress.usage(&call.id);
+                    spent += worker.input + worker.output;
 
-                if !edited_ui.is_empty() && !images.is_empty() {
-                    crate::design::keep_pictures(&mut pictures, &call.name, &result, &images);
-                }
+                    if !edited_ui.is_empty() && !images.is_empty() {
+                        crate::design::keep_pictures(&mut pictures, &call.name, &result, &images);
+                    }
 
-                // The strip above is the prompt boundary: tool output,
-                // a web page, an MCP payload, anything the world sent
-                // back, enters the model's context and the transcript
-                // here, and enters it without bidirectional controls,
-                // zero-width marks, or tag characters that could make
-                // either reader see something other than what is there.
-                history
-                    .lock()
-                    .await
-                    .push(WireMessage::tool_result_with_images(&call, &result, images.clone()));
-                yield LoopEvent::ToolResult {
-                    call_id: call.id,
-                    name: call.name,
-                    arguments: call.arguments,
-                    result,
-                    images,
-                };
-            }
-
-            // Stuck: the fifth identical failure (#56). The round's
-            // calls all have results, so the pause leaves history whole,
-            // and Resume picks up from it like a budget pause.
-            if let Some(what) = failures.stuck() {
-                yield LoopEvent::Budgeted {
-                    message: format!(
-                        "{}{what}. Resume to let it try again, or tell it what to change.",
-                        crate::failures::STUCK_OPENING,
-                    ),
-                };
-                return;
-            }
-
-            // A passing check ends the turn as the model meant to; a
-            // declined one too (the human said not now). Only a failure
-            // goes back to the model. A steer still buys a round.
-            let mut may_end = false;
-            if let Some(verdict) = check_outcome.take() {
-                checking = None;
-                if verdict == CheckVerdict::Passed
-                    && !edited_files.is_empty()
-                    && let Some(check) = verify.clone()
-                {
-                    yield LoopEvent::Procedure {
-                        check,
-                        commands: verifying.clone(),
-                        files: edited_files.clone(),
+                    // The strip above is the prompt boundary: tool output,
+                    // a web page, an MCP payload, anything the world sent
+                    // back, enters the model's context and the transcript
+                    // here, and enters it without bidirectional controls,
+                    // zero-width marks, or tag characters that could make
+                    // either reader see something other than what is there.
+                    history
+                        .lock()
+                        .await
+                        .push(WireMessage::tool_result_with_images(&call, &result, images.clone()));
+                    yield LoopEvent::ToolResult {
+                        call_id: call.id,
+                        name: call.name,
+                        arguments: call.arguments,
+                        result,
+                        images,
                     };
                 }
-                yield LoopEvent::Checked { passed: verdict == CheckVerdict::Passed };
-                may_end = verdict != CheckVerdict::Failed;
-            }
-            // The critique's own verdict: P1 findings buy the builder a
-            // round, anything less is the user's to weigh.
-            if let Some(outcome) = critique_outcome.take() {
-                may_end = outcome.blocking == 0;
-                yield LoopEvent::Critiqued { outcome };
-            }
-            if may_end {
+
+                // Stuck: the fifth identical failure (#56). The round's
+                // calls all have results, so the pause leaves history whole,
+                // and Resume picks up from it like a budget pause.
+                if let Some(what) = failures.stuck() {
+                    yield LoopEvent::Budgeted {
+                        message: format!(
+                            "{}{what}. Resume to let it try again, or tell it what to change.",
+                            crate::failures::STUCK_OPENING,
+                        ),
+                    };
+                    return;
+                }
+
+                // A passing check ends the turn as the model meant to; a
+                // declined one too (the human said not now). Only a failure
+                // goes back to the model. A steer still buys a round.
+                let mut may_end = false;
+                if let Some(verdict) = check_outcome.take() {
+                    checking = None;
+                    if verdict == CheckVerdict::Passed
+                        && !edited_files.is_empty()
+                        && let Some(check) = verify.clone()
+                    {
+                        yield LoopEvent::Procedure {
+                            check,
+                            commands: verifying.clone(),
+                            files: edited_files.clone(),
+                        };
+                    }
+                    yield LoopEvent::Checked { passed: verdict == CheckVerdict::Passed };
+                    may_end = verdict != CheckVerdict::Failed;
+                }
+                // The critique's own verdict: P1 findings buy the builder a
+                // round, anything less is the user's to weigh.
+                if let Some(outcome) = critique_outcome.take() {
+                    may_end = outcome.blocking == 0;
+                    yield LoopEvent::Critiqued { outcome };
+                }
+                if may_end {
+                        let mut steered = Vec::new();
+                        if let Some(steer) = steer.as_mut() {
+                            while let Ok(text) = steer.try_recv() {
+                                steered.push(text);
+                            }
+                        }
+                        if steered.is_empty() {
+                            // The check is settled: the critique is next, as a
+                            // round of its own. The model has already said its
+                            // piece, so it isn't asked.
+                            // Read before the condition: a guard taken inside
+                            // it would still be held at the push below.
+                            let (mut seen_ids, opened) = {
+                                let history = history.lock().await;
+                                (call_ids(&history), opened_url(&design, &tools, &history))
+                            };
+                            if critiquing.is_none()
+                                && round < max_tool_rounds
+                                && let Some(call) = critique_call(
+                                    &design,
+                                    &tools,
+                                    workspace_root.as_deref(),
+                                    &edited_ui,
+                                    opened,
+                                    &mut pictures,
+                                    &mut seen_ids,
+                                )
+                            {
+                                critiquing = Some(call.id.clone());
+                                let calls = vec![call];
+                                history.lock().await.push(WireMessage::assistant_with_tool_calls(
+                                    None,
+                                    calls.clone(),
+                                ));
+                                yield LoopEvent::ToolsCalled { calls: calls.clone() };
+                                ready_calls = Some(calls);
+                                continue;
+                            }
+                            if let Some(reason) = critique_unavailable(&design, &edited_ui, &pictures, critiquing.is_some()) {
+                                yield LoopEvent::CritiqueUnavailable { reason };
+                            }
+                            yield LoopEvent::Done;
+                            return;
+                        }
+                        for text in steered {
+                            history.lock().await.push(WireMessage::user(&text));
+                            progress.steered();
+                            plan.delivered(&text);
+    yield LoopEvent::Steered { text };
+                        }
+                        continue;
+                }
+
+                // The two brakes of a turn with no round budget (#179): its
+                // token limit, which holds with a budget too, and whether it
+                // still gets anywhere.
+                let over = max_tokens.filter(|limit| spent >= *limit);
+                let verdict = if max_tool_rounds == usize::MAX {
+                    let stretch = progress.stretch();
+                    (progress.end_round(), stretch)
+                } else {
+                    (crate::progress::Verdict::Go, 0)
+                };
+                let pause = match (over, &verdict) {
+                    (Some(limit), _) => Some(format!(
+                        "{LIMIT_OPENING}{} tokens for one turn. Resume to go on, or change the limit \
+                         in Settings, Tools & agents.",
+                        grouped(limit)
+                    )),
+                    (None, (crate::progress::Verdict::Pause, stretch)) => Some(format!(
+                        "{}the same ground: the last {stretch} rounds brought almost nothing new, \
+                         even after it was asked to change approach. Resume to let it try again, or \
+                         tell it what to change.",
+                        crate::failures::STUCK_OPENING
+                    )),
+                    _ => None,
+                };
+                if let Some(message) = pause {
+                    // Words typed meanwhile are kept: they buy the stuck turn
+                    // another go, and wait in history for a spent one.
+                    let mut steered = false;
+                    if let Some(steer) = steer.as_mut() {
+                        while let Ok(text) = steer.try_recv() {
+                            steered = true;
+                            history.lock().await.push(WireMessage::user(&text));
+                            progress.steered();
+                            plan.delivered(&text);
+    yield LoopEvent::Steered { text };
+                        }
+                    }
+                    if over.is_some() || !steered {
+                        yield LoopEvent::Budgeted { message };
+                        return;
+                    }
+                } else if verdict.0 == crate::progress::Verdict::Ask {
+                    history
+                        .lock()
+                        .await
+                        .push(WireMessage::user(crate::progress::ASK));
+                    yield LoopEvent::Nudged {
+                        notice: "Gertie was going over the same ground, so it was asked to change \
+                                 approach."
+                            .into(),
+                    };
+                }
+
+                if round >= max_tool_rounds {
+                    // A steer never dies at the budget boundary: drained
+                    // here first, each one buys the next round (same rule
+                    // as the plain-done path above, so the budget bounds
+                    // the model, not the human's interruption).
                     let mut steered = Vec::new();
                     if let Some(steer) = steer.as_mut() {
                         while let Ok(text) = steer.try_recv() {
                             steered.push(text);
                         }
                     }
-                    if steered.is_empty() {
-                        // The check is settled: the critique is next, as a
-                        // round of its own. The model has already said its
-                        // piece, so it isn't asked.
-                        // Read before the condition: a guard taken inside
-                        // it would still be held at the push below.
-                        let (mut seen_ids, opened) = {
-                            let history = history.lock().await;
-                            (call_ids(&history), opened_url(&design, &tools, &history))
+                    if !steered.is_empty() {
+                        for text in steered {
+                            history.lock().await.push(WireMessage::user(&text));
+                            progress.steered();
+                            plan.delivered(&text);
+    yield LoopEvent::Steered { text };
+                        }
+                        continue;
+                    }
+                    if round == max_tool_rounds {
+                        // First over-budget round: tell the model, in band,
+                        // to land the turn. History ends with the tool
+                        // results plus this nudge, so a resume turn
+                        // continues from the wrap-up ask.
+                        history.lock().await.push(WireMessage::user(
+                            "You have reached the tool-round budget for this turn. \
+                             Stop starting new work: finish or safely set down what is \
+                             in flight, and give your final answer now.",
+                        ));
+                        yield LoopEvent::Nudged {
+                            notice: "Tool-round budget reached, the model is wrapping up.".into(),
                         };
-                        if critiquing.is_none()
-                            && round < max_tool_rounds
-                            && let Some(call) = critique_call(
-                                &design,
-                                &tools,
-                                workspace_root.as_deref(),
-                                &edited_ui,
-                                opened,
-                                &mut pictures,
-                                &mut seen_ids,
-                            )
-                        {
-                            critiquing = Some(call.id.clone());
-                            let calls = vec![call];
-                            history.lock().await.push(WireMessage::assistant_with_tool_calls(
-                                None,
-                                calls.clone(),
-                            ));
-                            yield LoopEvent::ToolsCalled { calls: calls.clone() };
-                            ready_calls = Some(calls);
-                            continue;
-                        }
-                        if let Some(reason) = critique_unavailable(&design, &edited_ui, &pictures, critiquing.is_some()) {
-                            yield LoopEvent::CritiqueUnavailable { reason };
-                        }
-                        yield LoopEvent::Done;
+                        continue;
+                    }
+                    if round >= max_tool_rounds.saturating_add(grace_rounds) {
+                        // The model ignored the wrap-up ask through the
+                        // whole grace window: stop spending. Pause like a
+                        // rate limit, history intact, the human resumes
+                        // when ready.
+                        yield LoopEvent::Budgeted {
+                            message: format!(
+                                "paused after {max_tool_rounds} tool rounds plus \
+                                 {grace_rounds} grace rounds without wrapping up"
+                            ),
+                        };
                         return;
                     }
-                    for text in steered {
-                        history.lock().await.push(WireMessage::user(&text));
-                        progress.steered();
-                        yield LoopEvent::Steered { text };
-                    }
-                    continue;
-            }
-
-            // The two brakes of a turn with no round budget (#179): its
-            // token limit, which holds with a budget too, and whether it
-            // still gets anywhere.
-            let over = max_tokens.filter(|limit| spent >= *limit);
-            let verdict = if max_tool_rounds == usize::MAX {
-                let stretch = progress.stretch();
-                (progress.end_round(), stretch)
-            } else {
-                (crate::progress::Verdict::Go, 0)
-            };
-            let pause = match (over, &verdict) {
-                (Some(limit), _) => Some(format!(
-                    "{LIMIT_OPENING}{} tokens for one turn. Resume to go on, or change the limit \
-                     in Settings, Tools & agents.",
-                    grouped(limit)
-                )),
-                (None, (crate::progress::Verdict::Pause, stretch)) => Some(format!(
-                    "{}the same ground: the last {stretch} rounds brought almost nothing new, \
-                     even after it was asked to change approach. Resume to let it try again, or \
-                     tell it what to change.",
-                    crate::failures::STUCK_OPENING
-                )),
-                _ => None,
-            };
-            if let Some(message) = pause {
-                // Words typed meanwhile are kept: they buy the stuck turn
-                // another go, and wait in history for a spent one.
-                let mut steered = false;
-                if let Some(steer) = steer.as_mut() {
-                    while let Ok(text) = steer.try_recv() {
-                        steered = true;
-                        history.lock().await.push(WireMessage::user(&text));
-                        progress.steered();
-                        yield LoopEvent::Steered { text };
-                    }
-                }
-                if over.is_some() || !steered {
-                    yield LoopEvent::Budgeted { message };
-                    return;
-                }
-            } else if verdict.0 == crate::progress::Verdict::Ask {
-                history
-                    .lock()
-                    .await
-                    .push(WireMessage::user(crate::progress::ASK));
-                yield LoopEvent::Nudged {
-                    notice: "Gertie was going over the same ground, so it was asked to change \
-                             approach."
-                        .into(),
-                };
-            }
-
-            if round >= max_tool_rounds {
-                // A steer never dies at the budget boundary: drained
-                // here first, each one buys the next round (same rule
-                // as the plain-done path above, so the budget bounds
-                // the model, not the human's interruption).
-                let mut steered = Vec::new();
-                if let Some(steer) = steer.as_mut() {
-                    while let Ok(text) = steer.try_recv() {
-                        steered.push(text);
-                    }
-                }
-                if !steered.is_empty() {
-                    for text in steered {
-                        history.lock().await.push(WireMessage::user(&text));
-                        progress.steered();
-                        yield LoopEvent::Steered { text };
-                    }
-                    continue;
-                }
-                if round == max_tool_rounds {
-                    // First over-budget round: tell the model, in band,
-                    // to land the turn. History ends with the tool
-                    // results plus this nudge, so a resume turn
-                    // continues from the wrap-up ask.
-                    history.lock().await.push(WireMessage::user(
-                        "You have reached the tool-round budget for this turn. \
-                         Stop starting new work: finish or safely set down what is \
-                         in flight, and give your final answer now.",
-                    ));
-                    yield LoopEvent::Nudged {
-                        notice: "Tool-round budget reached, the model is wrapping up.".into(),
-                    };
-                    continue;
-                }
-                if round >= max_tool_rounds.saturating_add(grace_rounds) {
-                    // The model ignored the wrap-up ask through the
-                    // whole grace window: stop spending. Pause like a
-                    // rate limit, history intact, the human resumes
-                    // when ready.
-                    yield LoopEvent::Budgeted {
-                        message: format!(
-                            "paused after {max_tool_rounds} tool rounds plus \
-                             {grace_rounds} grace rounds without wrapping up"
-                        ),
-                    };
-                    return;
                 }
             }
-        }
-    })
+        })
 }
 
 /// The critic's call for the UI a turn edited (#172), None when the
@@ -2236,6 +2353,20 @@ fn compact_in_place(current: &mut Vec<WireMessage>, budget_chars: usize) -> Opti
     current.extend(asked);
     current.extend(tail);
     Some((current.len(), total))
+}
+
+/// Puts the plan (#69) after a fresh digest: the calls that wrote it
+/// may be among what was left out. The next compaction drops this copy
+/// with the digest's foot and adds the plan as it is then.
+pub fn keep_plan(history: &mut [WireMessage], plan: &crate::plan::PlanHandle) {
+    if let Some(first) = history.first_mut()
+        && first.role == Role::System
+        && let Some(content) = &mut first.content
+        && content.starts_with(DIGEST_HEAD)
+        && let Some(kept) = plan.kept()
+    {
+        content.push_str(&kept);
+    }
 }
 
 /// Whether a user message is the person's, not a note Gertie put in.
@@ -4168,6 +4299,157 @@ mod tests {
                     .is_some_and(|text| text.contains("tool-round budget"))),
             "the nudge rides history as a user row"
         );
+    }
+
+    /// A turn over `scripts` with the plan tool, an edit tool, and a
+    /// person who answers each card with `answers` in turn. The last
+    /// part names the cards there were.
+    fn planned_turn(
+        scripts: Vec<Vec<Event>>,
+        mode: PermissionMode,
+        waits: bool,
+        answers: Vec<PermissionDecision>,
+    ) -> (Vec<LoopEvent>, crate::PlanHandle, Vec<String>) {
+        let tools: [Arc<dyn Tool>; 2] = [
+            Arc::new(StubTool::new("plan", false, "unreachable")),
+            Arc::new(StubTool::new("edit_file", true, "edited")),
+        ];
+        let provider = Arc::new(ScriptedProvider {
+            seen: Default::default(),
+            scripts: std::sync::Mutex::new(scripts),
+        });
+        let history: SharedHistory = Default::default();
+        let (mut spec, broker) = turn(provider, registry(&tools), history, "go");
+        spec.permission_mode = mode;
+        spec.plan_waits = waits;
+        let plan = spec.plan.clone();
+        let answers = std::cell::RefCell::new(answers.into_iter());
+        let asked = std::cell::RefCell::new(Vec::new());
+        let events = drain(run_turn(spec), &broker, |call| {
+            asked.borrow_mut().push(call.name.clone());
+            answers.borrow_mut().next().expect("one card too many")
+        });
+        (events, plan, asked.into_inner())
+    }
+
+    fn plan_call(id: &str, state: &str) -> Event {
+        Event::ToolCall {
+            id: id.into(),
+            name: "plan".into(),
+            arguments: format!(
+                r#"{{"headline": "Fix it", "steps": [{{"text": "Edit a", "state": "{state}"}}]}}"#
+            ),
+        }
+    }
+
+    fn edit_call(id: &str) -> Event {
+        Event::ToolCall {
+            id: id.into(),
+            name: "edit_file".into(),
+            arguments: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn a_supervised_plan_waits_for_a_go_then_the_work_starts() {
+        let (events, plan, asked) = planned_turn(
+            vec![
+                vec![plan_call("p1", "todo"), Event::Done],
+                vec![plan_call("p2", "doing"), edit_call("e1"), Event::Done],
+                say("Done."),
+            ],
+            PermissionMode::Supervised,
+            true,
+            vec![PermissionDecision::Approve, PermissionDecision::Approve],
+        );
+        // Once for the plan, then only for the edit.
+        assert_eq!(asked, ["plan", "edit_file"]);
+        assert!(tool_result(&events, "plan").contains("the user said go"));
+        assert_eq!(plan.get().unwrap().steps[0].calls, ["e1"]);
+    }
+
+    #[test]
+    fn nothing_changes_before_the_go() {
+        let not_yet = PermissionDecision::Deny { feedback: None };
+        let (events, plan, asked) = planned_turn(
+            vec![
+                // An edit in the same reply, and one in the next.
+                vec![plan_call("p1", "todo"), edit_call("e1"), Event::Done],
+                vec![edit_call("e2"), Event::Done],
+                say("Waiting for you."),
+            ],
+            PermissionMode::Supervised,
+            true,
+            vec![not_yet],
+        );
+        assert_eq!(asked, ["plan"], "the edits never got a card");
+        assert!(tool_result(&events, "plan").contains("isn't ready"));
+        let refused = events
+            .iter()
+            .filter(|event| {
+                matches!(event, LoopEvent::ToolResult { name, result, .. }
+                    if name == "edit_file" && result.contains("waiting for the user's go"))
+            })
+            .count();
+        assert_eq!(refused, 2);
+        assert!(!plan.started());
+    }
+
+    #[test]
+    fn a_change_asked_of_the_plan_brings_it_back_for_a_go() {
+        let (events, plan, asked) = planned_turn(
+            vec![
+                vec![plan_call("p1", "todo"), Event::Done],
+                vec![plan_call("p2", "todo"), Event::Done],
+                say("On it."),
+            ],
+            PermissionMode::Supervised,
+            true,
+            vec![
+                PermissionDecision::Deny {
+                    feedback: Some("tests first".into()),
+                },
+                PermissionDecision::Approve,
+            ],
+        );
+        assert_eq!(asked, ["plan", "plan"]);
+        assert!(tool_result(&events, "plan").contains("tests first"));
+        assert!(plan.started());
+    }
+
+    #[test]
+    fn other_modes_and_no_terminal_start_at_once() {
+        for (mode, waits) in [
+            (PermissionMode::FullAccess, true),
+            (PermissionMode::Supervised, false),
+        ] {
+            let (_, plan, asked) = planned_turn(
+                vec![vec![plan_call("p1", "doing"), Event::Done], say("Done.")],
+                mode,
+                waits,
+                Vec::new(),
+            );
+            assert!(asked.is_empty());
+            assert!(plan.started());
+        }
+    }
+
+    #[test]
+    fn a_compacted_history_keeps_the_plan_as_it_stands() {
+        let plan = crate::PlanHandle::default();
+        plan.write(r#"{"steps": [{"text": "Build"}, {"text": "Test"}]}"#)
+            .unwrap();
+        let mut history = long_history();
+        for state in ["#1 [to do] Build", "#1 [done] Build"] {
+            compact_in_place(&mut history, 2_000).expect("compacts");
+            keep_plan(&mut history, &plan);
+            let digest = history[0].content.clone().unwrap();
+            assert_eq!(digest.matches("[the plan as it stands]").count(), 1);
+            assert!(digest.contains(state), "{digest}");
+            plan.write(r#"{"steps": [{"text": "Build", "state": "done"}, {"text": "Test"}]}"#)
+                .unwrap();
+            history.extend(long_history());
+        }
     }
 
     /// A steer landing on the budget boundary never dies there: it is

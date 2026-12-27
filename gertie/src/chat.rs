@@ -10,6 +10,7 @@ pub(crate) mod media;
 pub mod memory_panel;
 pub mod panes;
 pub mod pill;
+pub mod plan_view;
 mod retry;
 pub mod sent_view;
 pub mod shape;
@@ -155,6 +156,9 @@ const IDLE_PLACEHOLDER: &str = "Talk it through. / for commands, @ for files";
 /// meanings, stated where the keys are. Placeholders only render on
 /// an empty input, so the hint vanishes with anything typed.
 const STEER_PLACEHOLDER: &str = "Enter queues for after this turn · Ctrl+Enter steers it now";
+
+/// The same with a plan beside the words (#69).
+const PLAN_PLACEHOLDER: &str = "Ctrl+Enter steers it, or edit the plan";
 
 /// One rendered turn in the transcript. Plain messages keep their row in
 /// the session store (streaming updates land in SQLite without a row per
@@ -979,6 +983,14 @@ pub struct ChatView {
     /// The checkpoint a dot asked for (its question's row): the log
     /// scrolls to its separator on the next render (#98).
     pub(crate) scroll_to_checkpoint: Option<usize>,
+    /// The chat's plan (#69), shared with its running turn.
+    plan: gertie_core::PlanHandle,
+    /// The headline of the plan last shown: another one takes the tab.
+    plan_headline: Option<String>,
+    /// The field that adds a step, and the step being reworded.
+    plan_add: Option<Entity<InputState>>,
+    plan_reword: Option<(u32, Entity<InputState>)>,
+    work_tab: plan_view::WorkTab,
     /// What a clicked mark lit, and when.
     flash: Option<(crate::chat::panes::Flash, std::time::Instant)>,
     /// The setup the empty chat does when no endpoint exists.
@@ -1490,6 +1502,11 @@ impl ChatView {
             memory_popover_closed: None,
             model_card: false,
             steer_rows: Default::default(),
+            plan: Default::default(),
+            plan_headline: None,
+            plan_add: None,
+            plan_reword: None,
+            work_tab: Default::default(),
             model_card_closed: None,
             composer_stacked: false,
             words_tight: false,
@@ -1700,6 +1717,14 @@ impl ChatView {
     /// question is up), for tests.
     pub fn waiting_on_human_for_test(&self) -> bool {
         self.streaming && self.waiting_on_human()
+    }
+
+    /// The first numbered step of the work: `(number, row)`, for tests.
+    pub fn first_step_for_test(&self) -> Option<(usize, usize)> {
+        (0..self.turns.len()).find_map(|index| match &self.turns[index] {
+            Turn::Tool { .. } => Some((self.mark_of(index)?, index)),
+            _ => None,
+        })
     }
 
     /// How many turns the transcript holds, for tests and tooling.
@@ -2349,6 +2374,7 @@ impl ChatView {
         self.sync_queue();
         self.answered_from_column.clear();
         self.load_last_sent();
+        self.load_plan();
         self.rebuild_status_facts(cx);
         self.sync_list(cx);
     }
@@ -2551,7 +2577,7 @@ impl ChatView {
                 } if text.trim().is_empty() => continue,
                 Turn::Tool { call, .. } => {
                     return match self.kind_of_call(call) {
-                        shape::Kind::Quiet => continue,
+                        shape::Kind::Quiet | shape::Kind::Plan => continue,
                         shape::Kind::Ask | shape::Kind::Memory => false,
                         _ => true,
                     };
@@ -2667,6 +2693,10 @@ impl ChatView {
                     crate::chat::shape::Kind::Ask | crate::chat::shape::Kind::Memory
                 ) =>
                 {
+                    // A plan waits for a go in supervised mode only (#69).
+                    if call.name == gertie_core::PLAN_TOOL {
+                        return (self.mode != PermissionMode::Supervised).then_some(index);
+                    }
                     let tool = self.tools.get(&call.name)?;
                     let wire = gertie_core::ToolCall {
                         id: call.id.clone(),
@@ -2792,6 +2822,7 @@ impl ChatView {
         self.streaming_assistant = None;
         self.queued.clear();
         self.history.blocking_lock().clear();
+        self.load_plan();
         self.tool_starts.clear();
         self.close_turn_diff(cx);
         self.sync_list(cx);
@@ -2808,7 +2839,9 @@ impl ChatView {
     /// window handle captured at construction: both call sites (turn
     /// start, turn end) live in windowless async contexts.
     fn sync_composer_placeholder(&mut self, cx: &mut Context<Self>) {
-        let hint = if self.streaming {
+        let hint = if self.streaming && self.plan.exists() {
+            PLAN_PLACEHOLDER
+        } else if self.streaming {
             STEER_PLACEHOLDER
         } else {
             IDLE_PLACEHOLDER
@@ -6310,8 +6343,13 @@ impl ChatView {
         self.approval_replies
             .entry(index)
             .or_insert_with(|| {
-                let reply = cx
-                    .new(|cx| InputState::new(window, cx).placeholder("Or say what to do instead"));
+                let hint = match self.turns.get(index) {
+                    Some(Turn::Tool { call, .. }) if call.name == gertie_core::PLAN_TOOL => {
+                        "Or say what to change"
+                    }
+                    _ => "Or say what to do instead",
+                };
+                let reply = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
                 // Enter sends the correction. With nothing typed it does
                 // nothing: an empty no has its own button.
                 cx.subscribe(&reply, move |this, reply, event: &InputEvent, cx| {
@@ -6346,6 +6384,9 @@ impl ChatView {
             .unwrap_or_else(|| "fork".to_string());
         match self.store.fork_session(session_id, upto, &title) {
             Ok((new_id, _fork_point)) => {
+                // The plan as it was at that point goes along (#69).
+                let rows = self.store.load_messages(new_id).unwrap_or_default();
+                let _ = self.store.save_plan(new_id, self.plan_at(&rows).as_ref());
                 self.reload_lists();
                 self.switch_to_session(new_id, window, cx);
             }
@@ -6526,6 +6567,9 @@ impl ChatView {
             _ => Vec::new(),
         };
         *self.history.blocking_lock() = SessionStore::wire_history_from_rows(&prefix);
+        let plan = self.plan_at(&prefix);
+        self.plan.set(plan);
+        self.save_plan();
         // The expanded tool cards and unanswered reply boxes belonged
         // to turns the transcript no longer shows.
         self.expanded_tools.clear();
@@ -7483,6 +7527,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_header_slim();
         self.prepare_first_run(window, cx);
+        self.prepare_plan(window, cx);
         // Owned copy: the overlay below reads it after the mutable
         // cx borrows begin.
         let theme = cx.theme().clone();
@@ -7498,7 +7543,12 @@ impl Render for ChatView {
         // Under the fold width the work side never splits the window:
         // it opens over the words, beside its strip (#54). A call that
         // needs your OK is in the words, so nothing lies over them then.
-        let overlay = work_shown && narrow && self.approval_up.is_none();
+        // A plan that asks for its go is what the work side shows, so it
+        // may (#69).
+        let covers = self
+            .approval_up
+            .is_some_and(|(index, _)| self.plan_card() != Some(index));
+        let overlay = work_shown && narrow && !covers;
         let work_shown = work_shown && (overlay || !narrow);
         self.work_shown = work_shown;
         self.work_split = work_shown && !overlay;

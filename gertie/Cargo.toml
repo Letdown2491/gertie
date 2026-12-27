@@ -104,3 +104,9 @@ notify-rust = "4"
 # The headless UI harness: window.input()/press() to drive the real
 # widget tree without a display.
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+# The same windows as pictures: with GERTIE_SHOTS set, `shoot` in a UI
+# test saves what the window shows. Both are in the tree already, under
+# the kit.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui-pre-platform = { version = "=0.3.14", default-features = false, features = ["test-support"] }
+gpui-pre-wgpu = { version = "=0.3.14", default-features = false, features = ["test-support"] }

@@ -152,6 +152,7 @@ pub fn run(
         context_window,
         session,
         prompt,
+        interactive && !yes,
         &mut decide,
     );
     match outcome {
@@ -183,10 +184,15 @@ pub(crate) fn drive_turn(
     context_window: Option<u64>,
     session: SessionId,
     prompt: String,
+    plan_waits: bool,
     decide: &mut dyn FnMut(&gertie_core::ToolCall) -> PermissionDecision,
 ) -> (Outcome, String) {
     let history = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let plan = gertie_core::PlanHandle::default();
     let stream = gertie_core::run_turn(gertie_core::TurnSpec {
+        plan: plan.clone(),
+        // Someone must be there to say go.
+        plan_waits,
         provider,
         tools: boot.tools.clone(),
         history,
@@ -241,6 +247,7 @@ pub(crate) fn drive_turn(
         &boot.broker,
         &boot.store,
         session,
+        &plan,
         decide,
     )
 }
@@ -274,6 +281,7 @@ pub(crate) fn pump(
     broker: &Arc<PermissionBroker>,
     store: &Arc<SessionStore>,
     session: SessionId,
+    plan: &gertie_core::PlanHandle,
     decide: &mut dyn FnMut(&gertie_core::ToolCall) -> PermissionDecision,
 ) -> (Outcome, String) {
     // Assistant text accumulates until a shape change, then lands as one
@@ -357,7 +365,18 @@ pub(crate) fn pump(
                         .remove(&call_id)
                         .map(|(_, arguments)| arguments)
                         .unwrap_or_else(|| "{}".into());
-                    eprintln!("· {} → {}", name, brief(&result));
+                    match plan.get().filter(|_| name == gertie_core::PLAN_TOOL) {
+                        // The plan (#69), as it stands after the call.
+                        Some(plan) if !result.starts_with("error:") => {
+                            eprintln!("{}", plan_lines(&plan));
+                        }
+                        _ => eprintln!("· {} → {}", name, brief(&result)),
+                    }
+                    // The app opens this session with its plan, the
+                    // calls of each step included.
+                    if let Some(plan) = plan.get() {
+                        let _ = store.save_plan(session, Some(&plan));
+                    }
                     // The same attachments dir the app files a tool's
                     // images in (#50): a headless session reloads in
                     // the app with them.
@@ -489,6 +508,16 @@ fn ask_permission(
     decide(call)
 }
 
+/// The plan's steps and their states, for stderr.
+fn plan_lines(plan: &gertie_core::Plan) -> String {
+    let (done, all) = plan.count();
+    let mut lines = vec![format!("· plan, {done} of {all} done: {}", plan.headline)];
+    for step in &plan.steps {
+        lines.push(format!("  [{}] {}", step.state.words(), step.text));
+    }
+    lines.join("\n")
+}
+
 /// One line summarizing a tool result for stderr.
 fn brief(result: &str) -> String {
     let first = result.lines().next().unwrap_or("").trim();
@@ -498,6 +527,14 @@ fn brief(result: &str) -> String {
 /// What the human sees before deciding: the command for bash, the path
 /// for file tools, the raw arguments otherwise.
 fn describe(call: &gertie_core::ToolCall) -> String {
+    if call.name == gertie_core::PLAN_TOOL
+        && let Some(plan) = gertie_core::Plan::replay(
+            None,
+            [(call.name.as_str(), "", call.arguments.as_str(), "")],
+        )
+    {
+        return format!("start this plan?\n{}", plan_lines(&plan));
+    }
     let parsed: Option<serde_json::Value> = serde_json::from_str(&call.arguments).ok();
     let summary = match &parsed {
         Some(value) => {
@@ -659,6 +696,20 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::Future;
     use std::pin::Pin;
+
+    #[test]
+    fn the_plan_prints_its_steps_and_their_states() {
+        let plan = gertie_core::PlanHandle::default();
+        plan.write(
+            r#"{"headline": "Fix it", "steps": [
+                {"text": "Read", "state": "done"}, {"text": "Build", "state": "doing"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_lines(&plan.get().unwrap()),
+            "· plan, 1 of 2 done: Fix it\n  [done] Read\n  [doing] Build"
+        );
+    }
 
     /// The --yes footgun's guard, end to end: a scratch repo with a
     /// commit passes, the same repo with an uncommitted change
@@ -919,6 +970,7 @@ mod tests {
             &broker,
             &store,
             session,
+            &gertie_core::PlanHandle::default(),
             &mut |call| {
                 approvals += 1;
                 assert_eq!(call.name, "fake_write");
@@ -989,6 +1041,7 @@ mod tests {
             &broker,
             &store,
             session,
+            &gertie_core::PlanHandle::default(),
             &mut |_| {
                 approvals += 1;
                 PermissionDecision::Deny { feedback: None }

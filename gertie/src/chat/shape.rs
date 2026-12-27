@@ -22,6 +22,8 @@ pub enum Kind {
     Run,
     /// A subagent run.
     Worker,
+    /// The plan (#69): on the work side's own tab, asked for in the words.
+    Plan,
     /// Bookkeeping the human never needs to see (the status tool,
     /// skill loading).
     Quiet,
@@ -43,7 +45,7 @@ impl Kind {
             Kind::Edit | Kind::Worker => Stage::Change,
             Kind::Check => Stage::Verify,
             Kind::Explore | Kind::Memory | Kind::Run => Stage::Understand,
-            Kind::Ask | Kind::Quiet => Stage::None,
+            Kind::Ask | Kind::Plan | Kind::Quiet => Stage::None,
         }
     }
 }
@@ -127,6 +129,7 @@ pub fn kind_of(name: &str, arguments: &str, verify: Option<&str>) -> Kind {
                 Kind::Run
             }
         }
+        gertie_core::PLAN_TOOL => Kind::Plan,
         "status" | "load_skill" => Kind::Quiet,
         // A post changes the world outside: a numbered step (#108).
         // A drawing makes something: a step, never a look.

@@ -32,9 +32,26 @@ impl ChatView {
         // folded, a run of steps leaves one quiet line of counts where
         // it happened. Everything else renders nothing, the list's
         // index space is the turns'.
+        if let Turn::Message {
+            role: Role::User,
+            text,
+            ..
+        } = &self.turns[index]
+            && let Some(words) = gertie_core::plan::edit_words(text)
+        {
+            return words_row(super::plan_view::edit_row(words, cx));
+        }
         if let Turn::Tool { call, status, .. } = &self.turns[index] {
             match self.kind_of_call(call) {
                 super::shape::Kind::Ask => {}
+                // A plan is on the work side; here it only asks (#69).
+                super::shape::Kind::Plan => {
+                    if !matches!(status, ToolStatus::Pending(_)) {
+                        return div().w_full().into_any_element();
+                    }
+                    self.approval_reply_for(index, window, cx);
+                    return words_row(self.render_plan_card(index, cx));
+                }
                 super::shape::Kind::Memory if call.name == "memory_proposal" => {
                     return match self.render_proposal_seal(index, cx) {
                         Some(seal) => words_row(seal),
@@ -765,7 +782,7 @@ impl ChatView {
 }
 
 /// The widest a person's message runs before it wraps.
-const BUBBLE_WIDTH: f32 = 430.;
+pub(crate) const BUBBLE_WIDTH: f32 = 430.;
 
 /// A row of the words pane: its margins (#54), and all the room between
 /// them. A reading cap has been tried twice and cramped wide windows.

@@ -99,8 +99,13 @@ pub struct SeamState {
 /// or a paragraph in the words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flash {
-    Card { start: usize, number: usize },
+    Card {
+        start: usize,
+        number: usize,
+    },
     Paragraph(usize),
+    /// A step of the plan, by its id.
+    Step(u32),
 }
 
 /// A memory proposal seal's three answers.
@@ -122,7 +127,12 @@ pub(crate) struct WorkView {
 }
 
 /// A numbered mark: outlined when done, filled blue while live.
-pub(crate) fn mark(number: usize, state: MarkState, on_ink: bool, pal: Palette) -> Div {
+pub(crate) fn mark(
+    number: impl std::fmt::Display,
+    state: MarkState,
+    on_ink: bool,
+    pal: Palette,
+) -> Div {
     let color = match state {
         MarkState::Rest if on_ink => pal.ink_muted,
         MarkState::Rest => pal.text_muted,
@@ -566,19 +576,27 @@ impl ChatView {
         kind
     }
 
-    /// The span of rows a turn covers: after the user message at or
-    /// before `index`, up to the next user message.
-    pub(crate) fn span_around(&self, index: usize) -> (usize, usize) {
-        // A steer is the human's words inside a running turn, not the
-        // start of a new one: the turn's work spans across it.
-        let is_user = |turn: &Turn| match turn {
+    /// Whether a row starts a turn. A steer is the human's words inside
+    /// a running one, and so is an edit to the plan: the turn's work
+    /// spans across both.
+    pub(crate) fn opens_turn(&self, turn: &Turn) -> bool {
+        match turn {
             Turn::Message {
                 role: Role::User,
                 db_id,
-                ..
-            } => !db_id.is_some_and(|id| self.steer_rows.contains(&id)),
+                text,
+            } => {
+                !db_id.is_some_and(|id| self.steer_rows.contains(&id))
+                    && gertie_core::plan::edit_words(text).is_none()
+            }
             _ => false,
-        };
+        }
+    }
+
+    /// The span of rows a turn covers: after the user message at or
+    /// before `index`, up to the next user message.
+    pub(crate) fn span_around(&self, index: usize) -> (usize, usize) {
+        let is_user = |turn: &Turn| self.opens_turn(turn);
         let start = self.turns[..index.min(self.turns.len())]
             .iter()
             .rposition(is_user)
@@ -612,7 +630,7 @@ impl ChatView {
                 Turn::Tool { call, status, .. } => {
                     let kind = self.kind_of_call(call);
                     let pending = matches!(status, ToolStatus::Pending(_))
-                        && !matches!(kind, Kind::Ask | Kind::Memory);
+                        && !matches!(kind, Kind::Ask | Kind::Memory | Kind::Plan);
                     let number = (kind.numbered() || pending)
                         .then(|| numbering.next(kind, shape::path_of(&call.arguments).as_deref()));
                     Some(shape::Item {
@@ -743,6 +761,7 @@ impl ChatView {
         let (start, _) = self.span_around(call);
         self.scroll_to_call = Some(call);
         self.open_work();
+        self.work_tab = super::plan_view::WorkTab::Work;
         self.flash = Some((Flash::Card { start, number }, std::time::Instant::now()));
         self.schedule_flash_end(cx);
         cx.notify();
@@ -759,7 +778,7 @@ impl ChatView {
         }
     }
 
-    fn schedule_flash_end(&self, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_flash_end(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(FLASH).await;
             let _ = this.update(cx, |this, cx| {
@@ -1087,7 +1106,13 @@ impl ChatView {
             }
             cursor = earlier_start;
         }
-        None
+        // No work yet, but a plan to show (#69).
+        self.plan.exists().then_some(WorkView {
+            start,
+            end,
+            running: false,
+            shape,
+        })
     }
 
     /// A turn in one sentence, for the header and its separator in the
@@ -1188,7 +1213,7 @@ impl ChatView {
             .iter()
             .filter(|turn| {
                 matches!(turn, Turn::Tool { call, status: ToolStatus::Pending(_), .. }
-                    if !matches!(self.kind_of_call(call), Kind::Ask | Kind::Memory))
+                    if !matches!(self.kind_of_call(call), Kind::Ask | Kind::Memory | Kind::Plan))
             })
             .count();
         if waiting > 0 {
@@ -1876,8 +1901,12 @@ impl ChatView {
             .as_deref()
             .map(|next| format!("Then: {}", clip(next)));
         if self.streaming {
-            let now = if self.waiting_on_human() {
+            let now = if self.plan_card().is_some() {
+                "Waiting for your go".to_string()
+            } else if self.waiting_on_human() {
                 "Waiting on you".to_string()
+            } else if let Some(step) = self.plan.get().as_ref().and_then(gertie_core::Plan::doing) {
+                clip(&step.text.replace('`', ""))
             } else if let Some(goal) = self.status_facts.goal.as_deref() {
                 clip(goal)
             } else {
@@ -1915,7 +1944,23 @@ impl ChatView {
         let slim_sentence = sentence.clone();
         // The header states the work in counts, not prose (#redesign
         // frame B/K): "4 steps, 2 files changed" over the check line.
-        let (headline, head_status) = self.work_headline(&view, pal);
+        let plan = self.plan.get();
+        let shown = plan
+            .as_ref()
+            .filter(|_| self.work_tab == super::plan_view::WorkTab::Plan);
+        let (headline, head_status) = match shown {
+            Some(plan) => {
+                let (headline, status) = self.plan_header(plan);
+                let status = div()
+                    .font_family(ink::SANS)
+                    .text_size(px(12.))
+                    .text_color(pal.ink_muted)
+                    .child(status)
+                    .into_any_element();
+                (headline, Some(status))
+            }
+            None => self.work_headline(&view, pal),
+        };
         let header_line = v_flex()
             .gap_1()
             .child(
@@ -1929,7 +1974,7 @@ impl ChatView {
             .into_any_element();
         let counts = format!("{} changed · {} read", changed, read);
         let learned = self.learned_line(view.start, view.end, pal, cx);
-        let header = if self.header_slim {
+        let header = if self.header_slim && shown.is_none() {
             // Scrolled up (#105): the now line, or what the turn left
             // behind, and the counts, one row.
             h_flex()
@@ -1938,7 +1983,8 @@ impl ChatView {
                 .items_center()
                 .gap_3()
                 .px(px(WORK_PAD))
-                .border_b_1()
+                // The tabs under it bring the line.
+                .when(plan.is_none(), |header| header.border_b_1())
                 .border_color(pal.ink_line)
                 .child(
                     div()
@@ -1972,7 +2018,7 @@ impl ChatView {
                 .px(px(WORK_PAD))
                 .pt(px(20.))
                 .pb(px(12.))
-                .border_b_1()
+                .when(plan.is_none(), |header| header.border_b_1())
                 .border_color(pal.ink_line)
                 .child(
                     h_flex()
@@ -2005,17 +2051,28 @@ impl ChatView {
                 )
                 // The list names every file, so the header carries no chips
                 // (#101): the now line while running, nothing more when done.
-                .when(view.running && !self.waiting_on_human(), |header| {
-                    header.child(self.render_now_line(&view, pal))
-                })
+                .when(
+                    view.running && shown.is_none() && !self.waiting_on_human(),
+                    |header| header.child(self.render_now_line(&view, pal)),
+                )
         };
 
-        let body = v_flex()
-            .id("work-body")
-            .flex_1()
-            .min_h_0()
-            .child(self.render_session_log(&view, cx));
-        let foot = self.render_work_foot(&view, changed, pal, cx);
+        let tabs = self.render_work_tabs(&view, pal, cx);
+        let (body, foot) = match shown {
+            Some(plan) => (
+                self.render_plan(plan, pal, cx),
+                self.render_plan_foot(plan, pal, cx),
+            ),
+            None => (
+                v_flex()
+                    .id("work-body")
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_session_log(&view, cx))
+                    .into_any_element(),
+                self.render_work_foot(&view, changed, pal, cx),
+            ),
+        };
         v_flex()
             .id("work-pane")
             .test_support()
@@ -2027,6 +2084,7 @@ impl ChatView {
             .border_color(pal.ink_line)
             .text_color(pal.ink_text)
             .child(header)
+            .children(tabs)
             .child(body)
             .child(foot)
             .into_any_element()
@@ -2211,7 +2269,9 @@ impl ChatView {
                     role: Role::User,
                     db_id: Some(_),
                     text,
-                } => Some((index, text.lines().next().unwrap_or_default().to_string())),
+                } if self.opens_turn(turn) => {
+                    Some((index, text.lines().next().unwrap_or_default().to_string()))
+                }
                 _ => None,
             })
             .collect()
@@ -2231,10 +2291,11 @@ impl ChatView {
                 .border_color(pal.ink_line)
                 .into_any_element();
         }
-        let has_work = self.turns.iter().any(|turn| match turn {
-            Turn::Tool { call, .. } => self.kind_of_call(call).numbered(),
-            _ => false,
-        });
+        let has_work = self.plan.exists()
+            || self.turns.iter().any(|turn| match turn {
+                Turn::Tool { call, .. } => self.kind_of_call(call).numbered(),
+                _ => false,
+            });
         // The strip's words (#redesign frame A): "the work", with what
         // the last turn did under it, not the old "last / work".
         let strip_meta = self.work_view().map(|view| {

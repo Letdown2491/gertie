@@ -26,6 +26,26 @@ fn settle(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
     }
 }
 
+/// Where to save pictures of the windows, when someone wants to look:
+/// `GERTIE_SHOTS=dir`, with one of the `pictures_` tests.
+fn shots() -> Option<std::path::PathBuf> {
+    std::env::var_os("GERTIE_SHOTS").map(Into::into)
+}
+
+/// No display and no text shaping, unless pictures are wanted.
+fn headless() -> HeadlessAppContext {
+    let assets = Arc::new(gpui_kit::assets::Assets);
+    #[cfg(target_os = "linux")]
+    if shots().is_some() {
+        return HeadlessAppContext::with_platform(
+            Arc::new(gpui_wgpu::CosmicTextSystem::new("Inter")),
+            assets,
+            gpui_platform::current_headless_renderer,
+        );
+    }
+    HeadlessAppContext::with_asset_source(Arc::new(NoopTextSystem), assets)
+}
+
 struct Fixture {
     cx: HeadlessAppContext,
     window: WindowHandle<Root>,
@@ -105,17 +125,23 @@ fn fixture_full(
     // The memory store (None = no memory in the view).
     memory: Option<Arc<gertie_core::MemoryStore>>,
 ) -> Fixture {
-    let mut cx = HeadlessAppContext::with_asset_source(
-        Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
-    );
+    let mut cx = headless();
     cx.update(|cx| {
         gpui_kit::init(cx);
         // The defaults the app would read from keymap.toml, the
         // fixture binds them directly, no filesystem.
         gertie::chat::bind_chat_keys(cx);
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        let dark = gpui_kit::component::ThemeMode::Dark;
+        if shots().is_some() {
+            gertie::ink::install(dark, cx);
+        } else {
+            gpui_kit::component::Theme::change(dark, None, cx);
+        }
     });
+    let window_size = match shots() {
+        Some(_) => size(px(1440.), px(900.)),
+        None => size(px(900.), px(640.)),
+    };
     let mut view_entity = None;
     let guard = guard.unwrap_or_else(|| Arc::new(|_, _, _| Ok(())));
     let root = workspace
@@ -132,7 +158,7 @@ fn fixture_full(
         }
     }
     let window = cx
-        .open_window(size(px(900.), px(640.)), |window, cx| {
+        .open_window(window_size, |window, cx| {
             let view = cx.new(|cx| {
                 let panel = cx.new(|_| {
                     gertie::settings_edit::SettingsPanelView::new(
@@ -245,6 +271,20 @@ fn fixture_built(
 }
 
 impl Fixture {
+    /// Saves what the window shows as `name`.png, when pictures are
+    /// wanted.
+    fn shoot(&mut self, name: &str) {
+        let Some(dir) = shots() else { return };
+        settle(&mut self.cx, self.window.into());
+        let picture = self
+            .cx
+            .capture_screenshot(self.window.into())
+            .expect("a picture of the window");
+        picture
+            .save(dir.join(format!("{name}.png")))
+            .expect("a file for the picture");
+    }
+
     fn act(&mut self, f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App)) {
         let window = self.window;
         self.cx
@@ -10062,4 +10102,253 @@ fn the_first_think_shows_before_any_step() {
         line(&mut fixture)
     );
     fixture.act(|window, _| assert!(window.try_find("now-row").is_some()));
+}
+
+const LOOK: &str = r#"{"path": "Cargo.toml"}"#;
+
+/// A chat whose model proposes a three-step plan, then works on it: the
+/// plan, a note of its own, the plan moved along, and its last words.
+fn planning_fixture(store: Arc<SessionStore>, tool: &str, arguments: &str) -> Fixture {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    let plan = |states: [&str; 3]| {
+        let steps: Vec<String> = ["Read the code", "Change it", "Test it"]
+            .iter()
+            .zip(states)
+            .map(|(text, state)| format!(r#"{{"text": "{text}", "state": "{state}"}}"#))
+            .collect();
+        format!(
+            "[[steps]]\ntext = ''\n[[steps.tool_calls]]\nname = \"plan\"\n\
+             arguments = '{{\"headline\": \"Fix the thing\", \"steps\": [{}]}}'\n\n",
+            steps.join(", ")
+        )
+    };
+    let look = format!(
+        "[[steps]]\ntext = ''\n[[steps.tool_calls]]\nname = \"{tool}\"\n\
+         arguments = '{arguments}'\n\n"
+    );
+    std::fs::write(
+        scenarios.path().join("plans.toml"),
+        [
+            plan(["todo", "todo", "todo"]),
+            plan(["doing", "todo", "todo"]),
+            look,
+            plan(["done", "doing", "todo"]),
+            "[[steps]]\ntext = 'On it.'\n".to_string(),
+        ]
+        .concat(),
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "plans".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let mut fixture = fixture_built(
+        store,
+        None,
+        None,
+        None,
+        Some(provider),
+        None,
+        vec![Arc::new(gertie_tools::PlanTool)],
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios];
+    fixture
+}
+
+fn say_go(fixture: &mut Fixture) {
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+}
+
+fn saved_plan(fixture: &Fixture) -> gertie_core::Plan {
+    let session = fixture.store.list_sessions().expect("sessions")[0].id;
+    fixture.store.plan(session).expect("a saved plan")
+}
+
+fn step_texts(plan: &gertie_core::Plan) -> Vec<&str> {
+    plan.steps.iter().map(|step| step.text.as_str()).collect()
+}
+
+/// #69: a supervised plan asks for its go on one card, can be changed
+/// while it waits, and starts as changed. Its steps carry the work done
+/// for them, and it is there after a restart.
+#[test]
+fn a_plan_waits_can_be_changed_starts_and_survives_a_restart() {
+    let store = Arc::new(memory_store());
+    let mut fixture = planning_fixture(store.clone(), "read_file", LOOK);
+    say_go(&mut fixture);
+    pump_until_asked(&mut fixture);
+    assert!(!saved_plan(&fixture).started);
+
+    // Folded, the card itself lists what would start.
+    fixture.act(|window, cx| {
+        assert!(window.try_find("plan-card-steps").is_some());
+        assert!(window.try_find("plan-body").is_none());
+        window.click("plan-card-open", cx);
+    });
+    pump(&mut fixture, 3);
+    fixture.act(|window, cx| window.click("plan-cross-3", cx));
+    fixture.act(|window, cx| window.click("plan-add", cx));
+    fixture.act(|window, cx| {
+        window.input("Write it down", cx);
+        window.press("enter", cx);
+    });
+    let plan = saved_plan(&fixture);
+    assert_eq!(
+        step_texts(&plan),
+        ["Read the code", "Change it", "Test it", "Write it down"]
+    );
+    assert!(plan.steps[2].crossed && plan.steps[3].yours);
+
+    // The plan lies over its card in a narrow window: it has the go too.
+    fixture.act(|window, cx| window.click("plan-start", cx));
+    pump_until_done(&mut fixture);
+    let plan = saved_plan(&fixture);
+    assert!(plan.started && plan.steps[2].crossed);
+    assert_eq!(plan.count(), (1, 3));
+    assert_eq!(plan.steps[0].calls.len(), 1, "the read belongs to step 1");
+
+    // Each edit reached the turn as one message, and shows as an edit.
+    let session = fixture.store.list_sessions().unwrap()[0].id;
+    let edits: Vec<String> = fixture
+        .store
+        .load_messages(session)
+        .unwrap()
+        .iter()
+        .filter_map(|row| gertie_core::plan::edit_words(&row.content).map(str::to_string))
+        .collect();
+    assert_eq!(
+        edits,
+        ["Crossed out \"Test it\".", "Added \"Write it down\"."]
+    );
+
+    let restarted = &mut fixture_with_store(store);
+    restarted.act(|window, cx| window.click("work-open", cx));
+    pump(restarted, 3);
+    restarted.act(|window, _| {
+        assert!(window.try_find("plan-body").is_some(), "back on the plan");
+        assert!(window.try_find("plan-step-4").is_some());
+    });
+}
+
+/// #69: a step's number opens its work, and the work links back.
+#[test]
+fn a_step_and_its_work_link_both_ways() {
+    let mut fixture = planning_fixture(Arc::new(memory_store()), "read_file", LOOK);
+    say_go(&mut fixture);
+    pump_until_asked(&mut fixture);
+    fixture.act(|window, cx| window.click("approve-1", cx));
+    pump_until_done(&mut fixture);
+    fixture.act(|window, cx| window.click("work-open", cx));
+    pump(&mut fixture, 3);
+    let work = view_state(&mut fixture, |view| view.first_step_for_test());
+    let (number, row) = work.expect("a numbered step");
+    fixture.act(|window, cx| {
+        window.click(
+            SharedString::from(format!("plan-work-1-{number}-{row}")),
+            cx,
+        )
+    });
+    pump(&mut fixture, 3);
+    fixture.act(|window, cx| {
+        assert!(window.try_find("plan-body").is_none(), "the work shows");
+        window.click(SharedString::from(format!("plan-link-{row}")), cx);
+    });
+    pump(&mut fixture, 3);
+    fixture.act(|window, _| assert!(window.try_find("plan-body").is_some()));
+}
+
+/// #69: "Not yet" starts nothing and keeps the plan, which the work side
+/// can start later. Moving a step and rewording one hold between turns.
+#[test]
+fn a_plan_left_for_later_keeps_its_edits_and_starts_from_the_work_side() {
+    let mut fixture = planning_fixture(Arc::new(memory_store()), "read_file", LOOK);
+    say_go(&mut fixture);
+    pump_until_asked(&mut fixture);
+    fixture.act(|window, cx| window.click("deny-1", cx));
+    // The script goes on to call `plan` again: not yet, again.
+    pump_until_asked(&mut fixture);
+    let card = view_state(&mut fixture, |view| view.turn_count_for_test()) - 1;
+    fixture.act(|window, cx| window.click(SharedString::from(format!("deny-{card}")), cx));
+    pump_until_asked(&mut fixture);
+    let card = view_state(&mut fixture, |view| view.turn_count_for_test()) - 1;
+    fixture.act(|window, cx| window.click(SharedString::from(format!("deny-{card}")), cx));
+    pump_until_done(&mut fixture);
+    assert!(!saved_plan(&fixture).started);
+
+    fixture.act(|window, cx| window.click("work-open", cx));
+    pump(&mut fixture, 3);
+    // Step 1 is done by the script's last word; the others can move.
+    fixture.act(|window, cx| window.drag_to("plan-step-3", "plan-step-2", cx));
+    fixture.act(|window, cx| window.click("plan-edit-3", cx));
+    fixture.act(|window, cx| {
+        window.input(" twice", cx);
+        window.press("enter", cx);
+    });
+    let plan = saved_plan(&fixture);
+    assert_eq!(
+        step_texts(&plan),
+        ["Read the code", "Test it twice", "Change it"]
+    );
+    // Escape leaves a step as it was.
+    fixture.act(|window, cx| window.click("plan-edit-3", cx));
+    fixture.act(|window, cx| {
+        window.input(" and more", cx);
+        window.press("escape", cx);
+    });
+    assert_eq!(saved_plan(&fixture).steps[1].text, "Test it twice");
+
+    fixture.act(|window, cx| window.click("plan-start", cx));
+    pump(&mut fixture, 3);
+    assert!(saved_plan(&fixture).started);
+    let session = fixture.store.list_sessions().unwrap()[0].id;
+    let rows = fixture.store.load_messages(session).unwrap();
+    assert!(rows.iter().any(|row| row.content == "Start the plan."));
+}
+
+/// Pictures of the Plan view, to hold against its mockups.
+#[test]
+#[ignore = "saves pictures: set GERTIE_SHOTS"]
+fn pictures_of_the_plan() {
+    let mut fixture = planning_fixture(
+        Arc::new(memory_store()),
+        "bash",
+        r#"{"command": "echo hi"}"#,
+    );
+    fixture.act(|window, cx| window.click("sidebar-collapse", cx));
+    say_go(&mut fixture);
+    pump_until_asked(&mut fixture);
+    fixture.shoot("plan-folded");
+    fixture.act(|window, cx| window.click("plan-card-open", cx));
+    fixture.act(|window, cx| window.hover("plan-step-2", cx));
+    fixture.shoot("plan-go");
+    fixture.act(|window, cx| window.click("approve-1", cx));
+    pump_until_asked(&mut fixture);
+    fixture.act(|window, cx| window.click("plan-cross-3", cx));
+    fixture.act(|window, cx| window.click("plan-add", cx));
+    fixture.act(|window, cx| {
+        window.input("`gertie run` prints the steps", cx);
+        window.press("enter", cx);
+    });
+    fixture.shoot("plan-waits");
+    let card = view_state(&mut fixture, |view| view.turn_count_for_test()) - 1;
+    fixture.act(|window, cx| window.click(SharedString::from(format!("approve-{card}")), cx));
+    pump_until_done(&mut fixture);
+    fixture.shoot("plan-ran");
+    fixture.act(|window, cx| window.click("work-tab-work", cx));
+    fixture.shoot("plan-work-tab");
 }

@@ -14,7 +14,7 @@ use gpui_kit::{Div, HighlightStyle, StyledText};
 const SETTLED: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// A label's `code` spans without their backticks, and where they were.
-fn spans_out(label: &str) -> (String, Vec<std::ops::Range<usize>>) {
+pub(super) fn spans_out(label: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let mut text = String::with_capacity(label.len());
     let mut spans = Vec::new();
     for (at, part) in label.split('`').enumerate() {
@@ -28,10 +28,15 @@ fn spans_out(label: &str) -> (String, Vec<std::ops::Range<usize>>) {
 }
 
 /// The frame of a card that asks: its number in amber, then the rest.
-fn asking_card(id: String, number: Option<usize>, ground: gpui_kit::Hsla, pal: Palette) -> Div {
+pub(super) fn asking_card(
+    id: String,
+    number: Option<usize>,
+    ground: gpui_kit::Hsla,
+    pal: Palette,
+) -> Div {
     let dot = match number {
         Some(number) => mark(number, MarkState::Waiting, false, pal),
-        None => mark(0, MarkState::Waiting, false, pal),
+        None => mark("?", MarkState::Waiting, false, pal),
     };
     h_flex()
         .w_full()
@@ -94,6 +99,10 @@ impl ChatView {
     /// Escape refuses the waiting call, with the reply when one is
     /// typed.
     pub(crate) fn refuse_with_escape(&mut self, cx: &mut Context<Self>) {
+        // A step being reworded is what Escape is about.
+        if self.drop_reword(cx) {
+            return;
+        }
         if let Some(index) = self.answerable() {
             self.reply_tool(index, cx);
             cx.notify();

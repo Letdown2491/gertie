@@ -91,6 +91,8 @@ impl ChatView {
             design: self.design.settings.clone(),
             tool_guidance: self.tool_guidance,
             workspace_state: self.workspace_state_source(),
+            plan: self.plan.clone(),
+            plan_waits: true,
         });
         self.streaming = true;
         // A new turn stops any turn-boundary pass (#124), and a
@@ -394,7 +396,11 @@ impl ChatView {
                 // Steers the loop never read (sent in the instant
                 // after its last look) aren't lost: they lead the next
                 // message, or join the held queue after a stop.
-                let unread = std::mem::take(&mut this.steers_in_flight);
+                // An edit to the plan is not a request: it waits in the
+                // plan for the next one (#69).
+                let mut unread = std::mem::take(&mut this.steers_in_flight);
+                unread.retain(|text| gertie_core::plan::edit_words(text).is_none());
+                this.save_plan();
                 // No running cards survive the turn, and the composer's
                 // ghost text goes back to inviting a message, unless a
                 // queued follow-up re-opens the turn below, which swaps
@@ -654,6 +660,10 @@ impl ChatView {
             // The ask's card is the question itself; "waiting on you"
             // on top would read "waiting on you: asking you".
             self.set_activity(label);
+        } else if call.name == gertie_core::PLAN_TOOL {
+            self.set_activity("Waiting for your go".to_string());
+            self.note_plan_written(cx);
+            self.work_tab = super::plan_view::WorkTab::Plan;
         } else {
             self.set_activity(format!("Waiting on you: {label}"));
         }
@@ -755,6 +765,12 @@ impl ChatView {
         // last-rendered state until some other repaint happens (the
         // live-update bug the hand test caught).
         self.fold_status_tool(name, arguments, result);
+        if name == gertie_core::PLAN_TOOL {
+            self.note_plan_written(cx);
+        } else if self.plan.exists() {
+            // The call joined the step it was made for.
+            self.save_plan();
+        }
         cx.notify();
 
         // A tool's images (#50) land beside the user's attachments;
@@ -904,7 +920,11 @@ impl ChatView {
         // No activity change, a steer doesn't alter what's happening,
         // but the quiet gauge restarts all the same: something happened.
         self.last_event_at = Instant::now();
-        self.fold_status_user(text);
+        if gertie_core::plan::edit_words(text).is_some() {
+            self.save_plan();
+        } else {
+            self.fold_status_user(text);
+        }
         cx.notify();
         let db_id = match self.session_id {
             Some(session_id) => {

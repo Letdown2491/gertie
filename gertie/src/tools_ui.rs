@@ -183,6 +183,7 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                     format!("Asked you \u{201c}{question}\u{201d}"),
                 )
             }
+            gertie_core::PLAN_TOOL => tense("Writing the plan".into(), "Updated the plan".into()),
             "status" => {
                 let next = short(&field("next"), 96);
                 if next.is_empty() {

@@ -272,7 +272,7 @@ impl ChatView {
             };
             // Asks and memory live in the words; bookkeeping nowhere.
             let pending = matches!(status, ToolStatus::Pending(_));
-            if matches!(item.kind, Kind::Ask | Kind::Memory)
+            if matches!(item.kind, Kind::Ask | Kind::Memory | Kind::Plan)
                 || (item.kind == Kind::Quiet && !pending)
             {
                 continue;
@@ -533,16 +533,7 @@ impl ChatView {
             .turns
             .iter()
             .enumerate()
-            .filter_map(|(index, turn)| {
-                matches!(
-                    turn,
-                    Turn::Message {
-                        role: Role::User,
-                        ..
-                    }
-                )
-                .then_some(index)
-            })
+            .filter_map(|(index, turn)| self.opens_turn(turn).then_some(index))
             .collect();
         questions
             .iter()
@@ -743,17 +734,21 @@ impl ChatView {
     /// calls and empty replies neither start nor end a run.
     fn step_run(&self, index: usize) -> Option<std::ops::Range<usize>> {
         // Some(true): a step. Some(false): the run ends. None: neither.
-        let step = |turn: &Turn| match turn {
-            Turn::Tool { call, .. } => match self.kind_of_call(call) {
-                Kind::Quiet => None,
-                kind => Some(!matches!(kind, Kind::Ask | Kind::Memory)),
-            },
-            Turn::Message {
-                role: Role::Assistant,
-                text,
-                ..
-            } if text.trim().is_empty() => None,
-            _ => Some(false),
+        let step = |turn: &Turn| {
+            match turn {
+                Turn::Tool { call, status, .. } => match self.kind_of_call(call) {
+                    // A plan moved along says nothing here; one that asks does.
+                    Kind::Plan => matches!(status, ToolStatus::Pending(_)).then_some(false),
+                    Kind::Quiet => None,
+                    kind => Some(!matches!(kind, Kind::Ask | Kind::Memory)),
+                },
+                Turn::Message {
+                    role: Role::Assistant,
+                    text,
+                    ..
+                } if text.trim().is_empty() => None,
+                _ => Some(false),
+            }
         };
         if step(self.turns.get(index)?) != Some(true)
             || self.turns[..index].iter().rev().find_map(step) == Some(true)
@@ -802,7 +797,7 @@ impl ChatView {
             };
             let kind = self.kind_of_call(call);
             let failed = super::panes::result_failed(result);
-            if failed && kind != Kind::Quiet {
+            if failed && !matches!(kind, Kind::Quiet | Kind::Plan) {
                 counts.failed += 1;
             }
             let path = super::shape::path_of(&call.arguments);
@@ -1165,7 +1160,8 @@ impl ChatView {
                         )
                     })
                     .children(opened),
-            );
+            )
+            .children(line.index.and_then(|index| self.plan_link(index, pal, cx)));
         if let Some(index) = line.index {
             let question = turn.question;
             row = row

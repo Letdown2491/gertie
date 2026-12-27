@@ -925,6 +925,7 @@ pub(crate) fn drive(
         context_window,
         session,
         prompt.to_string(),
+        false,
         &mut approve,
     ))
 }

@@ -23,7 +23,10 @@ impl ChatView {
                             .iter()
                             .enumerate()
                             .map(|(index, text)| {
-                                let first = text.lines().next().unwrap_or_default().to_string();
+                                let first = match gertie_core::plan::edit_words(text) {
+                                    Some(words) => format!("your edit to the plan: {words}"),
+                                    None => text.lines().next().unwrap_or_default().to_string(),
+                                };
                                 h_flex()
                                     .id(("steer-in-flight", index))
                                     .gap_2()

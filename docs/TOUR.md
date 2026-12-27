@@ -19,6 +19,8 @@ The agent asks *you* questions too: when a decision is genuinely ambiguous it se
 `ask_user` card with clickable options (plus a free-text field when it makes sense).
 Answer by clicking; the answer rides back into the work.
 
+For bigger jobs Gertie writes a plan first: a short list of steps on the work side, in its own **Plan** tab. In supervised mode nothing changes until you press **Start the plan**. Edit, cross out, reorder or add steps before that or while it runs; Gertie follows the plan as you left it. Each step shows the numbers of the work done for it, so you can go from a step to what it changed and back. The plan stays with the chat when you close the app.
+
 The composer is one box: the paperclip attaches images, PDFs, and text files (or paste
 them), and the arrow sends. What you've typed but not sent stays with its chat: switch
 conversations or start a new one and the draft waits where you left it. Attached

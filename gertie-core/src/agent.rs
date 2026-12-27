@@ -326,9 +326,17 @@ pub fn uncontracted_agent_types() -> Vec<AgentType> {
             system_prompt: "You are a planning agent. Read enough of the codebase to ground \
                             the plan in reality, then return ordered steps: what, where \
                             (file), why, and what could go wrong. You never touch code, \
-                            your only output is the plan."
+                            your only output is the plan. Before your report, write the \
+                            steps with the `plan` tool, each a short outcome in plain words: \
+                            the leader gets them ready to use."
                 .into(),
-            tools: Some(READ.iter().copied().map(String::from).collect()),
+            tools: Some(
+                READ.iter()
+                    .copied()
+                    .chain([crate::PLAN_TOOL])
+                    .map(String::from)
+                    .collect(),
+            ),
         },
         AgentType {
             name: "implement".into(),
@@ -513,7 +521,11 @@ pub fn worker_registry(all: &ToolRegistry, allowlist: Option<&[String]>) -> Tool
         .filter(|(name, _)| {
             !name.starts_with("agent_")
                 && !WORKER_WITHHELD.contains(&name.as_str())
-                && allowlist.is_none_or(|allowed| allowed.iter().any(|a| a == *name))
+                && match allowlist {
+                    Some(allowed) => allowed.iter().any(|a| a == *name),
+                    // The chat's plan is the leader's to keep.
+                    None => name.as_str() != crate::PLAN_TOOL,
+                }
         })
         .map(|(name, tool)| (name.clone(), tool.clone()))
         .collect();
@@ -838,7 +850,11 @@ impl AgentTool {
             });
 
             let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            // The worker's own: only the leader writes the chat's plan.
+            let plan = crate::PlanHandle::default();
             let stream = run_turn(TurnSpec {
+                plan: plan.clone(),
+                plan_waits: false,
                 provider: self.provider.clone(),
                 tools: self.worker_tools.clone(),
                 history: history.clone(),
@@ -1042,6 +1058,13 @@ impl AgentTool {
                     if let (Some(store), Some(session)) = (&self.store, run) {
                         let _ = store.append_message(session, None, crate::Role::Assistant, &text);
                     }
+                    let text = match plan.get() {
+                        Some(plan) => format!(
+                            "{text}\n\n[gertie: the steps it wrote, for your own `plan` call]\n{}",
+                            plan.describe()
+                        ),
+                        None => text,
+                    };
                     Ok(match &self.scout {
                         Some(model) => format!("{text}{}", scout_note(model)),
                         None => text,

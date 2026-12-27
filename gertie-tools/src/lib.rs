@@ -450,6 +450,61 @@ impl Tool for AskUser {
     }
 }
 
+/// The plan (#69): the model's intended steps, which the person can see
+/// and change. The loop answers it, like `ask_user`, so this holds only
+/// its name and schema.
+pub struct PlanTool;
+
+impl Tool for PlanTool {
+    fn name(&self) -> &'static str {
+        gertie_core::PLAN_TOOL
+    }
+
+    fn description(&self) -> String {
+        "Write or update the plan: a headline and the ordered steps, \
+         shown to the user, who can change it while you work. Use it for \
+         work of three or more steps, before you change anything; skip it \
+         for small jobs and questions. Send the whole list every time, \
+         with each step's id once it has one. Steps are outcomes in plain \
+         words, not commands. Keep exactly one step doing, and mark it \
+         done as soon as it is, in the same reply as your next tool call: \
+         a reply with only this call costs a whole round trip. The user \
+         may add, reword, reorder or cross out steps: follow the plan as \
+         they left it, and never do a step they crossed out."
+            .into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "headline": {"type": "string", "description": "what will be true when it is done, a short sentence"},
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer", "description": "the step's id, from the last result; omit for a new step"},
+                            "text": {"type": "string", "description": "the step, a short phrase"},
+                            "state": {"type": "string", "enum": ["todo", "doing", "done", "blocked"]},
+                            "note": {"type": "string", "description": "one short line, only if it helps"}
+                        },
+                        "required": ["text", "state"]
+                    }
+                }
+            },
+            "required": ["headline", "steps"]
+        })
+    }
+
+    fn run<'a>(
+        &'a self,
+        _arguments: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(async { Err("the plan is kept by the turn, never run".into()) })
+    }
+}
+
 /// The status column's model-side surface: the model states its
 /// goal and its next step, the column shows them. Read-only and
 /// immediate, it rides a round the model was already making (no

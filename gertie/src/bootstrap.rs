@@ -824,6 +824,13 @@ impl Bootstrap {
         map.insert("status".into(), Arc::new(gertie_tools::Status));
         root_independent.push("status".into());
 
+        // The plan (#69): the loop keeps it, this carries its schema.
+        map.insert(
+            gertie_core::PLAN_TOOL.into(),
+            Arc::new(gertie_tools::PlanTool),
+        );
+        root_independent.push(gertie_core::PLAN_TOOL.into());
+
         // MCP servers connect at startup; a server that won't start is a
         // status-line warning, never a failed launch, gertie's local
         // tools carry the session alone if needed.
