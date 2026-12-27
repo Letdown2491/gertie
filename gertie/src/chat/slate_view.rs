@@ -548,8 +548,9 @@ impl ChatView {
                 .line_height(gpui_kit::relative(1.6))
                 .text_color(pal.ink_muted)
                 .child(
-                    "Add a card for each thing to do, or ask Gertie to split the work into \
-                     cards. Start one and it runs in a chat of its own.",
+                    "The Slate holds what's coming up in this project. Add a card for each \
+                     thing to do, or ask Gertie to. Start one and it runs in a chat of its own. \
+                     The steps of a single chat are its plan.",
                 )
         });
         let columns = if wide {

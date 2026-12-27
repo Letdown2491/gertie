@@ -102,6 +102,8 @@ the turn at once: running commands are killed and open tool cards close as stopp
 
 ## The Slate and your issues
 
+Three lists, three sizes: a **plan** is the steps of one chat, the **Slate** is what's coming up in the project, and **Issues** is everything open on GitHub.
+
 A new chat opens on **home**: the chats waiting on you, the ones running, the last few with how they ended, and a place to say what comes next. Click the folder under the text to work somewhere else, or **in a worktree** to give the chat its own checkout.
 
 The **Slate** is a tab on the work side with the project's tasks as cards. Add them yourself, or ask Gertie to split a job into cards. **Start** runs a card in a chat of its own while you stay where you are, and the card moves by itself: running, needs you, done. A card can wait for others; switch on **Start when ready** and it starts by itself in a worktree once they are done. Click the level beside the switch to choose how much it may do without asking (never full access). The expand button shows the whole Slate as four columns, and you can drag cards between them. Gertie can start cards too, but always asks first.

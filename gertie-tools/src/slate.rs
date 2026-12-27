@@ -98,7 +98,10 @@ impl Tool for Slate {
          reorder work: `add` new cards, `edit` a card's title, brief or what it waits for, \
          `remove` cards, `order` puts the named ones first. Each card starts a chat of its own \
          that knows only the card, so its brief must say all it needs. The user starts cards; \
-         nothing here does."
+         nothing here does. When the user asks for cards, make them in the same turn, and say \
+         with the result what you left out or would do differently: a card is easy to change or \
+         remove. Asked for a milestone or a list of issues, read those issues first and order \
+         them with `after`. The steps of this chat's own job go in the plan, not here."
             .into()
     }
 

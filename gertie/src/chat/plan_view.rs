@@ -22,6 +22,18 @@ pub enum WorkTab {
     Issues,
 }
 
+impl WorkTab {
+    /// What the tab is for, and how it differs from its neighbors.
+    fn about(self) -> &'static str {
+        match self {
+            Self::Work => "What Gertie did in this chat",
+            Self::Plan => "The steps of this chat's job",
+            Self::Slate => "What's coming up in this project, each card a chat of its own",
+            Self::Issues => "Everything open on GitHub",
+        }
+    }
+}
+
 /// A step on its way to another place in the list.
 struct Dragged {
     id: u32,
@@ -308,6 +320,7 @@ impl ChatView {
                     gpui_kit::transparent_black()
                 })
                 .cursor_pointer()
+                .tooltip(move |window, cx| Tooltip::new(tab.about()).build(window, cx))
                 .text_color(if on { pal.ink_text } else { pal.ink_muted })
                 .hover(|tab| tab.text_color(pal.ink_text))
                 .on_click(cx.listener(move |this, _, _, cx| {

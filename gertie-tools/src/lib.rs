@@ -465,7 +465,10 @@ impl Tool for PlanTool {
         "Write or update the plan: a headline and the ordered steps, \
          shown to the user, who can change it while you work. Use it for \
          work of three or more steps, before you change anything; skip it \
-         for small jobs and questions. Send the whole list every time, \
+         for small jobs and questions. When the user asks for a plan, \
+         write it here in the same turn, and say with it what you would \
+         do differently. It is for this chat's job: separate tasks for \
+         later chats go on the Slate, if you have it. Send the whole list every time, \
          with each step's id once it has one. Steps are outcomes in plain \
          words, not commands. Keep exactly one step doing, and mark it \
          done as soon as it is, in the same reply as your next tool call: \
