@@ -25,6 +25,16 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.7.0" date="2026-12-27">
+      <description>
+        <p>A plan you can change: for bigger jobs the agent writes its steps down first. Edit, reorder or cross them out, before it starts or while it runs.</p>
+        <p>The Slate: a project's tasks as cards, each run in a chat of its own. A card can wait for others and start by itself when they are done.</p>
+        <p>Your repo's open GitHub issues beside the work: read them, put them on the Slate, or start a chat from one.</p>
+        <p>A new chat opens on what waits on you, what runs and what finished.</p>
+        <p>New worktrees can get your ignored files, shared folders and a setup command. Chats can be dragged onto a project.</p>
+        <p>Fixes a crash on some quoted text, a long tool call no longer drops a piece of itself, and memory now looks more closely at what a chat learned from the web.</p>
+      </description>
+    </release>
     <release version="2.6.0" date="2026-12-23">
       <description>
         <p>Security: since 2.4.0, a mockup shown as offline could still reach your computer, your local network or the web. It no longer can, so update if you use mockups.</p>
