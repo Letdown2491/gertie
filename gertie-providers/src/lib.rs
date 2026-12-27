@@ -679,14 +679,25 @@ fn emit_delta(
     }
     if let Some(calls) = delta.get("tool_calls").and_then(|calls| calls.as_array()) {
         for call in calls {
-            let Some(index) = call.get("index").and_then(count).map(|i| i as usize) else {
-                continue;
+            let id = call.get("id").and_then(|id| id.as_str()).unwrap_or("");
+            // Some relays leave the index off a piece (#180). Skipping it
+            // could leave arguments that still parse, with a field gone.
+            // It belongs to the call being written, or starts the next.
+            let index = match call.get("index").and_then(count) {
+                Some(index) => index as usize,
+                None => match tool_calls.last() {
+                    Some(last) if id.is_empty() || last.id.is_empty() || last.id == id => {
+                        tool_calls.len() - 1
+                    }
+                    _ => tool_calls.len(),
+                },
             };
             if tool_calls.len() <= index {
                 tool_calls.resize_with(index + 1, PartialToolCall::default);
             }
             let slot = &mut tool_calls[index];
-            if let Some(id) = call.get("id").and_then(|id| id.as_str()) {
+            // Sent again with a later piece, it is still one id.
+            if slot.id != id {
                 slot.id.push_str(id);
             }
             if let Some(function) = call.get("function") {
@@ -1630,6 +1641,41 @@ mod tests {
                     arguments: "{\"path\":\"x\"}".into(),
                 },
                 Event::Done,
+            ]
+        );
+    }
+
+    /// Some relays leave `index` off a piece (#180): its text still
+    /// belongs to the call being written, and an id of its own starts
+    /// the next one.
+    #[test]
+    fn tool_call_pieces_without_an_index_are_kept() {
+        let server = FakeServer::start(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"remember\",\"arguments\":\"{\\\"action\\\":\\\"add\\\"\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"arguments\":\",\\\"text\\\":\\\"x\\\"\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"glob\",\"arguments\":\"{}\"}}]}}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let calls: Vec<_> = drain(provider.stream(user_request()))
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id, name, arguments)),
+                _ => None,
+            })
+            .collect();
+        let call =
+            |id: &str, name: &str, arguments: &str| (id.into(), name.into(), arguments.into());
+        assert_eq!(
+            calls,
+            [
+                call("call_1", "remember", "{\"action\":\"add\",\"text\":\"x\"}"),
+                call("call_2", "glob", "{}"),
             ]
         );
     }

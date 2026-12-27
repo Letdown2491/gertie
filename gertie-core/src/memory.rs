@@ -44,7 +44,7 @@ use std::sync::Arc;
 /// The two memory tiers. Project memory lives in the repo (committable,
 /// travels with clones); global memory lives in the user's data dir and
 /// follows them across projects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     Project,
     Global,
@@ -1293,13 +1293,34 @@ impl MemoryStore {
                 )?;
                 connection.execute("DELETE FROM memory_files WHERE path = ?1", [known_path])?;
             }
+            // An id in two files (a hand edit): only one can be indexed.
+            // Such files are read again every time, so the entry that
+            // stays is found once the other goes.
+            let mut holders: BTreeMap<(Tier, &str), std::collections::BTreeSet<&PathBuf>> =
+                BTreeMap::new();
+            for (tier, path, _, entries) in &on_disk {
+                for entry in entries {
+                    holders.entry((*tier, &entry.id)).or_default().insert(path);
+                }
+            }
+            let shared = |tier: Tier, entries: &[MemoryEntry]| {
+                entries.iter().any(|entry| {
+                    holders
+                        .get(&(tier, entry.id.as_str()))
+                        .is_some_and(|files| files.len() > 1)
+                })
+            };
+            // Every changed file's old rows go before any new one comes:
+            // an entry may have moved from one to the other.
+            let mut fresh: Vec<(Tier, &MemoryEntry)> = Vec::new();
             for (tier, path, hash, entries) in &on_disk {
                 let path_string = path.display().to_string();
                 let root = self.root_key(*tier);
-                if known
-                    .get(&path_string)
-                    .map(|(seen, _)| seen == hash)
-                    .unwrap_or(false)
+                let doubled = shared(*tier, entries);
+                if !doubled
+                    && known
+                        .get(&path_string)
+                        .is_some_and(|(seen, _)| seen == hash)
                 {
                     continue;
                 }
@@ -1315,42 +1336,44 @@ impl MemoryStore {
                     "DELETE FROM memories WHERE root = ?1 AND file = ?2",
                     rusqlite::params![root, file_name(path)],
                 )?;
-                // Same id twice in one file (a hand edit): the last
-                // line wins, the insert must not crash on it.
-                let mut seen = std::collections::BTreeSet::new();
-                let unique: Vec<&MemoryEntry> = entries
-                    .iter()
-                    .rev()
-                    .filter(|entry| seen.insert(entry.id.clone()))
-                    .collect();
-                for entry in unique {
-                    connection.execute(
-                        "INSERT INTO memories (id, tier, file, content, helpful, harmful,
-                            source_session, added_at, valid_until, superseded_by, root)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        rusqlite::params![
-                            entry.id,
-                            tier.name(),
-                            entry.file,
-                            entry.text,
-                            entry.helpful,
-                            entry.harmful,
-                            entry.source_session,
-                            entry.added_at,
-                            entry.valid_until,
-                            entry.superseded_by,
-                            root,
-                        ],
-                    )?;
-                    connection.execute(
-                        "INSERT INTO memories_fts(id, content, tier, root) VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![entry.id, entry.text, tier.name(), root],
-                    )?;
-                }
+                fresh.extend(entries.iter().map(|entry| (*tier, entry)));
+                let kept_hash = if doubled { "" } else { hash.as_str() };
                 connection.execute(
                     "INSERT INTO memory_files (path, hash, root) VALUES (?1, ?2, ?3)
                      ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, root = excluded.root",
-                    rusqlite::params![path_string, hash, root],
+                    rusqlite::params![path_string, kept_hash, root],
+                )?;
+            }
+            // Of two with one id, a current entry wins over a retired
+            // one, then the last line read.
+            fresh.sort_by_key(|(_, entry)| entry.valid_until.is_none());
+            let mut seen = std::collections::BTreeSet::new();
+            for (tier, entry) in fresh.into_iter().rev() {
+                if !seen.insert((tier, &entry.id)) {
+                    continue;
+                }
+                let root = self.root_key(tier);
+                connection.execute(
+                    "INSERT INTO memories (id, tier, file, content, helpful, harmful,
+                        source_session, added_at, valid_until, superseded_by, root)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    rusqlite::params![
+                        entry.id,
+                        tier.name(),
+                        entry.file,
+                        entry.text,
+                        entry.helpful,
+                        entry.harmful,
+                        entry.source_session,
+                        entry.added_at,
+                        entry.valid_until,
+                        entry.superseded_by,
+                        root,
+                    ],
+                )?;
+                connection.execute(
+                    "INSERT INTO memories_fts(id, content, tier, root) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![entry.id, entry.text, tier.name(), root],
                 )?;
             }
 
@@ -5212,6 +5235,72 @@ mod tests {
                 .unwrap()
                 .text,
             "see [recheck: soon]"
+        );
+    }
+
+    /// The ids and text the index holds for the project, with their file.
+    fn indexed(session: &crate::SessionStore) -> Vec<(String, String, String)> {
+        session
+            .with_connection(|connection| {
+                connection
+                    .prepare("SELECT id, file, content FROM memories ORDER BY id")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn an_entry_moved_to_another_file_is_indexed_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, session) = store_with_roots(&tmp);
+        let root = tmp.path().join("project-memory");
+        std::fs::create_dir_all(&root).unwrap();
+        let line = "- [p1] helpful=0 harmful=0 tabs over spaces\n";
+        std::fs::write(
+            root.join("b.md"),
+            format!("{line}- [p2] helpful=0 harmful=0 stays\n"),
+        )
+        .unwrap();
+        store.sync().unwrap();
+        // a.md is read first, while b.md's old rows are still there.
+        std::fs::write(root.join("b.md"), "- [p2] helpful=0 harmful=0 stays\n").unwrap();
+        std::fs::write(root.join("a.md"), line).unwrap();
+        store.sync().expect("a moved entry is no clash");
+        let files: Vec<_> = indexed(&session)
+            .into_iter()
+            .map(|(id, file, _)| (id, file))
+            .collect();
+        assert_eq!(
+            files,
+            [("p1".into(), "a.md".into()), ("p2".into(), "b.md".into())]
+        );
+    }
+
+    #[test]
+    fn an_id_in_two_files_never_fails_a_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, session) = store_with_roots(&tmp);
+        let root = tmp.path().join("project-memory");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "- [p1] helpful=0 harmful=0 the first\n").unwrap();
+        store.sync().unwrap();
+        std::fs::write(root.join("b.md"), "- [p1] helpful=0 harmful=0 the second\n").unwrap();
+        store.sync().expect("a double id is no failure");
+        store.sync().expect("nor is it the next time");
+        assert_eq!(indexed(&session).len(), 1);
+        assert_eq!(
+            store.search("second", 5).unwrap().len(),
+            1,
+            "one row to find, not two"
+        );
+        // The double goes: the entry that stayed is found again, though
+        // its own file never changed.
+        std::fs::remove_file(root.join("b.md")).unwrap();
+        store.sync().unwrap();
+        assert_eq!(
+            indexed(&session),
+            [("p1".into(), "a.md".into(), "the first".into())]
         );
     }
 

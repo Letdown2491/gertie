@@ -363,7 +363,8 @@ impl Tool for Remember {
             };
             std::fs::create_dir_all(store.root(tier))
                 .map_err(|error| format!("remember: {error}"))?;
-            let output = remember_action(&store, tier, &args)?;
+            let output = remember_action(&store, tier, &args)
+                .map_err(|error| with_what_arrived(error, &arguments))?;
             audit(
                 &store,
                 tier,
@@ -374,6 +375,21 @@ impl Tool for Remember {
             Ok(output)
         })
     }
+}
+
+/// A refusal for a missing field names the fields that came (#180): a
+/// model that did send it can tell the loss from its own slip.
+fn with_what_arrived(error: String, arguments: &str) -> String {
+    if !error.contains(" needs `") {
+        return error;
+    }
+    let fields = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
+        .map(|fields| fields.keys().cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    format!(
+        "{error}. This call arrived with only: {fields}. If you did send it, it was lost on the \
+         way: try once more, then tell the user"
+    )
 }
 
 fn describe_target(args: &RememberArgs) -> String {
@@ -2052,6 +2068,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(multi.contains("one fact per call"), "{multi}");
+        let lost = remember(&tool, json!({"action": "add", "tier": "project"})).unwrap_err();
+        assert!(
+            lost.contains("needs `text`") && lost.contains("only: action, tier"),
+            "{lost}"
+        );
         let unknown = remember(&tool, json!({"action": "archive", "id": "p99"})).unwrap_err();
         assert!(
             unknown.contains("p99") && unknown.contains("search_memory"),

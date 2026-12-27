@@ -328,6 +328,8 @@ A read-through of everything since 2.6.0, focused on what now starts by itself, 
 - Stop did nothing while a chat waited for its worktree's setup command. The message now comes back to the composer.
 - `gertie run` offered the model a tool that starts cards, with no window to start them in.
 - An issue with long comments was drawn whole on every frame. Comments past the first 15,000 characters wait behind a link.
+- **Lost pieces of a tool call (#180, fixed).** A piece of a streamed tool call without an `index` was skipped, which could leave arguments that still parsed with a field missing. It is now added to the call being written.
+- **Memory saves that failed after landing (#180, fixed).** An entry moved between topic files, or an id present in two of them, broke the index with a UNIQUE constraint error although the fact was already in its file.
 
 Checked and left as they are: Slate cards live in the session store and never in the repo, so a clone can't bring one; a setup command in a repo's own config is ignored and said; paths to copy or link can't leave the repo; a card never starts by itself with full access, and an edit by the model turns its automatic start off; an issue's text loads no pictures and its links don't open. Known limits: the model can rewrite or remove cards you haven't started, without asking, since that starts nothing. The marks around an issue tell a model to treat it as content, which lowers the risk of a planted instruction and doesn't remove it, so the permission level is still what protects you. `cargo audit` reports no vulnerabilities, and the 18 warnings are unchanged from 2.6.0.
 
