@@ -127,7 +127,7 @@ impl ChatView {
             })
             .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx)))
             .child(div().size(px(6.)).rounded_full().bg(color))
-            .child(posture_words(self.shown_mode()))
+            .child(mode_label(self.shown_mode()))
             .test_support()
             .children(self.mode_menu.then(|| self.render_mode_menu(cx)))
             .into_any_element()

@@ -16,9 +16,12 @@
 // The internals keep the old "tab" names: one TabState per open view.
 
 use crate::bootstrap::Bootstrap;
+use crate::chat::slate_view::CardChat;
 use crate::chat::{
-    ChatView, ChatViewConfig, ChatViewEvent, SessionMark, ShellRequest, same_workspace,
+    ChatView, ChatViewConfig, ChatViewEvent, SessionMark, ShellRequest, StartChat, same_workspace,
 };
+use gertie_core::PermissionMode;
+use gertie_core::slate::{Card, Outcome, Start};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
@@ -43,6 +46,10 @@ pub struct WorkspaceView {
     notices: crate::notices::Notices,
     desk: Box<dyn crate::notices::Desk>,
     focused: bool,
+    /// The Slate (#71): the change last looked at, and the cards whose
+    /// chats are being made.
+    slate_version: u64,
+    starting: std::collections::HashSet<i64>,
 }
 
 /// How long a refused close stays armed: the notice says "close
@@ -122,6 +129,8 @@ struct TabState {
     /// session): a repaint that changes none of it is not the shell's
     /// business.
     seen: Option<(bool, bool, Option<gertie_core::SessionId>, usize)>,
+    /// Its face on the Slate and the home view, while one is on screen.
+    card: Option<CardChat>,
     /// A turn finished (or the run limited) while another tab was up.
     /// The dot on this tab's label; cleared when the tab activates.
     done_unseen: bool,
@@ -198,6 +207,8 @@ impl WorkspaceView {
             notices: Default::default(),
             desk: Box::new(crate::notices::Quiet),
             focused: true,
+            slate_version: 0,
+            starting: Default::default(),
         };
         let boot = this.boot.clone();
         // Launch resume, take two. The old rule resumed only this
@@ -225,23 +236,9 @@ impl WorkspaceView {
                 // through to the plain boot-rooted view.
                 trace_stage("workspace_for_root", &mut trace_start);
                 match boot.workspace_for_root(&root, &boot_scopes(&boot)) {
-                    Ok(switched) => this.make_view(
-                        boot_scopes(&boot),
-                        switched.tools,
-                        switched.system_prompt,
-                        switched.instructions,
-                        switched.memory_index,
-                        boot.memory_enabled(),
-                        switched.memory,
-                        switched.memory_extract_provider,
-                        switched.workspace_root,
-                        switched.verify,
-                        switched.design,
-                        None,
-                        true,
-                        window,
-                        cx,
-                    ),
+                    Ok(switched) => {
+                        this.view_from(boot_scopes(&boot), &switched, None, true, window, cx)
+                    }
                     Err(_) => this.make_boot_view(window, cx),
                 }
             }
@@ -401,8 +398,13 @@ impl WorkspaceView {
         // cares when what the sidebar shows changes (running, limited,
         // which conversation). An off-screen view's other repaints
         // must not redraw the window.
-        cx.observe(&view, |this, view, cx| {
+        cx.observe_in(&view, window, |this, view, window, cx| {
+            let watched = this
+                .tabs
+                .get(this.active)
+                .is_some_and(|tab| tab.view.read(cx).watches_chats());
             let chat = view.read(cx);
+            let card = watched.then(|| chat.as_card());
             // The pending-card count too: an ask arriving here must
             // reach the status column of the chat on screen.
             let seen = (
@@ -411,13 +413,24 @@ impl WorkspaceView {
                 chat.session_id(),
                 chat.pending_ask_count(),
             );
-            if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.view == view)
-                && tab.seen != Some(seen)
-            {
-                tab.seen = Some(seen);
-                this.tell_the_desk(&view, cx);
+            let Some(tab) = this.tabs.iter_mut().find(|tab| tab.view == view) else {
+                return;
+            };
+            if tab.card != card {
+                tab.card = card;
                 cx.notify();
             }
+            if tab.seen != Some(seen) {
+                let before = tab.seen.replace(seen);
+                let ended =
+                    before.is_some_and(|(ran, _, session, _)| ran && !seen.0 && session == seen.2);
+                this.tell_the_desk(&view, cx);
+                if ended {
+                    this.turn_ended(&view, window, cx);
+                }
+                cx.notify();
+            }
+            this.follow_slate(window, cx);
         })
         .detach();
         let shell = cx.entity().downgrade();
@@ -427,7 +440,16 @@ impl WorkspaceView {
             let Some(shell) = shell.upgrade() else { return };
             shell.update(cx, |shell, cx| match request {
                 ShellRequest::NewChat => shell.add_tab(window, cx),
-                ShellRequest::NewWorktreeChat { repo } => shell.add_worktree_tab(repo, window, cx),
+                ShellRequest::NewWorktreeChat { repo } => {
+                    shell.add_worktree_tab(repo, None, window, cx)
+                }
+                ShellRequest::Start(start) => shell.start_chat(*start, window, cx),
+                ShellRequest::StartCard { repo, id, worktree } => {
+                    let cards = shell.boot.store.slate(&repo);
+                    if let Some(card) = cards.iter().find(|card| card.id == id) {
+                        shell.start_card(repo, card, worktree, None, window, cx);
+                    }
+                }
                 ShellRequest::NewChatIn { project } => {
                     shell.add_tab(window, cx);
                     let view = shell.tabs[shell.active].view.clone();
@@ -587,6 +609,35 @@ impl WorkspaceView {
         )
     }
 
+    /// A view at the root a workspace was built for.
+    fn view_from(
+        &self,
+        scopes: crate::bootstrap::ChatScopes,
+        switched: &crate::bootstrap::Switched,
+        naming: Option<crate::worktree::BranchNaming>,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ChatView> {
+        self.make_view(
+            scopes,
+            switched.tools.clone(),
+            switched.system_prompt.clone(),
+            switched.instructions.clone(),
+            switched.memory_index.clone(),
+            self.boot.memory_enabled(),
+            switched.memory.clone(),
+            switched.memory_extract_provider.clone(),
+            switched.workspace_root.clone(),
+            switched.verify.clone(),
+            switched.design.clone(),
+            naming,
+            first,
+            window,
+            cx,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_view(
         &self,
@@ -677,14 +728,20 @@ impl WorkspaceView {
 
     /// Adds a made view to the shell, shows it and wires it.
     fn push_view(&mut self, view: Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_view(view, window, cx);
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Adds a made view behind the one on screen.
+    fn keep_view(&mut self, view: Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.push(TabState {
             view,
             prev_streaming: false,
             seen: None,
+            card: None,
             done_unseen: false,
         });
-        self.active = self.tabs.len() - 1;
-        self.wire_view(self.active, window, cx);
+        self.wire_view(self.tabs.len() - 1, window, cx);
         cx.notify();
     }
 
@@ -702,23 +759,7 @@ impl WorkspaceView {
                 return;
             }
         };
-        let view = self.make_view(
-            scopes,
-            switched.tools,
-            switched.system_prompt,
-            switched.instructions,
-            switched.memory_index,
-            self.boot.memory_enabled(),
-            switched.memory,
-            switched.memory_extract_provider,
-            switched.workspace_root,
-            switched.verify,
-            switched.design,
-            None,
-            false,
-            window,
-            cx,
-        );
+        let view = self.view_from(scopes, &switched, None, false, window, cx);
         for warning in &switched.warnings {
             view.update(cx, |view, cx| view.warn(warning, cx));
         }
@@ -727,10 +768,13 @@ impl WorkspaceView {
 
     /// A worktree chat: parallel chat in its own checkout of the repo,
     /// the DESIGN promise, "parallel sessions run against separate
-    /// worktrees". The worktree persists on disk after the run.
+    /// worktrees". The worktree persists on disk after the run. With a
+    /// `start` it says its first message by itself, and gets a checkout
+    /// no chat has worked in.
     fn add_worktree_tab(
         &mut self,
         repo_root: std::path::PathBuf,
+        start: Option<StartChat>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -739,8 +783,10 @@ impl WorkspaceView {
         // pool and the tab opens when the checkout exists. The tab-N
         // name is reserved up front: a failed create leaves a gap in
         // the numbering, which is cosmetic.
-        let name = format!("tab-{}", self.next_worktree);
-        self.next_worktree += 1;
+        let name = start.is_none().then(|| {
+            self.next_worktree += 1;
+            format!("tab-{}", self.next_worktree - 1)
+        });
         let config = self.boot.live_config();
         let prefix = crate::config::Config::overlay_branch_prefix(
             crate::config::Config::load_project_overlay(&repo_root)
@@ -753,16 +799,19 @@ impl WorkspaceView {
                 let created = cx
                     .background_executor()
                     .spawn(async move {
-                        let (root, fresh) = crate::worktree::open(&repo_root, &name)?;
+                        let (root, fresh) = match name {
+                            Some(name) => crate::worktree::open(&repo_root, &name)?,
+                            None => (crate::worktree::open_unused(&repo_root)?, true),
+                        };
                         // Once: a worktree from an earlier run has what
                         // it was given then.
-                        let start = if fresh {
+                        let given = if fresh {
                             config.new_worktree(&repo_root)
                         } else {
                             Default::default()
                         };
-                        let refused = crate::worktree::furnish(&repo_root, &root, &start);
-                        Ok::<_, String>((root, start.setup, refused))
+                        let refused = crate::worktree::furnish(&repo_root, &root, &given);
+                        Ok::<_, String>((root, given.setup, refused))
                     })
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -774,37 +823,26 @@ impl WorkspaceView {
                             .workspace_for_root(&root, &scopes)
                             .map(|switched| (root, setup, refused, switched))
                     });
-                    match switched {
-                        Ok((root, setup, refused, switched)) => {
-                            let naming = crate::worktree::BranchNaming { root, prefix };
-                            let view = this.make_view(
-                                scopes,
-                                switched.tools,
-                                switched.system_prompt,
-                                switched.instructions,
-                                switched.memory_index,
-                                this.boot.memory_enabled(),
-                                switched.memory,
-                                switched.memory_extract_provider,
-                                switched.workspace_root,
-                                switched.verify,
-                                switched.design,
-                                Some(naming),
-                                false,
-                                window,
-                                cx,
-                            );
-                            let warnings = switched.warnings;
+                    let (root, setup, refused, mut switched) = match switched {
+                        Ok(made) => made,
+                        Err(error) => return this.not_started(start.as_ref(), error, cx),
+                    };
+                    let naming = crate::worktree::BranchNaming { root, prefix };
+                    let view = this.view_from(scopes, &switched, Some(naming), false, window, cx);
+                    if !refused.is_empty() {
+                        let left = refused.join("; ");
+                        switched
+                            .warnings
+                            .push(format!("Not brought into the worktree: {left}."));
+                    }
+                    match start {
+                        Some(start) => {
+                            this.begin(view, start, switched.warnings, setup, window, cx)
+                        }
+                        None => {
                             view.update(cx, |view, cx| {
-                                for warning in &warnings {
+                                for warning in &switched.warnings {
                                     view.warn(warning, cx);
-                                }
-                                if !refused.is_empty() {
-                                    let left = refused.join("; ");
-                                    view.warn(
-                                        &format!("Not brought into the worktree: {left}."),
-                                        cx,
-                                    );
                                 }
                                 if let Some(command) = setup {
                                     view.set_up_worktree(command, cx);
@@ -812,13 +850,199 @@ impl WorkspaceView {
                             });
                             this.push_view(view, window, cx);
                         }
-                        Err(error) => {
-                            this.tell_active(format!("No worktree chat: {error}"), cx);
-                        }
                     }
                 });
             })
             .detach();
+    }
+
+    /// Opens a chat that says its first message by itself (#70, #71).
+    fn start_chat(&mut self, start: StartChat, window: &mut Window, cx: &mut Context<Self>) {
+        if start.worktree {
+            return self.add_worktree_tab(start.repo.clone(), Some(start), window, cx);
+        }
+        let scopes = crate::bootstrap::ChatScopes::new();
+        match self.boot.workspace_for_root(&start.repo, &scopes) {
+            Ok(switched) => {
+                let view = self.view_from(scopes, &switched, None, false, window, cx);
+                self.begin(view, start, switched.warnings, None, window, cx);
+            }
+            Err(error) => self.not_started(Some(&start), error, cx),
+        }
+    }
+
+    fn begin(
+        &mut self,
+        view: Entity<ChatView>,
+        start: StartChat,
+        warnings: Vec<String>,
+        setup: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Deferred: it may have been asked for by a view's own click,
+        // and the new one tells the shell of its turn at once.
+        if start.show {
+            self.push_view(view.clone(), window, cx);
+        } else {
+            self.keep_view(view.clone(), window, cx);
+        }
+        let begun = view.update(cx, |view, cx| {
+            let begun = view.begin(&start, setup, cx);
+            for warning in &warnings {
+                view.warn(warning, cx);
+            }
+            begun
+        });
+        match (begun, start.card) {
+            (Ok(session), Some(card)) => {
+                self.starting.remove(&card);
+                let _ = self.boot.store.card_started(card, session);
+            }
+            (Ok(_), None) => {}
+            (Err(error), _) => self.not_started(Some(&start), error, cx),
+        }
+        cx.notify();
+    }
+
+    /// A chat that could not start is said on the chat on screen.
+    fn not_started(&mut self, start: Option<&StartChat>, error: String, cx: &mut Context<Self>) {
+        let said = match start {
+            Some(start) => format!("\u{201c}{}\u{201d} didn't start: {error}", start.title),
+            None => format!("No worktree chat: {error}"),
+        };
+        if let Some(card) = start.and_then(|start| start.card) {
+            self.starting.remove(&card);
+        }
+        // The message comes back to the chat it was typed in, or it
+        // would be gone.
+        if let Some(start) = start.filter(|start| start.show) {
+            let view = self.tabs[self.active].view.clone();
+            let text = start.message.text.clone();
+            cx.defer(move |cx| {
+                view.update(cx, |chat, cx| {
+                    if chat.shows_home() {
+                        chat.hand_back(&text, cx)
+                    }
+                })
+            });
+        }
+        self.tell_active(said, cx);
+        cx.notify();
+    }
+
+    /// Starts a card of the Slate, behind the chat on screen.
+    fn start_card(
+        &mut self,
+        repo: String,
+        card: &Card,
+        worktree: bool,
+        mode: Option<PermissionMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if card.session.is_some() || !self.starting.insert(card.id) {
+            return;
+        }
+        let _ = self.boot.store.card_taken(card.id);
+        let mut message = card.message();
+        message.push_str(&self.what_it_follows(&repo, card, worktree));
+        let start = StartChat {
+            repo: repo.into(),
+            title: match card.issue {
+                Some(issue) => format!("#{issue} {}", card.title),
+                None => card.title.clone(),
+            },
+            message: message.into(),
+            worktree,
+            mode,
+            project: None,
+            card: Some(card.id),
+            show: false,
+        };
+        self.start_chat(start, window, cx);
+        cx.notify();
+    }
+
+    /// Where the work a card waited for is, when its own chat won't have
+    /// it: a new worktree has only what is committed in the main folder.
+    fn what_it_follows(&self, repo: &str, card: &Card, worktree: bool) -> String {
+        let store = &self.boot.store;
+        let mut said = String::new();
+        for before in store.slate(repo) {
+            if !card.after.contains(&before.id) || !before.done() {
+                continue;
+            }
+            let Some(root) = before.session.and_then(|it| store.session_workspace(it)) else {
+                continue;
+            };
+            let branch = crate::worktree::branch(std::path::Path::new(&root));
+            let place = match &branch {
+                Some(branch) => format!("in {root}, on the branch {branch}"),
+                None if worktree => format!("in {root}"),
+                None => continue,
+            };
+            said.push_str(&format!(
+                "\n\nThis comes after {}, whose work is {place}. Check whether this folder has \
+                 it before you build on it.",
+                before.name()
+            ));
+        }
+        said
+    }
+
+    /// What new chats may do here, short of full access: a chat nobody
+    /// is looking at starts no higher.
+    fn careful_mode(&self) -> PermissionMode {
+        match self.boot.default_mode() {
+            PermissionMode::FullAccess => PermissionMode::Auto,
+            mode => mode,
+        }
+    }
+
+    /// The Slate changed somewhere: start what Gertie was allowed to.
+    fn follow_slate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let version = self.boot.store.slate_version();
+        if version == self.slate_version {
+            return;
+        }
+        self.slate_version = version;
+        let mode = self.careful_mode();
+        for (repo, card) in self.boot.store.wanted_cards() {
+            let worktree = card.wanted == Some(Start::Worktree);
+            self.start_card(repo, &card, worktree, Some(mode), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// A chat's turn ended: its card says how, and what waited for it
+    /// may start.
+    fn turn_ended(&mut self, view: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.boot.store.clone();
+        let chat = view.read(cx);
+        let Some(session) = chat.session_id() else {
+            return;
+        };
+        let _ = store.set_session_ended(session, chat.ended_words());
+        let Some((repo, card)) = store.card_of(session) else {
+            return;
+        };
+        let (outcome, words) = chat.turn_outcome();
+        let words = Some(words.as_str()).filter(|words| !words.is_empty());
+        let Ok(ready) = store.card_ended(&repo, card, outcome, words) else {
+            return;
+        };
+        debug_assert!(outcome == Outcome::Done || ready.is_empty());
+        for card in ready {
+            if card.auto {
+                self.start_card(repo.clone(), &card, true, Some(card.auto_mode), window, cx);
+            } else if !self.focused
+                && let Some(notice) =
+                    crate::notices::ready(session, &card.title, crate::notices::choice())
+            {
+                self.desk.tell(notice);
+            }
+        }
     }
 }
 
@@ -955,23 +1179,7 @@ impl WorkspaceView {
                 ));
             }
         };
-        let view = self.make_view(
-            scopes,
-            switched.tools.clone(),
-            switched.system_prompt.clone(),
-            switched.instructions.clone(),
-            switched.memory_index.clone(),
-            self.boot.memory_enabled(),
-            switched.memory.clone(),
-            switched.memory_extract_provider.clone(),
-            switched.workspace_root.clone(),
-            switched.verify.clone(),
-            switched.design.clone(),
-            None,
-            false,
-            window,
-            cx,
-        );
+        let view = self.view_from(scopes, &switched, None, false, window, cx);
         view.update(cx, |view, cx| {
             view.adopt_switch(switched, cx);
             view.switch_to_session(session_id, window, cx);
@@ -1078,12 +1286,27 @@ impl Render for WorkspaceView {
                 open,
             )
         };
+        // The chats behind the cards, and on the home view.
+        let watched = view.read(cx).watches_chats();
+        let chats = if watched {
+            let chat_of = |tab: &TabState| {
+                let chat = tab.view.read(cx);
+                Some((chat.session_id()?, chat.as_card()))
+            };
+            self.tabs.iter().filter_map(chat_of).collect()
+        } else {
+            Default::default()
+        };
+        let starting = self.starting.clone();
         let switched = self.shown != Some(view.entity_id());
         self.shown = Some(view.entity_id());
         view.update(cx, |chat, cx| {
             chat.set_project_asks(asks);
             chat.set_open_asks(open_asks);
             chat.set_session_marks(marks);
+            if watched {
+                chat.set_card_chats(chats, starting);
+            }
             if switched {
                 chat.refresh_sessions(cx);
             }
@@ -1142,6 +1365,8 @@ mod tests {
             notices: Default::default(),
             desk: Box::new(crate::notices::Quiet),
             focused: true,
+            slate_version: 0,
+            starting: Default::default(),
         };
         let root = shell
             .decide_first_root()

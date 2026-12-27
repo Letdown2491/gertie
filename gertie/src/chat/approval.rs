@@ -143,6 +143,7 @@ impl ChatView {
             .map(|command| (true, command))
             .or_else(|| super::shape::path_of(&call.arguments).map(|path| (false, path)))
             .or_else(|| picture_prompt(call).map(|prompt| (false, prompt)))
+            .or_else(|| self.cards_to_start(call).map(|cards| (false, cards)))
             .map(|(command, text)| (command, gertie_core::strip_invisible(&text)));
         let em = if cx.theme().mode.is_dark() {
             pal.ink_em
@@ -477,6 +478,18 @@ impl ChatView {
     }
 }
 
+impl ChatView {
+    /// The cards a yes would start, by their titles.
+    fn cards_to_start(&self, call: &ToolCall) -> Option<String> {
+        (call.name == gertie_tools::slate::START_CARDS)
+            .then(|| {
+                let repo = self.slate_repo();
+                gertie_tools::slate::start_question(&self.store, &repo, &call.arguments)
+            })
+            .flatten()
+    }
+}
+
 /// What saying yes does, in one line.
 fn what_it_does(call: &ToolCall) -> &'static str {
     match call.name.as_str() {
@@ -486,6 +499,10 @@ fn what_it_does(call: &ToolCall) -> &'static str {
         "bash" => "This runs a shell command, your OK first.",
         "generate_image" => {
             "This sends the prompt to your image model, which may charge for it, your OK first."
+        }
+        gertie_tools::slate::START_CARDS => {
+            "Each card becomes a chat that works on its own, at your level for new chats but never \
+             full access, your OK first."
         }
         _ => "This changes files in the workspace, your OK first.",
     }

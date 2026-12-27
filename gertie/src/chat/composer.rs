@@ -92,7 +92,8 @@ impl ChatView {
     /// row again.
     pub(super) fn render_composer_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pal = crate::ink::palette(cx);
-        let stacked = self.composer_stacked(cx) || self.words_tight;
+        let home = self.shows_home();
+        let stacked = self.composer_stacked(cx) || self.words_tight || home;
         let attach = Button::new("attach-file")
             .icon(IconName::Paperclip)
             .small()
@@ -103,6 +104,11 @@ impl ChatView {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.attach_from_picker(cx);
             }));
+        let chips = if home {
+            self.render_home_chips(cx)
+        } else {
+            Vec::new()
+        };
         let posture = self.render_pill_posture(cx);
         // Auto-grown by the state: one row at rest, up to eight with
         // content, then it scrolls. Paste is hooked: images and copied
@@ -127,7 +133,7 @@ impl ChatView {
         });
         let send = {
             let empty = self.input.read(cx).value().trim().is_empty();
-            if self.streaming && empty {
+            if self.is_streaming() && empty {
                 Button::new("stop-turn")
                     .icon(IconName::Square)
                     .small()
@@ -163,7 +169,7 @@ impl ChatView {
             .border_color(pal.control)
             .bg(pal.paper_raised)
             .font_family(crate::ink::SANS)
-            .text_size(px(13.5))
+            .text_size(px(if home { 14.5 } else { 13.5 }))
             .children(self.render_memory_popover(cx))
             .children(self.render_model_card(cx));
         let pill = if stacked {
@@ -185,6 +191,7 @@ impl ChatView {
                         .items_center()
                         .gap(px(11.))
                         .child(attach)
+                        .children(chips)
                         .child(posture)
                         .child(div().flex_1())
                         .child(trailing)
@@ -215,7 +222,7 @@ impl ChatView {
         };
         div()
             .w_full()
-            .px(px(22.))
+            .when(!home, |area| area.px(px(22.)))
             .pt_3()
             .pb(px(18.))
             .child(pill)

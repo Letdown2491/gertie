@@ -100,6 +100,16 @@ A new worktree has only what git tracks, so `.env` files and installed packages 
 While a turn runs, the send button becomes Stop when the composer is empty. Stop ends
 the turn at once: running commands are killed and open tool cards close as stopped.
 
+## The Slate and your issues
+
+A new chat opens on **home**: the chats waiting on you, the ones running, the last few with how they ended, and a place to say what comes next. Click the folder under the text to work somewhere else, or **in a worktree** to give the chat its own checkout.
+
+The **Slate** is a tab on the work side with the project's tasks as cards. Add them yourself, or ask Gertie to split a job into cards. **Start** runs a card in a chat of its own while you stay where you are, and the card moves by itself: running, needs you, done. A card can wait for others; switch on **Start when ready** and it starts by itself in a worktree once they are done. Click the level beside the switch to choose how much it may do without asking (never full access). The expand button shows the whole Slate as four columns, and you can drag cards between them. Gertie can start cards too, but always asks first.
+
+One thing to know: a worktree has only what is committed in the main folder. When a card follows another, its chat is told where the earlier work is, but merging that is up to you.
+
+If the project is on GitHub, **Issues** lists its open issues. Read one there, put it on the Slate, or start a chat from it. Gertie reads them through the `gh` command when you're signed in, so private repos work and Gertie never holds a token. Without it, public repos still work, a few times an hour. It asks GitHub only when you open the tab or press Refresh, and never writes to it. Anyone can write an issue, so a chat treats its text as a description, not as instructions.
+
 ## Projects
 
 Projects organize conversations: a project is a name, not a folder. Make one with the

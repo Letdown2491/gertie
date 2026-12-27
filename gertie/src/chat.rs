@@ -5,6 +5,8 @@ mod approval;
 pub mod aux;
 pub mod composer;
 mod first_run;
+pub mod home;
+pub mod issues_view;
 pub mod live;
 pub(crate) mod media;
 pub mod memory_panel;
@@ -15,6 +17,7 @@ mod retry;
 pub mod sent_view;
 pub mod shape;
 pub mod sidebar;
+pub mod slate_view;
 pub mod status;
 pub mod transcript;
 pub mod turn;
@@ -149,6 +152,9 @@ pub(crate) const NO_REPLY_AFTER: std::time::Duration = std::time::Duration::from
 /// carries.
 const SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
+/// How much of its first message names a chat.
+const TITLE_CHARS: usize = 48;
+
 /// The composer's ghost text at rest.
 const IDLE_PLACEHOLDER: &str = "Talk it through. / for commands, @ for files";
 
@@ -159,6 +165,12 @@ const STEER_PLACEHOLDER: &str = "Enter queues for after this turn · Ctrl+Enter 
 
 /// The same with a plan beside the words (#69).
 const PLAN_PLACEHOLDER: &str = "Ctrl+Enter steers it, or edit the plan";
+
+/// A new chat's (#62).
+const HOME_PLACEHOLDER: &str = "What should we work on?";
+
+/// The same beside the Slate (#71).
+const SLATE_PLACEHOLDER: &str = "Add, split or reorder cards";
 
 /// One rendered turn in the transcript. Plain messages keep their row in
 /// the session store (streaming updates land in SQLite without a row per
@@ -324,6 +336,50 @@ pub enum ShellRequest {
     /// Show another open chat (a permission ask is reviewed where its
     /// diff is).
     ShowSession { session: SessionId },
+    /// Start a chat with its first message (#70).
+    Start(Box<StartChat>),
+    /// Start a card of the Slate (#71).
+    StartCard {
+        repo: String,
+        id: i64,
+        worktree: bool,
+    },
+}
+
+/// A message as it goes out: the words, the row the record keeps (with
+/// its pictures' markers), and the pictures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstMessage {
+    pub text: String,
+    pub stored: String,
+    pub images: Vec<String>,
+}
+
+impl From<String> for FirstMessage {
+    fn from(text: String) -> Self {
+        Self {
+            stored: text.clone(),
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+/// A chat that starts with its message already said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartChat {
+    pub repo: std::path::PathBuf,
+    pub title: String,
+    pub message: FirstMessage,
+    /// In a git worktree of its own.
+    pub worktree: bool,
+    /// None: what new chats open in.
+    pub mode: Option<PermissionMode>,
+    pub project: Option<i64>,
+    /// The Slate's card it is for.
+    pub card: Option<i64>,
+    /// Bring it on screen, or let it run behind the chat that is.
+    pub show: bool,
 }
 
 /// The shell hook: weak to the shell, set by tabs.rs. None in tests
@@ -994,6 +1050,17 @@ pub struct ChatView {
     plan_add: Option<Entity<InputState>>,
     plan_reword: Option<(u32, Entity<InputState>)>,
     work_tab: plan_view::WorkTab,
+    board: slate_view::Board,
+    home: home::Home,
+    issues: issues_view::Issues,
+    /// A new worktree's setup command is running, and the message that
+    /// goes out once it is done, with the chat it is for.
+    setting_up: bool,
+    after_setup: Option<(SessionId, FirstMessage)>,
+    /// What names the worktree's branch, when it isn't the first message.
+    branch_words: Option<String>,
+    /// The last turn ended because someone pressed Stop.
+    stopped_by_hand: bool,
     /// What a clicked mark lit, and when.
     flash: Option<(crate::chat::panes::Flash, std::time::Instant)>,
     /// The setup the empty chat does when no endpoint exists.
@@ -1510,6 +1577,13 @@ impl ChatView {
             plan_add: None,
             plan_reword: None,
             work_tab: Default::default(),
+            board: Default::default(),
+            home: Default::default(),
+            issues: Default::default(),
+            setting_up: false,
+            after_setup: None,
+            branch_words: None,
+            stopped_by_hand: false,
             model_card_closed: None,
             composer_stacked: false,
             words_tight: false,
@@ -2257,8 +2331,9 @@ impl ChatView {
     /// Whether a turn is alive in this chat, for the tab strip, a tab
     /// working in the background reads as busy even when its window is
     /// elsewhere.
+    /// A turn runs, or one is about to: its worktree is being set up.
     pub fn is_streaming(&self) -> bool {
-        self.streaming
+        self.streaming || self.after_setup.is_some()
     }
 
     /// Swaps the transcript for a session's stored messages and rebuilds
@@ -2797,7 +2872,7 @@ impl ChatView {
     }
 
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.streaming {
+        if self.is_streaming() {
             // The running turn keeps its view; the new chat gets one
             // of its own.
             if let Some(ask) = self.shell_ask.clone() {
@@ -2841,14 +2916,22 @@ impl ChatView {
     /// the hint vanishes with anything typed. Swapped through the
     /// window handle captured at construction: both call sites (turn
     /// start, turn end) live in windowless async contexts.
-    fn sync_composer_placeholder(&mut self, cx: &mut Context<Self>) {
-        let hint = if self.streaming && self.plan.exists() {
+    fn composer_hint(&self) -> &'static str {
+        if self.streaming && self.plan.exists() {
             PLAN_PLACEHOLDER
         } else if self.streaming {
             STEER_PLACEHOLDER
+        } else if self.slate_showing() {
+            SLATE_PLACEHOLDER
+        } else if self.shows_home() {
+            HOME_PLACEHOLDER
         } else {
             IDLE_PLACEHOLDER
-        };
+        }
+    }
+
+    fn sync_composer_placeholder(&mut self, cx: &mut Context<Self>) {
+        let hint = self.composer_hint();
         if self.input.read(cx).presentation().placeholder().as_ref() == hint {
             return;
         }
@@ -2880,7 +2963,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.streaming {
+        if self.is_streaming() {
             return;
         }
         // The composer belongs to the conversation: its draft and
@@ -3944,11 +4027,7 @@ impl ChatView {
                     if !matches!(gate_store.extracted(&digest_hash), Ok(false)) {
                         return None;
                     }
-                    let flagged = user_turns > 0
-                        && messages.iter().any(|message| {
-                            message.role == gertie_core::Role::Tool
-                                && message.content.contains("web_fetch")
-                        });
+                    let flagged = gertie_core::memory_extract::read_untrusted(&messages);
                     Some((digest, touched, digest_hash, flagged, material))
                 })
                 .await;
@@ -4690,7 +4769,7 @@ impl ChatView {
     ) {
         // A streaming transcript can't be torn down; also no toast for
         // a row that's already inside its undo window.
-        if self.streaming && self.session_id == Some(session_id) {
+        if self.is_streaming() && self.session_id == Some(session_id) {
             return;
         }
         let Some(summary) = self.sessions.iter().find(|s| s.id == session_id) else {
@@ -4782,6 +4861,7 @@ impl ChatView {
     /// A failure is said and the chat works on.
     pub fn set_up_worktree(&mut self, command: String, cx: &mut Context<Self>) {
         let root = self.workspace_root.clone();
+        self.setting_up = true;
         let running = format!("Setting up this worktree: {command}");
         self.push_notice(running.clone(), cx);
         let started = std::time::Instant::now();
@@ -4823,9 +4903,55 @@ impl ChatView {
                     }
                     None => this.push_notice(said.trim_end(), cx),
                 }
+                this.setting_up = false;
+                if let Some((session, first)) = this.after_setup.take()
+                    && this.session_id == Some(session)
+                {
+                    this.deliver_message(session, first.text, first.stored, first.images, cx);
+                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Gives this empty chat its name and says its first message, at
+    /// once or when its worktree's `setup` has run.
+    pub fn begin(
+        &mut self,
+        start: &StartChat,
+        setup: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<SessionId, String> {
+        let title: String = gertie_core::strip_invisible(&start.title)
+            .chars()
+            .take(TITLE_CHARS)
+            .collect();
+        let session = self
+            .store
+            .create_session(&title)
+            .map_err(|error| error.to_string())?;
+        if let Some(mode) = start.mode {
+            self.mode = mode;
+        }
+        let _ = self.store.set_session_mode(session, self.mode);
+        if start.project.is_some() {
+            let _ = self.store.set_session_project(session, start.project);
+        }
+        self.store
+            .set_session_workspace(session, &self.workspace_root);
+        self.session_id = Some(session);
+        self.branch_words = Some(start.title.clone());
+        self.reload_lists();
+        let message = start.message.clone();
+        match setup {
+            Some(command) => {
+                self.after_setup = Some((session, message));
+                self.set_up_worktree(command, cx);
+            }
+            None => self.deliver_message(session, message.text, message.stored, message.images, cx),
+        }
+        Ok(session)
     }
 
     /// The settle_command (config), run in the settling session's
@@ -5116,7 +5242,7 @@ impl ChatView {
     /// it when it can; a running turn or a worktree tab (whose root is
     /// its checkout) hands it to a new view instead.
     pub fn new_chat_in(&mut self, project: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.streaming || self.branch_naming.is_some() {
+        if self.is_streaming() || self.branch_naming.is_some() {
             if let Some(ask) = self.shell_ask.clone() {
                 ask(ShellRequest::NewChatIn { project }, window, cx);
             }
@@ -5570,7 +5696,7 @@ impl ChatView {
         // fine; stripped here at the system's entrance, so the record,
         // the transcript, and the model all read the same words.
         let typed = gertie_core::strip_invisible(&raw);
-        if typed.is_empty() {
+        if typed.is_empty() || self.home.leaving {
             return;
         }
         // Whatever leaves the composer ends a recall walk, the walk's
@@ -5656,7 +5782,7 @@ impl ChatView {
         // turn), so a message carrying chips always queues, and the
         // chips ride with it: the queue row holds the stored form,
         // image markers included, exactly what a send would persist.
-        if self.streaming {
+        if self.is_streaming() {
             let carries_attachments = !self.attachments.is_empty();
             let steered = steer && !carries_attachments && self.steer(text.clone());
             if !steered {
@@ -5722,12 +5848,20 @@ impl ChatView {
             }
             None => (text, stored, images),
         };
+        if self.session_id.is_none() && self.home.worktree && self.shows_home() {
+            let first = FirstMessage {
+                text,
+                stored,
+                images,
+            };
+            return self.leave_home(typed, first, window, cx);
+        }
         // First message of a chat: the session is born here, titled by
         // what was typed, the invocation, not the expansion.
         let session_id = match self.session_id {
             Some(session_id) => session_id,
             None => {
-                let title: String = typed.chars().take(48).collect();
+                let title: String = typed.chars().take(TITLE_CHARS).collect();
                 let session_id = self.store.create_session(&title).expect("create session");
                 // The chip's posture at birth is the session's record,
                 // config default unless the chip moved first. The
@@ -5785,7 +5919,7 @@ impl ChatView {
                 root: naming.root.clone(),
                 prefix: naming.prefix.clone(),
             };
-            let stored = stored.clone();
+            let stored = self.branch_words.take().unwrap_or_else(|| stored.clone());
             cx.background_executor()
                 .spawn(async move {
                     let _ = crate::worktree::name_branch_from_first_message(&naming, &stored);
@@ -7323,7 +7457,7 @@ impl ChatView {
                 let origin = ClickOrigin {
                     root: self.workspace_root.clone(),
                     session: self.session_id,
-                    streaming: self.streaming,
+                    streaming: self.is_streaming(),
                     scopes: self.scopes(),
                 };
                 let routing = router(session_id, stored_root, origin, window, cx);
@@ -7596,6 +7730,9 @@ impl Render for ChatView {
         self.update_header_slim();
         self.prepare_first_run(window, cx);
         self.prepare_plan(window, cx);
+        self.prepare_issues(window, cx);
+        self.prepare_slate();
+        self.prepare_home(cx);
         // Owned copy: the overlay below reads it after the mutable
         // cx borrows begin.
         let theme = cx.theme().clone();
@@ -7607,7 +7744,7 @@ impl Render for ChatView {
         let setup = self.no_endpoint() && self.turns.is_empty();
         self.note_question();
         let narrow = self.narrow(window);
-        let work_shown = work.is_some() && self.work_open && self.panel != Panel::Memory;
+        let work_shown = self.work_open && self.panel != Panel::Memory;
         // Under the fold width the work side never splits the window:
         // it opens over the words, beside its strip (#54). A call that
         // needs your OK is in the words, so nothing lies over them then.
@@ -7621,9 +7758,14 @@ impl Render for ChatView {
         self.work_shown = work_shown;
         self.work_split = work_shown && !overlay;
         self.work_over_words = overlay;
+        let hint = self.composer_hint();
+        if self.input.read(cx).presentation().placeholder().as_ref() != hint {
+            self.input
+                .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        }
         let words_width = self.words_width(window, work_shown && !overlay);
         self.words_tight = self.words_are_tight(window, words_width);
-        let (work_side, work_overlay) = match work.filter(|_| work_shown) {
+        let (work_side, work_overlay) = match work_shown.then_some(work) {
             Some(view) if overlay => {
                 let width = self.overlay_width(window);
                 let pane = self.render_work_pane(view, cx);
@@ -7645,8 +7787,12 @@ impl Render for ChatView {
                 )
             }
             Some(view) => (self.render_work_pane(view, cx), None),
+            // Nothing to open there yet but the Slate, which it names.
+            None if self.shows_home() => (div().into_any_element(), None),
             None => (self.render_work_strip(cx), None),
         };
+        let home = self.shows_home();
+        let tall = window.viewport_size().height > px(700.);
         if std::env::var_os("GERTIE_BOOT_TRACE").is_some() && !self.first_frame_done {
             self.first_frame_done = true;
             eprintln!(
@@ -7784,7 +7930,18 @@ impl Render for ChatView {
                             .min_w_0()
                             .relative()
                             .bg(crate::ink::palette(cx).paper)
-                            .child(self.render_words_header(cx))
+                            .map(|pane| {
+                                if home {
+                                    pane.items_center().px(px(22.)).child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(home::HOME_WIDTH))
+                                            .child(self.render_home_head(tall, cx)),
+                                    )
+                                } else {
+                                    pane.child(self.render_words_header(cx))
+                                }
+                            })
                             .child(
                                 // The transcript area's container wraps
                                 // exactly the list, not the composer
@@ -7797,7 +7954,8 @@ impl Render for ChatView {
                                     .id("transcript-area")
                                     .test_support()
                                     .relative()
-                                    .flex_1()
+                                    .w_full()
+                                    .when(!home, |area| area.flex_1())
                                     .min_h_0()
                                     .key_context("Transcript")
                                     .track_focus(&self.transcript_focus)
@@ -7820,7 +7978,7 @@ impl Render for ChatView {
                             // (M7 PR 3): no endpoint is the one blocking
                             // fact, a fresh install gets the one-minute
                             // tour.
-                            .when(self.turns.is_empty() && !setup, |col| {
+                            .when(self.turns.is_empty() && !setup && !home, |col| {
                                 col.child(
                                     div()
                                         .absolute()
@@ -7838,6 +7996,11 @@ impl Render for ChatView {
                                 // full window height, so nothing here
                                 // spans the window.
                                 v_flex()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .when(home, |composer| {
+                                        composer.max_w(px(home::HOME_WIDTH))
+                                    })
                                     .when(self.find.is_some(), |composer| {
                                         // The find bar: query, match
                                         // count, walk, close. Focus sits
@@ -8428,6 +8591,16 @@ impl Render for ChatView {
                                     .child(self.render_composer_area(cx))
 
                             )
+                            .when(home, |pane| {
+                                pane.child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .max_w(px(home::HOME_WIDTH))
+                                        .child(self.render_home_lists(cx)),
+                                )
+                            })
                             // Over the conversation, which waits under
                             // it: the setup, or what the memory is.
                             .when(setup, |pane| pane.child(self.render_first_run(cx)))
@@ -8549,16 +8722,6 @@ fn turn_from_row(row: &gertie_core::Message) -> Option<Turn> {
 /// The footer's word for a mode, the enum's snake_case config
 /// spelling, spoken the way the UI speaks.
 fn mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Supervised => "supervised",
-        PermissionMode::AcceptEdits => "accept edits",
-        PermissionMode::Auto => "auto",
-        PermissionMode::FullAccess => "full access",
-    }
-}
-
-/// The posture in words, for the footer beside its dots.
-fn posture_words(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Supervised => "supervised",
         PermissionMode::AcceptEdits => "accept edits",

@@ -160,6 +160,24 @@ fn root_design(
     }
 }
 
+/// The Slate's tools (#71), over this root's cards.
+fn insert_slate_tools(
+    map: &mut std::collections::BTreeMap<String, Arc<dyn gertie_core::Tool>>,
+    store: &Arc<gertie_core::SessionStore>,
+    root: &Path,
+) {
+    use gertie_tools::slate::{SLATE, START_CARDS, Slate, StartCards};
+    let repo = crate::worktree::slate_repo(root);
+    map.insert(
+        SLATE.into(),
+        Arc::new(Slate::new(store.clone(), repo.clone())),
+    );
+    map.insert(
+        START_CARDS.into(),
+        Arc::new(StartCards::new(store.clone(), repo)),
+    );
+}
+
 /// `show`, rendering pages as this root's mockups may (#175).
 fn insert_show_tool(
     tools: &mut gertie_core::ToolRegistry,
@@ -573,7 +591,14 @@ impl Bootstrap {
         // label tail, since only endpoints change live.
         let capability_start = label.len();
 
+        // An ephemeral run gets an in-memory store and never opens the
+        // real one, which opening alone would change: a newer Gertie
+        // brings an older store up to date.
         let store = match crate::config::Config::data_dir() {
+            _ if ephemeral => gertie_core::SessionStore::open(std::path::Path::new(":memory:"))
+                .map(Arc::new)
+                .map_err(|error| eprintln!("warning: ephemeral store: {error}"))
+                .ok(),
             Some(data_dir) => {
                 if let Err(error) = std::fs::create_dir_all(&data_dir) {
                     eprintln!("warning: could not create {}: {error}", data_dir.display());
@@ -597,17 +622,6 @@ impl Bootstrap {
                 }
             }
             None => None,
-        };
-        // An ephemeral run swaps the real store for an in-memory one:
-        // the boot's shape never changes, and the throwaway evaporates
-        // at exit. Nothing downstream knows or cares.
-        let store = if ephemeral {
-            gertie_core::SessionStore::open(std::path::Path::new(":memory:"))
-                .map(Arc::new)
-                .map_err(|error| eprintln!("warning: ephemeral store: {error}"))
-                .ok()
-        } else {
-            store
         };
         let Some(store) = store else {
             eprintln!("error: no session store; refusing to run without persistence");
@@ -817,6 +831,8 @@ impl Bootstrap {
         // without a card and costs no extra request.
         map.insert("status".into(), Arc::new(gertie_tools::Status));
         root_independent.push("status".into());
+
+        insert_slate_tools(map, &store, &workspace_root);
 
         // The plan (#69): the loop keeps it, this carries its schema.
         map.insert(
@@ -1043,6 +1059,7 @@ impl Bootstrap {
             for (name, tool) in self.shared.read().unwrap().iter() {
                 map.insert(name.clone(), tool.clone());
             }
+            insert_slate_tools(map, &self.store, &root);
             // This chat's own window back into its record.
             map.insert(
                 "read_session".into(),

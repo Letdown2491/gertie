@@ -417,7 +417,7 @@ impl ChatView {
                             // What the row shows (cleaned of invisible
                             // tricks) is what a selection copies.
                             .child(crate::selectable::text(
-                                display_text(text),
+                                crate::issues::folded(&display_text(text)),
                                 Vec::new(),
                                 &crate::selectable::Runs::new(key),
                             )),

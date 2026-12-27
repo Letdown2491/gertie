@@ -196,6 +196,16 @@ impl Notices {
     }
 }
 
+/// The chat that just ended left the way free for a card of the Slate
+/// (#71). It replaces that chat's own "done".
+pub fn ready(session: SessionId, card: &str, choice: NotifyChoice) -> Option<Notice> {
+    (choice == NotifyChoice::All).then(|| Notice::Show {
+        session,
+        title: card.to_string(),
+        body: "Ready to start: what it waited for is done.".into(),
+    })
+}
+
 /// The body of a finished turn's notification: the face's words.
 fn ended(verb: &str) -> &'static str {
     match verb {

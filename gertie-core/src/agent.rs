@@ -510,7 +510,8 @@ pub fn uncontracted_agent_types() -> Vec<AgentType> {
 ///
 /// Posting in the user's name (`nostr_post`, #108) is the leader's call
 /// too: a worker sees only its brief, not what the user asked for.
-pub const WORKER_WITHHELD: [&str; 3] = ["remember", "memory", "nostr_post"];
+/// The Slate (#71) is laid out with the user, so it is as well.
+pub const WORKER_WITHHELD: [&str; 5] = ["remember", "memory", "nostr_post", "slate", "start_cards"];
 
 /// The worker's registry: allowlist applied, agent tools and memory
 /// writes stripped, depth-1 enforced by what the map contains, not by

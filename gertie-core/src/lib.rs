@@ -24,6 +24,7 @@ pub mod prune;
 pub mod repo_map;
 pub mod request;
 pub mod sent;
+pub mod slate;
 pub mod snapshot;
 #[doc(hidden)]
 pub mod testing;
@@ -237,6 +238,10 @@ pub struct SessionSummary {
     /// Seconds since the chat's last activity (or its creation), as of
     /// the listing: the rail popover's age column.
     pub idle_secs: Option<u64>,
+    /// That activity was today, by this computer's clock.
+    pub today: bool,
+    /// How its last turn ended ("done", "check failed"), once one has.
+    pub ended: Option<String>,
 }
 
 /// The most a search snippet carries, in characters (#152). FTS5
@@ -269,6 +274,8 @@ pub struct HistoryHit {
 /// then move to any thread (background writes arrive in M3).
 pub struct SessionStore {
     connection: std::sync::Mutex<Connection>,
+    /// Counts the changes to every slate ([`slate`]).
+    slate_version: std::sync::atomic::AtomicU64,
 }
 
 impl SessionStore {
@@ -413,6 +420,8 @@ impl SessionStore {
             ("last_sent", "TEXT"),
             // The chat's plan (#69), as JSON.
             ("plan", "TEXT"),
+            // How the last turn ended, in a word or two (#62).
+            ("ended", "TEXT"),
         ] {
             if !session_columns.contains(&column.to_string()) {
                 connection.execute(
@@ -445,8 +454,10 @@ impl SessionStore {
         // triggers: the sync pass owns these rows in batches.
         crate::memory::migrate(&connection)?;
         crate::projects::migrate(&connection)?;
+        crate::slate::migrate(&connection)?;
         Ok(Self {
             connection: std::sync::Mutex::new(connection),
+            slate_version: Default::default(),
         })
     }
 
@@ -521,6 +532,9 @@ impl SessionStore {
                         .ok()
                         .flatten()
                         .map(|secs| secs.max(0) as u64),
+                    // The home view lists chats only.
+                    today: false,
+                    ended: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -611,7 +625,10 @@ impl SessionStore {
                     s.last_context_tokens,
                     s.settled_at IS NOT NULL, s.limited_at IS NOT NULL, s.mode, s.workspace_root,
                     s.project_id,
-                    CAST((julianday('now') - julianday(COALESCE(s.last_activity_at, s.created_at))) * 86400 AS INTEGER)
+                    CAST((julianday('now') - julianday(COALESCE(s.last_activity_at, s.created_at))) * 86400 AS INTEGER),
+                    date(COALESCE(s.last_activity_at, s.created_at), 'localtime')
+                        IS date('now', 'localtime'),
+                    s.ended
              FROM sessions s
              LEFT JOIN messages m ON m.session_id = s.id
              WHERE s.kind = 'chat'
@@ -640,9 +657,20 @@ impl SessionStore {
                     .ok()
                     .flatten()
                     .map(|secs| secs.max(0) as u64),
+                today: row.get(12)?,
+                ended: row.get(13)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// Notes how a chat's last turn ended.
+    pub fn set_session_ended(&self, session_id: SessionId, ended: &str) -> rusqlite::Result<()> {
+        self.connection.lock().unwrap().execute(
+            "UPDATE sessions SET ended = ?2 WHERE id = ?1",
+            rusqlite::params![session_id.0 as i64, ended],
+        )?;
+        Ok(())
     }
 
     /// Settles or un-settles a session: the human put the work down
@@ -1196,7 +1224,17 @@ impl SessionStore {
             [session_id.0 as i64],
         )?;
         transaction.execute("DELETE FROM sessions WHERE id = ?1", [session_id.0 as i64])?;
-        transaction.commit()
+        // Ids are used again: a card must not find itself another chat.
+        let cards = transaction.execute(
+            "UPDATE slate_cards SET session_id = NULL WHERE session_id = ?1",
+            [session_id.0 as i64],
+        )?;
+        transaction.commit()?;
+        if cards > 0 {
+            self.slate_version
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Parks a follow-up for a session that is mid-turn: a full user

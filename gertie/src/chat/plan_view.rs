@@ -18,6 +18,8 @@ pub enum WorkTab {
     #[default]
     Work,
     Plan,
+    Slate,
+    Issues,
 }
 
 /// A step on its way to another place in the list.
@@ -31,21 +33,40 @@ struct Ghost(SharedString);
 
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = ink::palette(cx).on_ink();
-        div()
-            .max_w(px(360.))
-            .px(px(12.))
-            .py(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(pal.edge)
-            .bg(pal.ink_card)
-            .font_family(ink::SANS)
-            .text_size(px(12.5))
-            .text_color(pal.ink_label)
-            .truncate()
-            .child(self.0.clone())
+        ghost(self.0.clone(), cx)
     }
+}
+
+/// A row on the move, as the pointer carries it.
+pub(crate) fn ghost(words: SharedString, cx: &App) -> gpui_kit::Div {
+    let pal = ink::palette(cx).on_ink();
+    div()
+        .max_w(px(360.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(pal.edge)
+        .bg(pal.ink_card)
+        .font_family(ink::SANS)
+        .text_size(px(12.5))
+        .text_color(pal.ink_label)
+        .truncate()
+        .child(words)
+}
+
+/// How far a plan has come: what is done, and the step being worked on.
+pub(crate) fn plan_bar(done: usize, all: usize, doing: bool, pal: Palette) -> gpui_kit::Div {
+    let part = |count: usize| gpui_kit::relative(count as f32 / all.max(1) as f32);
+    h_flex()
+        .h(px(3.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(pal.ink_line)
+        .child(div().h_full().w(part(done)).bg(pal.ink_muted))
+        .when(doing, |bar| {
+            bar.child(div().h_full().w(part(1)).bg(pal.live))
+        })
 }
 
 /// A step's words, its `code` in the exact-words color.
@@ -254,15 +275,19 @@ impl ChatView {
         self.work_shown && self.work_tab == WorkTab::Plan
     }
 
-    /// Work and Plan, over whichever of them shows. A chat with no plan
-    /// has nothing to choose between.
+    pub(crate) fn slate_showing(&self) -> bool {
+        self.work_shown && self.work_tab == WorkTab::Slate
+    }
+
+    /// What the work side can show: a plan once there is one, issues
+    /// when the folder is a GitHub repo's.
     pub(crate) fn render_work_tabs(
         &self,
         view: &WorkView,
         pal: Palette,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let plan = self.plan.get()?;
+    ) -> AnyElement {
+        let plan = self.plan.get();
         let steps = view.shape.marks().len();
         let tab = |tab: WorkTab, name: &'static str, count: String, cx: &mut Context<Self>| {
             let on = self.work_tab == tab;
@@ -286,30 +311,37 @@ impl ChatView {
                 .text_color(if on { pal.ink_text } else { pal.ink_muted })
                 .hover(|tab| tab.text_color(pal.ink_text))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    if tab == WorkTab::Issues {
+                        this.show_issues(None, cx);
+                    }
                     this.work_tab = tab;
                     cx.notify();
                 }))
                 .child(div().font_weight(FontWeight::MEDIUM).child(name))
                 .child(div().text_color(pal.ink_muted).child(count))
         };
-        let count = if steps == 0 {
-            String::new()
-        } else {
-            steps.to_string()
+        let count = |count: usize| {
+            if count == 0 {
+                String::new()
+            } else {
+                count.to_string()
+            }
         };
-        Some(
-            h_flex()
-                .flex_shrink_0()
-                .w_full()
-                .px(px(WORK_PAD - 8.))
-                .border_b_1()
-                .border_color(pal.ink_line)
-                .font_family(ink::SANS)
-                .text_size(px(12.))
-                .child(tab(WorkTab::Work, "Work", count, cx))
-                .child(tab(WorkTab::Plan, "Plan", count_words(&plan), cx))
-                .into_any_element(),
-        )
+        h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(WORK_PAD - 8.))
+            .border_b_1()
+            .border_color(pal.ink_line)
+            .font_family(ink::SANS)
+            .text_size(px(12.))
+            .child(tab(WorkTab::Work, "Work", count(steps), cx))
+            .children(plan.map(|plan| tab(WorkTab::Plan, "Plan", count_words(&plan), cx)))
+            .child(tab(WorkTab::Slate, "Slate", count(self.slate_count()), cx))
+            .when(self.issues.repo.is_some(), |tabs| {
+                tabs.child(tab(WorkTab::Issues, "Issues", self.issues.count(), cx))
+            })
+            .into_any_element()
     }
 
     /// The header's words over the plan: what it is for, and how far it
@@ -393,18 +425,9 @@ impl ChatView {
         let doing = plan.doing().map(|step| step.id);
         let mut chips = self.step_chips(plan);
         let bar = plan.started.then(|| {
-            let part = |count: usize| gpui_kit::relative(count as f32 / all.max(1) as f32);
-            h_flex()
+            plan_bar(done, all, doing.is_some(), pal)
                 .mx(px(WORK_PAD))
                 .mt(px(16.))
-                .h(px(3.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(pal.ink_line)
-                .child(div().h_full().w(part(done)).bg(pal.ink_muted))
-                .when(doing.is_some(), |bar| {
-                    bar.child(div().h_full().w(part(1)).bg(pal.live))
-                })
         });
         let rows: Vec<AnyElement> = plan
             .steps

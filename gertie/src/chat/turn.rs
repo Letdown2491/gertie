@@ -104,6 +104,7 @@ impl ChatView {
         // A new turn: no verdict yet. A work side laid over the words
         // folds so the reply can be read; one beside them stays as set.
         self.turn_checked = None;
+        self.stopped_by_hand = false;
         if self.work_over_words {
             self.work_open = false;
         }
@@ -962,6 +963,16 @@ impl ChatView {
             let _ = stop.send(());
             self.set_activity("Stopping…");
             cx.notify();
+        } else if let Some((_, first)) = self.after_setup.take() {
+            // Its worktree is still being set up: the message never
+            // went, so it comes back.
+            self.stopped_by_hand = true;
+            let text = self.restore_marker_chips(&first.stored, cx);
+            self.hand_back(&text, cx);
+            self.push_notice(
+                "Stopped before the message went out. The setup command runs to its end.",
+                cx,
+            );
         }
     }
 
@@ -990,6 +1001,7 @@ impl ChatView {
         gertie_core::close_unanswered_calls(&mut self.history.blocking_lock(), STOPPED);
         self.approval_replies.clear();
         self.active_worker_call = None;
+        self.stopped_by_hand = true;
         self.push_notice("Stopped.", cx);
     }
 

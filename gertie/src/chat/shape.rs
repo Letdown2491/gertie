@@ -130,7 +130,9 @@ pub fn kind_of(name: &str, arguments: &str, verify: Option<&str>) -> Kind {
             }
         }
         gertie_core::PLAN_TOOL => Kind::Plan,
-        "status" | "load_skill" => Kind::Quiet,
+        // The Slate shows its own cards.
+        "status" | "load_skill" | gertie_tools::slate::SLATE => Kind::Quiet,
+        gertie_tools::slate::START_CARDS => Kind::Run,
         // A post changes the world outside: a numbered step (#108).
         // A drawing makes something: a step, never a look.
         "nostr_post" | "generate_image" => Kind::Run,

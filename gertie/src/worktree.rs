@@ -90,6 +90,48 @@ pub fn main_checkout(root: &Path) -> Option<PathBuf> {
     (worktrees.ends_with(".gertie/worktrees")).then(|| gertie.parent().map(Path::to_path_buf))?
 }
 
+/// The branch a gertie-made worktree is on, read from git's own files:
+/// the Slate asks for every card.
+pub fn branch(root: &Path) -> Option<String> {
+    main_checkout(root)?;
+    let link = std::fs::read_to_string(root.join(".git")).ok()?;
+    let dir = root.join(link.strip_prefix("gitdir:")?.trim());
+    let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    Some(branch.to_string())
+}
+
+/// The name a folder's Slate goes by (#71): its repo's, so a worktree
+/// shows the same cards as the checkout it came from.
+pub fn slate_repo(root: &Path) -> String {
+    let repo = main_checkout(root).unwrap_or_else(|| root.to_path_buf());
+    let repo = repo.canonicalize().unwrap_or(repo);
+    repo.to_string_lossy().into_owned()
+}
+
+/// A checkout nothing has worked in yet, for a chat that starts by
+/// itself: `open` may give back an earlier run's, with its work in it.
+pub fn open_unused(repo_root: &Path) -> Result<PathBuf, String> {
+    // Two chats started together must not land in one checkout.
+    static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = OPENING.lock().unwrap_or_else(|held| held.into_inner());
+    let used = |name: &str| {
+        repo_root.join(".gertie/worktrees").join(name).exists()
+            || std::process::Command::new("git")
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("refs/heads/gertie/{name}"))
+                .current_dir(repo_root)
+                .output()
+                .is_ok_and(|output| output.status.success())
+    };
+    // Not a window's own `tab-0`, which it reserves without looking.
+    let name = (1..)
+        .map(|number| format!("tab-s{number}"))
+        .find(|name| !used(name))
+        .expect("numbers don't run out");
+    create(repo_root, &name)
+}
+
 /// One path from a copy or link list, judged: where it is in the main
 /// checkout. `Ok(None)` when there is nothing there; an error says why
 /// it is refused.

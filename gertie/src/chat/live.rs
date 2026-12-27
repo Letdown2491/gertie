@@ -403,42 +403,34 @@ impl ChatView {
 
     /// The running list as words (#101), and the now line's.
     pub fn live_for_test(&self) -> (Vec<String>, String) {
-        match self.work_view().filter(|view| view.running) {
-            Some(view) => (
+        match self.work_view() {
+            view if view.running => (
                 self.live_lines(&view).iter().map(LiveLine::text).collect(),
                 self.now_text(&view),
             ),
-            None => (Vec::new(), String::new()),
+            _ => (Vec::new(), String::new()),
         }
     }
 
     /// The work side's list for the latest turn as words, running or
     /// done (#101).
     pub fn work_lines_for_test(&self) -> Vec<String> {
-        self.work_view()
-            .map(|view| self.live_lines(&view).iter().map(LiveLine::text).collect())
-            .unwrap_or_default()
+        let view = self.work_view();
+        self.live_lines(&view).iter().map(LiveLine::text).collect()
     }
 
     /// The log's questions, by their rows (#98).
     pub fn log_questions_for_test(&self) -> Vec<usize> {
-        self.work_view()
-            .map(|view| {
-                self.session_log(&view)
-                    .iter()
-                    .map(|turn| turn.question)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.session_log(&self.work_view())
+            .iter()
+            .map(|turn| turn.question)
+            .collect()
     }
 
     /// The session's log as words (#98): "§ question" for a separator,
     /// then its turn's lines.
     pub fn session_log_for_test(&self) -> Vec<String> {
-        let Some(view) = self.work_view() else {
-            return Vec::new();
-        };
-        self.session_log(&view)
+        self.session_log(&self.work_view())
             .iter()
             .flat_map(|turn| {
                 std::iter::once(format!("§ {}", turn.text))

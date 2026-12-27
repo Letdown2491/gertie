@@ -1199,6 +1199,15 @@ impl MemoryStore {
         entries
     }
 
+    /// How many current entries cite files that have changed since.
+    pub fn need_a_look(&self) -> usize {
+        self.scan()
+            .iter()
+            .filter(|entry| entry.valid_until.is_none())
+            .filter(|entry| !entry.recheck.is_empty() || !self.changed_evidence(entry).is_empty())
+            .count()
+    }
+
     /// The next unused numeric id for a tier. Ids live in the files, so
     /// a fresh scan is the whole ledger; nothing is allocated in the db.
     fn next_id(&self, tier: Tier) -> String {

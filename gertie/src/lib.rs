@@ -13,6 +13,7 @@ pub mod eval_nostr;
 pub mod eval_state;
 pub mod headless;
 pub mod ink;
+pub mod issues;
 pub mod keymap;
 pub mod markdown;
 pub mod notices;

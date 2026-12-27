@@ -19,6 +19,7 @@ pub mod screenshot;
 pub mod shape;
 pub mod show;
 pub mod skills;
+pub mod slate;
 pub mod templates;
 pub mod walk;
 pub mod web;

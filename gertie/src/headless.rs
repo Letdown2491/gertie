@@ -188,13 +188,17 @@ pub(crate) fn drive_turn(
     decide: &mut dyn FnMut(&gertie_core::ToolCall) -> PermissionDecision,
 ) -> (Outcome, String) {
     let history = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    // Cards start in the window, and there is none here.
+    let mut tools = (*boot.tools).clone();
+    tools.remove(gertie_tools::slate::START_CARDS);
+    let tools = Arc::new(tools);
     let plan = gertie_core::PlanHandle::default();
     let stream = gertie_core::run_turn(gertie_core::TurnSpec {
         plan: plan.clone(),
         // Someone must be there to say go.
         plan_waits,
         provider,
-        tools: boot.tools.clone(),
+        tools,
         history,
         user_message: Some(prompt),
         resume_calls: Vec::new(),

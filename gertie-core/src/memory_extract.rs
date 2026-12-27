@@ -18,6 +18,28 @@ use crate::sanitize_untrusted;
 use futures_util::StreamExt;
 use std::sync::Arc;
 
+/// How text someone else wrote opens where a message of yours carries it
+/// (a GitHub issue you started a chat from).
+pub const UNTRUSTED_MARK: &str = "[untrusted content:";
+
+/// Whether the session read words that aren't yours or the project's:
+/// a web page, a search, a note, an issue, an MCP server's answer, or
+/// the report of a worker that may read the web. What it learned is
+/// then looked at more closely, and never applied by itself.
+pub fn read_untrusted(messages: &[crate::Message]) -> bool {
+    messages.iter().any(|message| match message.role {
+        crate::Role::Tool => message.tool_name.as_deref().is_some_and(|name| {
+            matches!(
+                name,
+                "web_fetch" | "web_search" | "agent_research" | "agent_explore"
+            ) || name.starts_with("nostr")
+                || name.starts_with("mcp_")
+        }),
+        crate::Role::User => message.content.contains(UNTRUSTED_MARK),
+        _ => false,
+    })
+}
+
 /// A session's digest: the text the extraction call sees. Built from
 /// the session's persisted messages (the record, not the framing).
 pub fn digest_from(messages: &[crate::Message], max_chars: usize) -> String {
@@ -834,5 +856,42 @@ mod tests {
         assert!(unsupported[1].contains("supersede p1"));
         // The prompt asks for the quote.
         assert!(extraction_prompt("d", "i", &[]).contains("\"support\""));
+    }
+
+    /// A page, a search or an issue marks the session; talk about them
+    /// doesn't, and neither does a tool that only prints the name.
+    #[test]
+    fn a_session_that_read_other_peoples_words_is_marked() {
+        let row = |role, tool: Option<&str>, content: &str| crate::Message {
+            id: crate::MessageId(1),
+            parent_id: None,
+            role,
+            content: content.into(),
+            tool_call_id: None,
+            tool_name: tool.map(Into::into),
+            tool_arguments: None,
+            images: Vec::new(),
+        };
+        use crate::Role::{Tool, User};
+        for (message, marked) in [
+            (row(Tool, Some("web_fetch"), "a page"), true),
+            (row(Tool, Some("web_search"), "results"), true),
+            (row(Tool, Some("nostr_read"), "a note"), true),
+            (row(Tool, Some("mcp_browser_open"), "a page"), true),
+            (row(Tool, Some("agent_research"), "a report"), true),
+            (row(Tool, Some("agent_implement"), "a report"), false),
+            (
+                row(User, None, "Do it\n[untrusted content: a GitHub issue]"),
+                true,
+            ),
+            (row(Tool, Some("grep"), "fn web_fetch()"), false),
+            (row(User, None, "use web_fetch"), false),
+        ] {
+            assert_eq!(
+                read_untrusted(std::slice::from_ref(&message)),
+                marked,
+                "{message:?}"
+            );
+        }
     }
 }

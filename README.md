@@ -51,6 +51,9 @@ fronts, nothing shared over the network.
 - **Help with interfaces**: the first UI edit of a session brings the model a short checklist (states, accessibility, wording, timing) and names your project's design system. The `design` agent critiques a screen or compares concepts, and with the critique on (Settings, Design) it looks at every UI change before the turn ends. The critique is off by default, and needs a model that reads images and either Chrome (or Chromium, Brave, Edge) or a browser MCP.
 - **Long work without stopping**: a turn goes on for as long as it makes progress, with no fixed number of steps. When it only repeats itself, Gertie asks the model to try another way, then pauses if that doesn't help. The rounds and tokens used so far show beside Stop, and you can cap a turn's tokens in Settings, Tools & agents.
 - **A plan you can change**: for bigger jobs Gertie writes its steps down first, in a Plan tab beside the work. Reword, reorder, cross out or add steps, before it starts or while it runs. In supervised mode nothing changes until you press Start the plan.
+- **A Slate for the project's tasks**: cards beside the chat, each started in a chat of its own, in a worktree if you like. A card can wait for others and start by itself when they're done. You see at a glance what runs and what needs you.
+- **Your GitHub issues, next to the work**: read the repo's open issues, put them on the Slate, or start a chat from one. Read-only, through your own `gh` sign-in, and only when you look.
+- **A home that says where things stand**: a new chat opens on what waits on you, what runs and what finished, with a place to say what comes next.
 - **Settings that apply at once**: every change in Settings, and every switch of the permission level, reaches the chat right away, a running turn at its next step, with no restart. Each chat keeps its own permission level.
 - **Notifications when you're elsewhere**: while Gertie's window isn't focused, a desktop notification says a chat is waiting on you or that a long turn ended. A click opens that chat, and coming back to Gertie clears them. Choose All, Waiting (only when a chat needs you) or Off in Settings, Chat.
 - **Parallel and worktree chats**: a running turn keeps going while you open another
@@ -148,7 +151,7 @@ version of this whole list.
 
 - Zero telemetry. Outbound traffic: the endpoints you configure, the search backend,
   and `web_fetch` to model-chosen hosts (each fetch prompts with its URL; the update
-  check is opt-in).
+  check is opt-in), and GitHub when you open the Issues view of a repo hosted there.
 - API keys resolve from the environment (`api_key_env`), never required in the config
   file; a literal key is allowed but flagged in the status line. Commands the agent runs and MCP servers start without them: every `api_key_env` and anything named like a key is withheld, unless `[security] keep_env` lets it through.
 - Tool calls: reads auto-approved; `web_fetch` shows a card with its URL before it

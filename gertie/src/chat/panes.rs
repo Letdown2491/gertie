@@ -5,6 +5,7 @@
 //! pieces (the marks). The words pane's rows stay in
 //! transcript.rs; they read the thread from here.
 
+use super::plan_view::WorkTab;
 use super::shape::{self, Kind, Shape, Stage};
 use super::*;
 use crate::ink::{self, Palette};
@@ -761,7 +762,7 @@ impl ChatView {
         let (start, _) = self.span_around(call);
         self.scroll_to_call = Some(call);
         self.open_work();
-        self.work_tab = super::plan_view::WorkTab::Work;
+        self.work_tab = WorkTab::Work;
         self.flash = Some((Flash::Card { start, number }, std::time::Instant::now()));
         self.schedule_flash_end(cx);
         cx.notify();
@@ -1056,7 +1057,7 @@ impl ChatView {
     /// running or waiting (a message queued mid-turn adds a user row
     /// after it, which must not orphan the work), else everything
     /// after the last user message.
-    fn latest_span(&self) -> (usize, usize) {
+    pub(crate) fn latest_span(&self) -> (usize, usize) {
         let live = self.turns.iter().rposition(|turn| {
             matches!(
                 turn,
@@ -1076,43 +1077,42 @@ impl ChatView {
     /// turn; else the latest turn when it did work; else the most
     /// recent turn that did. A chat-only turn used to fold the pane to
     /// its strip, which read as the column closing by itself; the log
-    /// holds the whole session, so the pane stays. Only a session with
-    /// no work at all has none.
-    pub(crate) fn work_view(&self) -> Option<WorkView> {
+    /// holds the whole session, so the pane stays.
+    pub(crate) fn work_view(&self) -> WorkView {
         let (start, end) = self.latest_span();
         let shape = self.shape_of(start, end);
         if self.streaming || !shape.chat_only() {
-            return Some(WorkView {
+            return WorkView {
                 start,
                 end,
                 running: self.streaming,
                 shape,
-            });
+            };
         }
         let mut cursor = start;
         while cursor > 0 {
             let (earlier_start, earlier_end) = self.span_around(cursor.saturating_sub(2));
             let earlier = self.shape_of(earlier_start, earlier_end);
             if !earlier.chat_only() {
-                return Some(WorkView {
+                return WorkView {
                     start: earlier_start,
                     end: earlier_end,
                     running: false,
                     shape: earlier,
-                });
+                };
             }
             if earlier_start == 0 {
                 break;
             }
             cursor = earlier_start;
         }
-        // No work yet, but a plan to show (#69).
-        self.plan.exists().then_some(WorkView {
+        // No work yet: the plan and the Slate still have their place.
+        WorkView {
             start,
             end,
             running: false,
             shape,
-        })
+        }
     }
 
     /// A turn in one sentence, for the header and its separator in the
@@ -1336,6 +1336,10 @@ impl ChatView {
             return None;
         }
         let viewport: f32 = window.viewport_size().width.into();
+        // The Slate opened wide leaves the words their least.
+        if self.board.wide && self.work_tab == WorkTab::Slate {
+            return Some(WORDS_MIN);
+        }
         Some(words_share(viewport, self.sidebar_width()).unwrap_or(WORDS_MIN))
     }
 
@@ -1551,35 +1555,26 @@ impl ChatView {
 
     /// The seam's verb, for tests: the face's caption.
     pub fn work_items_for_test(&self) -> usize {
-        self.work_view()
-            .map(|view| view.shape.marks().len())
-            .unwrap_or_default()
+        self.work_view().shape.marks().len()
     }
 
     /// The work side's rows for calls still being written (#97): each
     /// label with the number its card will carry.
     pub fn writing_for_test(&self) -> Vec<(String, Option<usize>)> {
-        self.work_view()
-            .map(|view| {
-                self.writing_numbers(&view)
-                    .into_iter()
-                    .map(|(call, number)| (call.label(), number))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.writing_numbers(&self.work_view())
+            .into_iter()
+            .map(|(call, number)| (call.label(), number))
+            .collect()
     }
 
     /// The live turn's cards by number, pending ones included.
     pub fn work_numbers_for_test(&self) -> Vec<usize> {
         self.work_view()
-            .map(|view| {
-                view.shape
-                    .items
-                    .iter()
-                    .filter_map(|item| item.number)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .shape
+            .items
+            .iter()
+            .filter_map(|item| item.number)
+            .collect()
     }
 
     pub fn seam_verb_for_test(&self) -> &'static str {
@@ -1882,8 +1877,9 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// The header's sentence halves.
-    fn now_and_next(&self) -> (Option<String>, Option<String>) {
+    /// The header's sentence halves. Beside the Slate a quiet chat says
+    /// how many it watches.
+    pub(crate) fn now_and_next(&self) -> (Option<String>, Option<String>) {
         let clip = |text: &str| {
             let line = text.lines().next().unwrap_or_default().trim();
             if line.chars().count() > 90 {
@@ -1914,6 +1910,8 @@ impl ChatView {
                 format!("{}{}", verb[..1].to_uppercase(), &verb[1..])
             };
             (Some(now), then)
+        } else if let Some(watching) = self.watching_words() {
+            (Some(watching), None)
         } else {
             let done = match self.seam_state().verb {
                 "stopped" => "Stopped short.",
@@ -1945,12 +1943,18 @@ impl ChatView {
         // The header states the work in counts, not prose (#redesign
         // frame B/K): "4 steps, 2 files changed" over the check line.
         let plan = self.plan.get();
-        let shown = plan
-            .as_ref()
-            .filter(|_| self.work_tab == super::plan_view::WorkTab::Plan);
-        let (headline, head_status) = match shown {
-            Some(plan) => {
-                let (headline, status) = self.plan_header(plan);
+        let shown = plan.as_ref().filter(|_| self.work_tab == WorkTab::Plan);
+        let slate = self.work_tab == WorkTab::Slate;
+        let issues = self.work_tab == WorkTab::Issues;
+        let log = shown.is_none() && !slate && !issues;
+        let words = match shown {
+            Some(plan) => Some(self.plan_header(plan)),
+            None if slate => Some(self.slate_header()),
+            None if issues => Some(self.issues_header()),
+            None => None,
+        };
+        let (headline, head_status) = match words {
+            Some((headline, status)) => {
                 let status = div()
                     .font_family(ink::SANS)
                     .text_size(px(12.))
@@ -1961,6 +1965,15 @@ impl ChatView {
             }
             None => self.work_headline(&view, pal),
         };
+        let actions = if slate {
+            self.render_slate_actions(pal, cx)
+        } else {
+            Vec::new()
+        };
+        let seam = slate
+            .then(|| self.slate_seam())
+            .flatten()
+            .unwrap_or_else(|| self.seam_state());
         let header_line = v_flex()
             .gap_1()
             .child(
@@ -1973,8 +1986,10 @@ impl ChatView {
             .when_some(head_status, |col, status| col.child(status))
             .into_any_element();
         let counts = format!("{} changed · {} read", changed, read);
-        let learned = self.learned_line(view.start, view.end, pal, cx);
-        let header = if self.header_slim && shown.is_none() {
+        let learned = log
+            .then(|| self.learned_line(view.start, view.end, pal, cx))
+            .flatten();
+        let header = if self.header_slim && log {
             // Scrolled up (#105): the now line, or what the turn left
             // behind, and the counts, one row.
             h_flex()
@@ -1983,9 +1998,6 @@ impl ChatView {
                 .items_center()
                 .gap_3()
                 .px(px(WORK_PAD))
-                // The tabs under it bring the line.
-                .when(plan.is_none(), |header| header.border_b_1())
-                .border_color(pal.ink_line)
                 .child(
                     div()
                         .flex_1()
@@ -2018,8 +2030,6 @@ impl ChatView {
                 .px(px(WORK_PAD))
                 .pt(px(20.))
                 .pb(px(12.))
-                .when(plan.is_none(), |header| header.border_b_1())
-                .border_color(pal.ink_line)
                 .child(
                     h_flex()
                         .items_start()
@@ -2027,21 +2037,14 @@ impl ChatView {
                         // Laid over the words, the strip beside it still
                         // shows the face.
                         .when(!self.work_over_words, |row| {
-                            row.child(self.render_face(FACE_HEAD, &self.seam_state(), pal))
+                            row.child(self.render_face(FACE_HEAD, &seam, pal))
                         })
                         .child(div().flex_1().min_w_0().child(header_line))
                         .children(learned)
+                        .children(actions)
                         .child(
-                            Button::new("work-fold")
+                            fold_button("work-fold", pal, cx)
                                 .icon(IconName::ChevronRight)
-                                .small()
-                                .custom(pal.ink_button(false, cx))
-                                .size(px(26.))
-                                .rounded(px(8.))
-                                .bg(pal.ink_card)
-                                .text_color(pal.ink_muted)
-                                .border_1()
-                                .border_color(pal.edge)
                                 .tooltip("Fold the work side")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.work_open = false;
@@ -2051,10 +2054,9 @@ impl ChatView {
                 )
                 // The list names every file, so the header carries no chips
                 // (#101): the now line while running, nothing more when done.
-                .when(
-                    view.running && shown.is_none() && !self.waiting_on_human(),
-                    |header| header.child(self.render_now_line(&view, pal)),
-                )
+                .when(view.running && log && !self.waiting_on_human(), |header| {
+                    header.child(self.render_now_line(&view, pal))
+                })
         };
 
         let tabs = self.render_work_tabs(&view, pal, cx);
@@ -2063,6 +2065,8 @@ impl ChatView {
                 self.render_plan(plan, pal, cx),
                 self.render_plan_foot(plan, pal, cx),
             ),
+            None if slate => self.render_slate(pal, cx),
+            None if issues => self.render_issues(pal, cx),
             None => (
                 v_flex()
                     .id("work-body")
@@ -2084,7 +2088,7 @@ impl ChatView {
             .border_color(pal.ink_line)
             .text_color(pal.ink_text)
             .child(header)
-            .children(tabs)
+            .child(tabs)
             .child(body)
             .child(foot)
             .into_any_element()
@@ -2298,7 +2302,8 @@ impl ChatView {
             });
         // The strip's words (#redesign frame A): "the work", with what
         // the last turn did under it, not the old "last / work".
-        let strip_meta = self.work_view().map(|view| {
+        let strip_meta = has_work.then(|| {
+            let view = self.work_view();
             let steps = view.shape.marks().len();
             let (_, changed, _) = self.turn_summary(view.start, view.end, &view.shape);
             step_words(steps, changed).join(" · ")
@@ -2324,37 +2329,33 @@ impl ChatView {
             .pt(px(16.))
             .pb(px(18.))
             .gap(px(14.))
-            .when(has_work || self.work_open, |strip| {
-                strip.child(
-                    Button::new("work-open")
-                        .icon(if self.work_open {
-                            IconName::ChevronRight
+            .child(
+                fold_button("work-open", pal, cx)
+                    .icon(if self.work_open {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronLeft
+                    })
+                    .tooltip(if self.work_open {
+                        "Fold the work side"
+                    } else if has_work {
+                        "Open the work side on the last turn that did work"
+                    } else {
+                        "Open the Slate"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.work_open && this.panel != Panel::Memory {
+                            this.work_open = false;
                         } else {
-                            IconName::ChevronLeft
-                        })
-                        .small()
-                        .custom(pal.ink_button(false, cx))
-                        .size(px(26.))
-                        .rounded(px(8.))
-                        .bg(pal.ink_card)
-                        .text_color(pal.ink_muted)
-                        .border_1()
-                        .border_color(pal.edge)
-                        .tooltip(if self.work_open {
-                            "Fold the work side"
-                        } else {
-                            "Open the work side on the last turn that did work"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.work_open && this.panel != Panel::Memory {
-                                this.work_open = false;
-                            } else {
-                                this.open_work();
+                            this.open_work();
+                            // Nothing done yet: what there is to do.
+                            if !has_work && this.work_tab == WorkTab::Work {
+                                this.work_tab = WorkTab::Slate;
                             }
-                            cx.notify();
-                        })),
-                )
-            })
+                        }
+                        cx.notify();
+                    })),
+            )
             .child(self.render_face(FACE_STRIP, &self.seam_state(), pal))
             .children(turned(upright(
                 "the work",
@@ -2364,7 +2365,7 @@ impl ChatView {
                 pal.upright,
             )))
             .child(div().flex_1())
-            .children(turned(strip_meta.filter(|_| has_work).and_then(|meta| {
+            .children(turned(strip_meta.and_then(|meta| {
                 upright(&meta, Face::Sans, 11., 0.6, pal.ink_faint)
             })))
             .into_any_element()
@@ -2394,6 +2395,28 @@ impl ChatView {
                 _ => None,
             })
     }
+}
+
+/// The work side's small square buttons, in its header and its strip.
+pub(crate) fn fold_button(id: &'static str, pal: Palette, cx: &App) -> Button {
+    Button::new(id)
+        .small()
+        .custom(pal.ink_button(false, cx))
+        .size(px(26.))
+        .rounded(px(8.))
+        .bg(pal.ink_card)
+        .text_color(pal.ink_muted)
+        .border_1()
+        .border_color(pal.edge)
+}
+
+/// Gertie's face for another chat, on a card or a row.
+pub(crate) fn small_face(size: f32, seam: &SeamState, pal: Palette) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .child(face(size, seam, pal))
+        .into_any_element()
 }
 
 /// The seam's caption while a turn runs: the clock, with a think's

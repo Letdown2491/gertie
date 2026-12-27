@@ -183,6 +183,29 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                     format!("Asked you \u{201c}{question}\u{201d}"),
                 )
             }
+            gertie_tools::slate::SLATE => {
+                let changes = ["add", "edit", "remove", "order"].iter().any(|key| {
+                    args.get(key)
+                        .and_then(|list| list.as_array())
+                        .is_some_and(|list| !list.is_empty())
+                });
+                if changes {
+                    tense("Changing the Slate".into(), "Changed the Slate".into())
+                } else {
+                    tense("Reading the Slate".into(), "Read the Slate".into())
+                }
+            }
+            gertie_tools::slate::START_CARDS => {
+                let many = args
+                    .get("ids")
+                    .and_then(|ids| ids.as_array())
+                    .is_some_and(|ids| ids.len() > 1);
+                let cards = if many { "cards" } else { "a card" };
+                tense(
+                    format!("Starting {cards} from the Slate"),
+                    format!("Started {cards} from the Slate"),
+                )
+            }
             gertie_core::PLAN_TOOL => tense("Writing the plan".into(), "Updated the plan".into()),
             "status" => {
                 let next = short(&field("next"), 96);
