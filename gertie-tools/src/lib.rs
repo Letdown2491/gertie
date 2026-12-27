@@ -1241,6 +1241,7 @@ fn run_bash(
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> ToolResult {
     let asked = args.timeout.unwrap_or(30);
+    let child = spawn_shell(root, sandbox, &args.command, guard_run_later)?;
     let timeout = std::time::Duration::from_secs(asked.clamp(1, MAX_TIMEOUT_SECS));
     // A cut-down timeout is said, not silent (#176): the model asked for
     // longer for a reason, and the way to get it is a background job.
@@ -1251,8 +1252,33 @@ fn run_bash(
         )
     });
 
-    let mut child = spawn_shell(root, sandbox, &args.command, guard_run_later)?;
+    wait_for(child, &args.command, timeout, capped, cancelled)
+}
 
+/// How long a worktree's setup command may take: a cold install on a
+/// slow line, not a server someone forgot to put in the background.
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Runs the user's own setup command in a new worktree (#22), the way
+/// bash runs one: without your keys, its output shaped and capped.
+/// Outside the sandbox, since it's yours and installs reach for caches.
+pub fn run_setup(root: &Path, command: &str) -> ToolResult {
+    let child = spawn_shell(root, None, command, false)?;
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let output = wait_for(child, command, SETUP_TIMEOUT, None, &never)?;
+    match output.starts_with("exit ") {
+        true => Err(output),
+        false => Ok(output),
+    }
+}
+
+fn wait_for(
+    mut child: std::process::Child,
+    command: &str,
+    timeout: std::time::Duration,
+    capped: Option<String>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> ToolResult {
     // Drain both pipes while the command runs: a child that
     // writes more than the pipe buffer (64 KB) blocks until
     // someone reads, so reading only after exit deadlocked
@@ -1277,7 +1303,7 @@ fn run_bash(
                 let output = collect(&stdout, &stderr);
                 // Shape once, here: the model-visible string and
                 // the persisted string are the same string.
-                let summary = limit(shape::shape(&args.command, output.trim_end()));
+                let summary = limit(shape::shape(command, output.trim_end()));
                 let text = if !status.success() {
                     format!("exit {status}:\n{summary}")
                 } else if summary.is_empty() {

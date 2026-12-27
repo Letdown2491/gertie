@@ -662,7 +662,8 @@ impl ChatView {
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(ask) = this.shell_ask.clone() {
-                                    ask(ShellRequest::NewWorktreeChat, window, cx);
+                                    let repo = this.repo_root();
+                                    ask(ShellRequest::NewWorktreeChat { repo }, window, cx);
                                 }
                             }))
                             .test_support(),
@@ -913,6 +914,7 @@ impl ChatView {
         };
         div()
             .id(SharedString::from(format!("project-{id}")))
+            .map(|row| takes_chats(row, Some(id), cx))
             .test_support()
             .group(group.clone())
             .w_full()
@@ -994,6 +996,7 @@ impl ChatView {
         let hover_bg = cx.theme().foreground.opacity(0.06);
         div()
             .id("project-other")
+            .map(|row| takes_chats(row, None, cx))
             .test_support()
             .w_full()
             .h(px(34.))
@@ -1026,6 +1029,53 @@ impl ChatView {
             })
             .into_any_element()
     }
+}
+
+/// A chat on its way to a project (#30), and what follows the pointer.
+#[derive(Clone)]
+pub(crate) struct DraggedChat {
+    pub session: SessionId,
+    pub title: SharedString,
+}
+
+impl Render for DraggedChat {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = crate::ink::palette(cx);
+        div()
+            .max_w(px(240.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(pal.square_line)
+            .bg(pal.square_on)
+            .font_family(crate::ink::SANS)
+            .text_size(px(12.5))
+            .text_color(pal.text)
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+/// Makes a project's row the place to drop a chat: it is filed there,
+/// or taken out of its project on "Other".
+fn takes_chats(
+    row: gpui_kit::Stateful<gpui_kit::Div>,
+    project: Option<i64>,
+    cx: &mut Context<ChatView>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let lit = crate::ink::palette(cx).live.opacity(0.14);
+    row.drag_over::<DraggedChat>(move |row, _, _, _| row.bg(lit))
+        .on_drop(cx.listener(move |this, chat: &DraggedChat, _, cx| {
+            let filed = this
+                .sessions
+                .iter()
+                .find(|summary| summary.id == chat.session)
+                .and_then(|summary| summary.project_id);
+            if filed != project {
+                this.move_session(chat.session, project, cx);
+            }
+        }))
 }
 
 /// One icon on the rail: quiet until the pointer is on it, its name in

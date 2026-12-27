@@ -67,6 +67,9 @@ pub struct Sandbox {
     /// treats an unreadable config file as fatal, so without these
     /// every sandboxed git command failed on a machine that has one.
     git_config: Vec<PathBuf>,
+    /// Folders outside the root it may use as its own: the ones a
+    /// worktree links from its main checkout.
+    linked: Vec<PathBuf>,
 }
 
 impl Sandbox {
@@ -79,7 +82,13 @@ impl Sandbox {
             git_config: home
                 .map(|home| git_config_paths(&home, xdg.as_deref()))
                 .unwrap_or_default(),
+            linked: Vec::new(),
         }
+    }
+
+    pub fn with_linked(mut self, linked: Vec<PathBuf>) -> Self {
+        self.linked = linked;
+        self
     }
 
     /// The same sandbox reading the git config of `home` instead of
@@ -121,6 +130,7 @@ impl Sandbox {
         let root = self.root.clone();
         let network = self.network;
         let git_config = self.git_config.clone();
+        let linked = self.linked.clone();
         // Built before fork: nothing after it may allocate.
         let binds: Vec<(std::ffi::CString, libc::c_ulong)> = if guard_run_later && guard_available()
         {
@@ -155,8 +165,13 @@ impl Sandbox {
                 {
                     return Err(std::io::Error::from_raw_os_error(errno));
                 }
-                enforce(root.as_path(), &git_config, network == Network::Tcp)
-                    .map_err(std::io::Error::other)
+                enforce(
+                    root.as_path(),
+                    &linked,
+                    &git_config,
+                    network == Network::Tcp,
+                )
+                .map_err(std::io::Error::other)
             });
         }
         Ok(())
@@ -621,13 +636,20 @@ fn named_files(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn enforce(root: &Path, git_config: &[PathBuf], close_tcp: bool) -> Result<(), String> {
+fn enforce(
+    root: &Path,
+    linked: &[PathBuf],
+    git_config: &[PathBuf],
+    close_tcp: bool,
+) -> Result<(), String> {
     let existing_readonly: Vec<&str> = READONLY_PATHS
         .iter()
         .copied()
         .filter(|path| Path::new(path).exists())
         .collect();
-    let write_paths = [root, Path::new("/tmp")];
+    let write_paths = [root, Path::new("/tmp")]
+        .into_iter()
+        .chain(linked.iter().map(PathBuf::as_path));
     let build = || -> Result<_, RulesetError> {
         let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
@@ -963,6 +985,31 @@ mod tests {
             "{output:?}"
         );
         assert!(!output.status.success());
+    }
+
+    /// #22: a worktree's linked folder is its own to build in; the rest
+    /// of the main checkout stays closed.
+    #[test]
+    fn a_linked_folder_is_writable_and_its_neighbours_are_not() {
+        // Not under /tmp, which every sandboxed command may write.
+        let main = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let work = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        std::fs::create_dir(main.path().join("target")).unwrap();
+        let shared = main.path().join("target").canonicalize().unwrap();
+        std::os::unix::fs::symlink(&shared, work.path().join("target")).unwrap();
+        let sandbox = Sandbox::new(work.path().to_path_buf()).with_linked(vec![shared.clone()]);
+        let mut command = std::process::Command::new("sh");
+        let outside = main.path().join("no.txt");
+        command
+            .arg("-c")
+            .arg(format!(
+                "echo a > target/a.txt; echo b > {}",
+                outside.display()
+            ))
+            .current_dir(work.path());
+        sandbox.apply(&mut command).unwrap();
+        command.output().unwrap();
+        assert!(shared.join("a.txt").is_file() && !outside.exists());
     }
 
     /// #148 (from #13 by mptfire): "all" closes UDP too, and the

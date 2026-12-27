@@ -346,6 +346,12 @@ pub struct SettingsPanelView {
     mockups: crate::config::MockupsConfig,
     project: Option<(std::path::PathBuf, crate::bootstrap::RootDesign)>,
     design_edits: crate::config::DesignEdits,
+    /// What this project's new worktrees start with (#22): yours as the
+    /// file has it, what the repo asks for, and the three fields.
+    worktree: crate::config::WorktreeWorkspace,
+    worktree_asked: Vec<String>,
+    worktrees: std::collections::BTreeMap<String, crate::config::WorktreeWorkspace>,
+    worktree_inputs: Option<[Entity<InputState>; 3]>,
     /// The Nostr page (#108): the pasted bunker link, the last error,
     /// and whether the page follows the login's status yet.
     nostr_bunker_input: Option<Entity<InputState>>,
@@ -477,6 +483,10 @@ impl SettingsPanelView {
             mockups: Default::default(),
             project: None,
             design_edits: Default::default(),
+            worktree: Default::default(),
+            worktree_asked: Vec::new(),
+            worktrees: Default::default(),
+            worktree_inputs: None,
             form: None,
             agent_form: None,
             max_tool_rounds_input: None,
@@ -590,8 +600,136 @@ impl SettingsPanelView {
         design: crate::bootstrap::RootDesign,
         cx: &mut Context<Self>,
     ) {
+        let moved = self.project.as_ref().is_none_or(|(was, _)| *was != root);
         self.project = Some((root, design));
+        if moved {
+            self.load_worktree();
+        }
         cx.notify();
+    }
+
+    /// The repo the chat's worktrees come from: the main checkout, for a
+    /// chat that is in one of them.
+    fn repo(&self) -> Option<std::path::PathBuf> {
+        let (root, _) = self.project.as_ref()?;
+        Some(crate::worktree::main_checkout(root).unwrap_or_else(|| root.clone()))
+    }
+
+    fn load_worktree(&mut self) {
+        self.worktree_inputs = None;
+        let Some(repo) = self.repo() else {
+            return;
+        };
+        self.worktree = self
+            .worktrees
+            .get(&crate::config::workspace_key(&repo))
+            .cloned()
+            .unwrap_or_default();
+        self.worktree_asked = Config::load_project_overlay(&repo)
+            .0
+            .and_then(|overlay| overlay.worktree)
+            .map(|asked| [asked.copy, asked.link].concat())
+            .unwrap_or_default();
+    }
+
+    /// The three fields, when they say something else than the file.
+    fn worktree_changes(&self, cx: &App) -> crate::config::WorktreeEdits {
+        let said = self.worktree_inputs.as_ref().map(|inputs| {
+            let [copy, link, setup] = [0, 1, 2].map(|at| inputs[at].read(cx).value().to_string());
+            let list = |typed: String| {
+                typed
+                    .split(',')
+                    .map(|path| path.trim().to_string())
+                    .filter(|path| !path.is_empty())
+                    .collect()
+            };
+            crate::config::WorktreeWorkspace {
+                copy: list(copy),
+                link: list(link),
+                setup: Some(setup.trim().to_string()).filter(|setup| !setup.is_empty()),
+            }
+        });
+        crate::config::WorktreeEdits {
+            here: self.repo().zip(said.filter(|said| *said != self.worktree)),
+        }
+    }
+
+    /// What a new worktree of this project starts with (#22).
+    fn worktree_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let repo = self.repo()?;
+        if self.worktree_inputs.is_none() {
+            let now = [
+                (self.worktree.copy.join(", "), ".env, config/local.toml"),
+                (self.worktree.link.join(", "), "node_modules, target"),
+                (
+                    self.worktree.setup.clone().unwrap_or_default(),
+                    "npm install",
+                ),
+            ];
+            self.worktree_inputs = Some(now.map(|(value, placeholder)| {
+                let state = cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(placeholder);
+                    if !value.is_empty() {
+                        state.set_value(value, window, cx);
+                    }
+                    state
+                });
+                cx.subscribe(&state, Self::budget_event).detach();
+                state
+            }));
+        }
+        let fields = self.worktree_inputs.clone()?;
+        let row = |at: usize, id: &'static str, title: &'static str, note: &str| {
+            let field = div()
+                .id(id)
+                .test_support()
+                .w(px(260.))
+                .child(well(&fields[at], cx).w_full());
+            setting_row(title, Some(note.to_string()), field, cx).into_any_element()
+        };
+        let rows = vec![
+            row(
+                0,
+                "worktree-copy",
+                "Copy these files",
+                "Files git ignores, separated by commas. Each worktree gets its own.",
+            ),
+            row(
+                1,
+                "worktree-link",
+                "Share these folders",
+                "Folders git ignores, used by every worktree instead of made again.",
+            ),
+            row(
+                2,
+                "worktree-setup",
+                "Then run",
+                "Once in each new worktree, outside the sandbox. Only you can set this.",
+            ),
+        ];
+        let asked = (!self.worktree_asked.is_empty()).then(|| {
+            section_note(
+                format!(
+                    "The project's own config adds {}.",
+                    self.worktree_asked.join(", ")
+                ),
+                cx,
+            )
+        });
+        Some(
+            settings_card("New worktrees", cx)
+                .child(section_note(
+                    format!(
+                        "A worktree chat in {} starts without the files git ignores. Give it \
+                         what it needs.",
+                        crate::chat::tildify(&repo)
+                    ),
+                    cx,
+                ))
+                .child(lined(rows, cx))
+                .children(asked)
+                .into_any_element(),
+        )
     }
 
     /// The Design page's clicks, and the folder they are about.
@@ -606,6 +744,12 @@ impl SettingsPanelView {
         self.design = config.design.clone().unwrap_or_default();
         self.mockups = config.mockups.clone().unwrap_or_default();
         self.design_edits = Default::default();
+        self.worktrees = config
+            .worktree
+            .as_ref()
+            .map(|worktree| worktree.workspaces.clone())
+            .unwrap_or_default();
+        self.load_worktree();
         self.endpoints = config
             .endpoints
             .iter()
@@ -1382,6 +1526,7 @@ impl SettingsPanelView {
             search_api_key_env: (!self.search_key_env_draft.trim().is_empty())
                 .then(|| self.search_key_env_draft.trim().to_string()),
             design: self.design_changes(),
+            worktree: self.worktree_changes(cx),
         };
         match edits.save(&path) {
             Ok(()) => {
@@ -2618,6 +2763,7 @@ impl SettingsPanelView {
                 .into_any_element(),
         ];
 
+        content.extend(self.worktree_card(window, cx));
         content.push(
             settings_card("MCP servers", cx)
                 .when(self.mcp_servers.is_empty(), |card| {

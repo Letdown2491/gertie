@@ -564,7 +564,11 @@ impl ChatView {
                 .text_color(pal.ink_muted)
                 .opacity(0.)
                 .group_hover(group.clone(), |actions| actions.opacity(1.))
-                .child(grip(pal))
+                .child(
+                    Icon::new(IconName::GripVertical)
+                        .size(px(12.))
+                        .text_color(pal.ink_muted),
+                )
                 .when(!step.crossed, |row| {
                     row.child(action("edit", "Edit").on_click(
                         cx.listener(move |this, _, window, cx| this.start_reword(id, window, cx)),
@@ -914,16 +918,6 @@ impl ChatView {
                 .into_any_element(),
         )
     }
-}
-
-/// Two columns of dots: the row can be dragged.
-fn grip(pal: Palette) -> gpui_kit::Div {
-    let column = || {
-        v_flex()
-            .gap(px(2.))
-            .children((0..3).map(|_| div().size(px(1.5)).rounded_full().bg(pal.ink_muted)))
-    };
-    h_flex().gap(px(2.5)).child(column()).child(column())
 }
 
 /// "You edited the plan", where the edit reached the turn.

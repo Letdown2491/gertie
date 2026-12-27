@@ -95,13 +95,15 @@ a chat in its own git worktree: a real checkout in `<repo>/.gertie/worktrees/`,
 branched from HEAD, so two agents can edit the same repo at once without colliding.
 Each chat keeps its own memory tier and permission mode.
 
+A new worktree has only what git tracks, so `.env` files and installed packages are missing. Under **Settings, Tools & agents, New worktrees** you can name files to copy into each one, folders to share with it, and a command to run once it's made, such as `npm install`. Gertie shows how the command went in the chat.
+
 While a turn runs, the send button becomes Stop when the composer is empty. Stop ends
 the turn at once: running commands are killed and open tool cards close as stopped.
 
 ## Projects
 
 Projects organize conversations: a project is a name, not a folder. Make one with the
-button beside the list heading, then file a chat under it with the move button on the
+button beside the list heading, then file a chat under it by dragging it onto the project, with the move button on the
 chat's row, or start a chat from the project's **+** (it runs in your current folder,
 already filed). A chat is in one project at most; ones you haven't filed sit in
 **Other**. To take a chat out again, click the remove button on its row (beside

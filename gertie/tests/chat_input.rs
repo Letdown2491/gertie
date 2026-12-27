@@ -34,7 +34,7 @@ fn shots() -> Option<std::path::PathBuf> {
 
 /// No display and no text shaping, unless pictures are wanted.
 fn headless() -> HeadlessAppContext {
-    let assets = Arc::new(gpui_kit::assets::Assets);
+    let assets = Arc::new(gpui_kit::assets::AllAssets);
     #[cfg(target_os = "linux")]
     if shots().is_some() {
         return HeadlessAppContext::with_platform(
@@ -2597,7 +2597,7 @@ fn markdown_and_tool_rows_draw_clean() {
     // row kind above goes through layout at least once.
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -4817,7 +4817,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
 
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -7189,7 +7189,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
 
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -7387,7 +7387,7 @@ fn a_real_sidebar_click_loads_a_same_root_session() {
 
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -9436,7 +9436,7 @@ fn chats_keep_their_own_modes_and_a_save_reaches_them_all() {
     ));
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -9518,7 +9518,7 @@ fn the_design_page_turns_on_the_critique_and_online_mockups() {
         .expect("sidebar flag");
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -9624,7 +9624,7 @@ fn the_token_limit_is_set_and_cleared_in_settings() {
         .expect("sidebar flag");
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -9698,7 +9698,7 @@ fn a_card_waiting_while_unfocused_notifies_once_and_focus_withdraws_it() {
 
     let mut cx = HeadlessAppContext::with_asset_source(
         Arc::new(NoopTextSystem),
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
     );
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -10318,6 +10318,137 @@ fn a_plan_left_for_later_keeps_its_edits_and_starts_from_the_work_side() {
     let session = fixture.store.list_sessions().unwrap()[0].id;
     let rows = fixture.store.load_messages(session).unwrap();
     assert!(rows.iter().any(|row| row.content == "Start the plan."));
+}
+
+/// #30: a chat dropped on a project is filed there, and dropped on
+/// "Other" it comes back out.
+#[test]
+fn a_chat_dragged_onto_a_project_is_filed_there() {
+    let store = memory_store();
+    let project = store.add_project("Gertie").unwrap().unwrap().id;
+    let [chat, _] = ["a chat", "another"].map(|title| {
+        let chat = store.create_session(title).unwrap();
+        store
+            .append_message(chat, None, gertie_core::Role::User, title)
+            .unwrap();
+        chat
+    });
+    let mut fixture = fixture_with_store(Arc::new(store));
+    let row = SharedString::from(format!("session-{}", chat.0));
+    let filed = |fixture: &Fixture| {
+        let chats = fixture.store.list_sessions().unwrap();
+        chats
+            .iter()
+            .find(|each| each.id == chat)
+            .unwrap()
+            .project_id
+    };
+    let onto = SharedString::from(format!("project-{project}"));
+    fixture.act(|window, cx| window.drag_to(row.clone(), onto, cx));
+    assert_eq!(filed(&fixture), Some(project));
+    fixture.act(|window, cx| window.drag_to(row, "project-other", cx));
+    assert_eq!(filed(&fixture), None);
+}
+
+/// #22: what the project's fields in Settings say, a new worktree chat
+/// does: the file is there, the command ran once and its output shows,
+/// and a command that fails leaves a chat that works.
+#[test]
+fn a_new_worktree_chat_is_set_up_the_way_settings_says() {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.email=g@t", "-c", "user.name=g"])
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap()
+    };
+    git(&["init"]);
+    std::fs::write(repo.path().join(".gitignore"), ".env\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "init"]);
+    std::fs::write(repo.path().join(".env"), "KEY=1").unwrap();
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let root = repo.path().canonicalize().unwrap();
+    std::fs::write(
+        &config_path,
+        format!(
+            "[worktree.workspaces.{root:?}]\nsetup = \"cat .env; echo ran >> ran.txt; exit 3\"\n"
+        ),
+    )
+    .unwrap();
+    let mut boot = gertie::bootstrap::Bootstrap::load(Some(&config_path), true);
+    boot.workspace_root = root;
+    let boot = Arc::new(boot);
+    boot.store.set_store_flag("sidebar_expanded", true).unwrap();
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::AllAssets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gertie::chat::bind_chat_keys(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    let mut shell = None;
+    let window = cx
+        .open_window(size(px(1200.), px(1400.)), |window, cx| {
+            let view = cx.new(|cx| gertie::tabs::WorkspaceView::new(boot.clone(), window, cx));
+            shell = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap();
+    let shell = shell.unwrap();
+    settle(&mut cx, window.into());
+    let mut act = |act: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)| {
+        cx.update_window(window.into(), |_, window, cx| act(window, cx))
+            .unwrap();
+        settle(&mut cx, window.into());
+    };
+    act(&|window, cx| window.click("toggle-settings", cx));
+    act(&|window, cx| window.click("nav-tools", cx));
+    act(&|window, cx| {
+        window.click("worktree-copy", cx);
+        window.input(".env, ../outside", cx);
+        window.press("enter", cx);
+    });
+    act(&|window, cx| window.click("settings-close", cx));
+    act(&|window, cx| window.click("new-worktree-chat", cx));
+    let worktree = repo.path().join(".gertie/worktrees/tab-0");
+    let mut said = String::new();
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        settle(&mut cx, window.into());
+        said = cx.update(|cx| {
+            let views = shell.read(cx).views_for_test();
+            let chat = views.last().unwrap();
+            chat.read(cx).notice_texts_for_test().join("\n")
+        });
+        if said.contains("failed") {
+            break;
+        }
+    }
+    assert!(said.contains("../outside: outside the repo"), "{said}");
+    assert!(
+        said.contains("The worktree setup failed") && said.contains("KEY=1"),
+        "{said}"
+    );
+    assert!(!said.contains("Setting up"), "{said}");
+    let ran = std::fs::read_to_string(worktree.join("ran.txt")).unwrap();
+    assert_eq!(ran, "ran\n");
+}
+
+/// Pictures of Settings' New worktrees card.
+#[test]
+#[ignore = "saves pictures: set GERTIE_SHOTS"]
+fn pictures_of_the_worktree_settings() {
+    let mut fixture = fixture_with_store(Arc::new(memory_store()));
+    fixture.act(|window, cx| window.click("toggle-settings", cx));
+    fixture.act(|window, cx| window.click("nav-tools", cx));
+    fixture.shoot("worktree-settings");
 }
 
 /// Pictures of the Plan view, to hold against its mockups.

@@ -427,7 +427,7 @@ impl WorkspaceView {
             let Some(shell) = shell.upgrade() else { return };
             shell.update(cx, |shell, cx| match request {
                 ShellRequest::NewChat => shell.add_tab(window, cx),
-                ShellRequest::NewWorktreeChat => shell.add_worktree_tab(window, cx),
+                ShellRequest::NewWorktreeChat { repo } => shell.add_worktree_tab(repo, window, cx),
                 ShellRequest::NewChatIn { project } => {
                     shell.add_tab(window, cx);
                     let view = shell.tabs[shell.active].view.clone();
@@ -728,7 +728,12 @@ impl WorkspaceView {
     /// A worktree chat: parallel chat in its own checkout of the repo,
     /// the DESIGN promise, "parallel sessions run against separate
     /// worktrees". The worktree persists on disk after the run.
-    fn add_worktree_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_worktree_tab(
+        &mut self,
+        repo_root: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // `git worktree add` is a subprocess against the object store,
         // hundreds of ms on a big repo, so it runs on the background
         // pool and the tab opens when the checkout exists. The tab-N
@@ -736,26 +741,41 @@ impl WorkspaceView {
         // the numbering, which is cosmetic.
         let name = format!("tab-{}", self.next_worktree);
         self.next_worktree += 1;
-        let repo_root = self.boot.workspace_root.clone();
-        let prefix = self.boot.worktree_branch_prefix();
+        let config = self.boot.live_config();
+        let prefix = crate::config::Config::overlay_branch_prefix(
+            crate::config::Config::load_project_overlay(&repo_root)
+                .0
+                .as_ref(),
+        );
         let this = cx.entity();
         window
             .spawn(cx, async move |cx| {
                 let created = cx
                     .background_executor()
-                    .spawn(async move { crate::worktree::create(&repo_root, &name) })
+                    .spawn(async move {
+                        let (root, fresh) = crate::worktree::open(&repo_root, &name)?;
+                        // Once: a worktree from an earlier run has what
+                        // it was given then.
+                        let start = if fresh {
+                            config.new_worktree(&repo_root)
+                        } else {
+                            Default::default()
+                        };
+                        let refused = crate::worktree::furnish(&repo_root, &root, &start);
+                        Ok::<_, String>((root, start.setup, refused))
+                    })
                     .await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     // The same per-root build a workspace switch uses:
                     // one place decides what a root's registry holds.
                     let scopes = crate::bootstrap::ChatScopes::new();
-                    let switched = created.and_then(|root| {
+                    let switched = created.and_then(|(root, setup, refused)| {
                         this.boot
                             .workspace_for_root(&root, &scopes)
-                            .map(|switched| (root, switched))
+                            .map(|switched| (root, setup, refused, switched))
                     });
                     match switched {
-                        Ok((root, switched)) => {
+                        Ok((root, setup, refused, switched)) => {
                             let naming = crate::worktree::BranchNaming { root, prefix };
                             let view = this.make_view(
                                 scopes,
@@ -778,6 +798,16 @@ impl WorkspaceView {
                             view.update(cx, |view, cx| {
                                 for warning in &warnings {
                                     view.warn(warning, cx);
+                                }
+                                if !refused.is_empty() {
+                                    let left = refused.join("; ");
+                                    view.warn(
+                                        &format!("Not brought into the worktree: {left}."),
+                                        cx,
+                                    );
+                                }
+                                if let Some(command) = setup {
+                                    view.set_up_worktree(command, cx);
                                 }
                             });
                             this.push_view(view, window, cx);

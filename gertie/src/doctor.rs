@@ -421,6 +421,17 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         }
     }
 
+    // What a new worktree starts with (#22), and whose word each is.
+    let start = config.new_worktree(&workspace_root);
+    for (what, paths) in [("copies", &start.copy), ("shares", &start.link)] {
+        if !paths.is_empty() {
+            println!("worktrees   each new one {what} {}", paths.join(", "));
+        }
+    }
+    if let Some(command) = &start.setup {
+        println!("worktrees   each new one runs {command:?} (your config)");
+    }
+
     // The worktree ledger: every gertie-made worktree of this repo,
     // removed or kept and why. Report-only until --clean-worktrees,
     // a diagnostic never deletes; the flag is a deliberate choice.

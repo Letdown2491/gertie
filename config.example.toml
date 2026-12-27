@@ -135,6 +135,16 @@ api_key_env = "MY_API_KEY"
 # Absent or 0 = never.
 # [worktree]
 # cleanup_idle_days = 14
+#
+# What each new worktree of a repo starts with, since git leaves out
+# what it ignores. Settings has the same three under New worktrees. The
+# repo's own .gertie/config.toml may name `copy` and `link` paths too
+# (under [worktree]), never a command. Paths are literal, relative to
+# the repo, and stay inside it.
+# [worktree.workspaces."/home/me/src/app"]
+# copy = [".env"]                     # each worktree gets its own
+# link = ["node_modules", "target"]   # shared with the main checkout
+# setup = "npm install"               # once per worktree, unsandboxed
 
 # The project check: when the model ends a turn that edited files,
 # gertie runs this as a bash call (your permission mode decides, as for

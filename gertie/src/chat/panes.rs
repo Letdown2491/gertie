@@ -579,7 +579,7 @@ impl ChatView {
     /// Whether a row starts a turn. A steer is the human's words inside
     /// a running one, and so is an edit to the plan: the turn's work
     /// spans across both.
-    pub(crate) fn opens_turn(&self, turn: &Turn) -> bool {
+    pub(super) fn opens_turn(&self, turn: &Turn) -> bool {
         match turn {
             Turn::Message {
                 role: Role::User,

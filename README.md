@@ -56,7 +56,7 @@ fronts, nothing shared over the network.
 - **Parallel and worktree chats**: a running turn keeps going while you open another
   conversation from the rail or the sidebar, which mark it running or finished. New worktree chat
   starts a chat in its own `git worktree`, so two agents can edit the
-  same repo without colliding. Stop ends a running turn and cancels the model's
+  same repo without colliding. Settings can give each new worktree your `.env`, share `node_modules` with it, and run a setup command. Stop ends a running turn and cancels the model's
   request, so a stopped reply stops costing output tokens.
 - **Words first, work on the side**: paper for words, ink for work. Gertie's reasoning reads in a serif, numbered where it caused work (click a number to jump to its card, and back). The work rests folded at the right edge and opens when you ask. A step that needs your OK asks in the words: Enter runs it, Escape refuses. The log reads in plain words ("Read lines 10–40 of chat.rs", "Ran the tests: 112 passed"), newest first, and a click opens a step's command and output or its diff. Gertie's face sits at the head of the work and says where the turn
   is: reading, working, checking, waiting on you, done, check failed. Memory it relied

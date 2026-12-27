@@ -187,6 +187,9 @@ enum Turn {
     LoadEarlier,
 }
 
+/// How many of the setup command's last lines the chat shows.
+const SETUP_TAIL: usize = 12;
+
 /// Composer recall: which sent prompt the composer is sitting on
 /// (counting back from the newest) and what was typed before recall
 /// began, ArrowDown past the newest restores it. `set` is the exact
@@ -306,8 +309,8 @@ pub enum ShellRequest {
     /// A new chat while this one's turn runs: a second view, so the
     /// running turn keeps going.
     NewChat,
-    /// A new chat in its own git worktree of this repo.
-    NewWorktreeChat,
+    /// A new chat in its own git worktree of the asking chat's repo.
+    NewWorktreeChat { repo: std::path::PathBuf },
     /// A new chat filed under a project, asked for when this view
     /// can't take it (a turn runs, or it is a worktree tab).
     NewChatIn { project: i64 },
@@ -4774,6 +4777,57 @@ impl ChatView {
         cx.notify();
     }
 
+    /// A new worktree's setup command (#22): runs once, in the
+    /// background, and says how it went with the end of what it printed.
+    /// A failure is said and the chat works on.
+    pub fn set_up_worktree(&mut self, command: String, cx: &mut Context<Self>) {
+        let root = self.workspace_root.clone();
+        let running = format!("Setting up this worktree: {command}");
+        self.push_notice(running.clone(), cx);
+        let started = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            let ran = command.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { gertie_tools::run_setup(&root, &ran) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (said, output) = match &result {
+                    Ok(output) => {
+                        let took = started.elapsed().as_secs().max(1);
+                        (format!("Worktree set up in {took}s: {command}"), output)
+                    }
+                    Err(output) => (
+                        format!("The worktree setup failed: {command}\nThe chat works without it."),
+                        output,
+                    ),
+                };
+                let lines: Vec<&str> = output.trim().lines().collect();
+                let tail = lines[lines.len().saturating_sub(SETUP_TAIL)..].join("\n");
+                let said = format!("{said}\n{tail}");
+                // In place of the line that said it was running, unless
+                // the chat moved on to another conversation.
+                let line = this.turns.iter_mut().rev().find_map(|turn| match turn {
+                    Turn::Message {
+                        role: Role::System,
+                        text,
+                        db_id: None,
+                    } if *text == running => Some(text),
+                    _ => None,
+                });
+                match line {
+                    Some(text) => {
+                        *text = said.trim_end().to_string();
+                        this.sync_list(cx);
+                        cx.notify();
+                    }
+                    None => this.push_notice(said.trim_end(), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The settle_command (config), run in the settling session's
     /// recorded workspace, the reclaim hook (`cargo clean` in a
     /// worktree checkout, say). The command never blocks the UI and
@@ -5740,7 +5794,6 @@ impl ChatView {
         }
         self.fold_status_user(&text);
         cx.notify();
-        self.fold_status_user(&text);
         let db_id = self
             .store
             .append_message(session_id, self.last_db_id, Role::User, &stored)
@@ -6398,6 +6451,13 @@ impl ChatView {
     /// "the same checkout".
     pub fn workspace_root(&self) -> &std::path::Path {
         &self.workspace_root
+    }
+
+    /// The repo this chat works on: its folder, or the main checkout
+    /// when it is in one of Gertie's worktrees.
+    pub fn repo_root(&self) -> std::path::PathBuf {
+        crate::worktree::main_checkout(&self.workspace_root)
+            .unwrap_or_else(|| self.workspace_root.clone())
     }
 
     /// "Edit from here" on a sent user turn: the transcript rewinds to
@@ -7347,6 +7407,14 @@ impl ChatView {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_chat(session_id, stored_root.clone(), window, cx)
             }))
+            // Dropped on a project, it is filed there (#30).
+            .on_drag(
+                sidebar::DraggedChat {
+                    session: session_id,
+                    title: title.clone().into(),
+                },
+                |chat, _, _, cx| cx.new(|_| chat.clone()),
+            )
             .children(
                 self.session_marks
                     .get(&session_id)

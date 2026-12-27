@@ -123,6 +123,7 @@ The original "Deferred" row, every item shipped or decided:
   policy) lets `gertie doctor --clean-worktrees` remove idle gertie-made worktrees,
   and only clean, fully-merged ones; plain `gertie doctor` prints the same ledger
   report-only, every entry removed or kept and why.
+- **What a new worktree starts with (#22).** Git leaves out what it ignores, so a fresh checkout has no `.env` and no `node_modules`. Three settings per repo fix that, once, when Gertie makes the worktree: files to copy, folders to link to the main checkout's, and a command to run after. The repo's overlay may name the first two (`[worktree] copy`, `link`), and yours are added to them (`[worktree.workspaces."/path"]`, or New worktrees in Settings). The command is only ever yours: one in the overlay is ignored, and the window and `gertie doctor` say so. Paths are literal and git must ignore them; anything that leads out of the repo, by `..` or through a link, is refused and named in a notice, and a missing one is skipped. Nothing already in the worktree is replaced. The command runs in the background without your API keys and outside the bash sandbox, for up to half an hour, and its last lines land in the chat; a failure is said and the chat works on. With the sandbox on, a command in that worktree may also write the linked folders, since a build there has to.
 - *Settings UI*: shipped as a settings panel, the live config visible in-app (endpoints,
   sandbox, search, MCP, skills, agents, config path), with the theme as the one writable
   setting (persisted outside config.toml). The config file remains the single source of
@@ -251,7 +252,7 @@ the editor is the work.
   (and the project-trust marker).
 - **The project overlay** (`<repo>/.gertie/config.toml`) carries a deliberate subset,
   starting permission mode, bash sandbox, auto-settle days, the
-  worktree branch prefix, what counts as a UI file, a dev server address on this machine, and nothing that runs on your machine: no endpoints, keys,
+  worktree branch prefix, the ignored files and folders a new worktree gets, what counts as a UI file, a dev server address on this machine, and nothing that runs on your machine: no endpoints, keys,
   MCP servers, or agent types, and no settle command either: a shell command is
   process, not posture, and stays the user's. A cloned repo never configures what
   executes locally.
@@ -938,7 +939,7 @@ or by starting a chat from the project's +, never inferred: two chats in one fol
 unrelated until filed. The + starts a blank chat in the current folder, filed when its
 first message creates it; plain New chat files nothing. Removing a project is list-only
 (its chats go back to Other; no session is deleted). Each group folds, and the fold
-persists; with no projects the sidebar is the old flat list. A view that cannot take a
+persists; with no projects the sidebar is the old flat list. A chat's row can also be dragged onto a project, or onto Other to take it out (#30). A view that cannot take a
 project's new chat (a turn running, a worktree tab) asks the shell for a new one. The
 palette matches project names above history hits.
 
