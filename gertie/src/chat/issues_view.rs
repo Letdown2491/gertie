@@ -13,6 +13,9 @@ use std::collections::HashMap;
 
 /// Rows drawn before "more" is pressed.
 const ROWS: usize = 40;
+/// Characters of comments drawn before "more" is pressed: each one costs
+/// every frame.
+const READ: usize = 15_000;
 /// Opening the view reads the list again when it is older than this.
 const STALE: Duration = Duration::from_secs(300);
 
@@ -29,6 +32,7 @@ pub(crate) struct Issues {
     filter: Option<Entity<InputState>>,
     only_new: bool,
     rows: usize,
+    read: usize,
 }
 
 impl Default for Issues {
@@ -45,6 +49,7 @@ impl Default for Issues {
             filter: None,
             only_new: false,
             rows: ROWS,
+            read: READ,
         }
     }
 }
@@ -159,6 +164,9 @@ impl ChatView {
     }
 
     fn open_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+        if self.issues.open != Some(number) {
+            self.issues.read = READ;
+        }
         self.issues.open = Some(number);
         cx.notify();
         let has_comments = self
@@ -629,7 +637,16 @@ impl ChatView {
         }
         match self.issues.comments.get(&number) {
             Some(Ok(comments)) => {
-                for comment in comments {
+                let mut drawn = 0;
+                let shown = comments
+                    .iter()
+                    .take_while(|comment| {
+                        let before = drawn;
+                        drawn += comment.body.len();
+                        before < self.issues.read
+                    })
+                    .count();
+                for comment in &comments[..shown] {
                     parts.push(
                         div()
                             .mt(px(8.))
@@ -642,6 +659,26 @@ impl ChatView {
                             .into_any_element(),
                     );
                     parts.extend(on_ink(&comment.body, &runs, pal));
+                }
+                let left = (issue.comments as usize).max(comments.len()) - shown;
+                if left > 0 && shown < comments.len() {
+                    let words = plural(left, "more comment", "more comments");
+                    parts.push(
+                        link("issue-more", words, pal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.issues.read += READ;
+                                cx.notify();
+                            }))
+                            .test_support()
+                            .into_any_element(),
+                    );
+                } else if left > 0 {
+                    parts.push(
+                        div()
+                            .text_color(pal.ink_muted)
+                            .child(format!("{left} more on GitHub."))
+                            .into_any_element(),
+                    );
                 }
             }
             Some(Err(why)) => parts.push(
@@ -726,7 +763,7 @@ impl ChatView {
                     })
                     .children(url.map(|url| {
                         link("issue-github", "Open on GitHub".into(), pal)
-.text_color(pal.ink_muted)
+                            .text_color(pal.ink_muted)
                             .on_click(move |_, _, cx| cx.open_url(&url))
                     })),
             )

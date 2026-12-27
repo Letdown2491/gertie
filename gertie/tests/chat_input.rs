@@ -10813,6 +10813,65 @@ fn stop_reaches_a_chat_whose_worktree_is_still_being_set_up() {
     assert!(messages.is_empty());
 }
 
+/// A repo whose issue 7 is as long as Gertie keeps them.
+struct LongHub;
+
+impl gertie::issues::Api for LongHub {
+    fn get(&self, path: &str) -> Result<(serde_json::Value, gertie::issues::Through), String> {
+        let (mut value, through) = Hub.get(path)?;
+        let text = "Some `words` about **it**, and a [link](https://a.b).\n\n".repeat(400);
+        if path.contains("/comments") {
+            let comment = serde_json::json!({"user": {"login": "someone"}, "body": text});
+            value = serde_json::json!(vec![comment; 50]);
+        } else {
+            value[0]["body"] = text.into();
+            let first = value[0].clone();
+            let more = (100..390).map(|number| {
+                let mut issue = first.clone();
+                issue["number"] = number.into();
+                issue["comments"] = 0.into();
+                issue
+            });
+            value.as_array_mut().unwrap().extend(more);
+        }
+        Ok((value, through))
+    }
+}
+
+/// What a frame costs with the new views on screen (audit 2.7.0). Run by
+/// hand with --ignored --nocapture.
+#[test]
+#[ignore]
+fn frame_cost_of_the_work_view() {
+    let mut shell = shell_over(SAYS_DONE, true, (1440., 900.));
+    shell.shown(|chat, _| chat.set_issues_api_for_test(Arc::new(LongHub)));
+    let measure = |shell: &mut Shell, what: &str| {
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            shell.shown(|_, cx| cx.notify());
+            settle(&mut shell.cx, shell.window.into());
+        }
+        println!("FRAME {what}: {:?}", started.elapsed() / 20);
+    };
+    measure(&mut shell, "home, no chats");
+    shell.click("home-slate");
+    measure(&mut shell, "an empty Slate");
+    for number in 0..200 {
+        shell.add_card(&format!("Card {number}"), &[]);
+    }
+    measure(&mut shell, "200 cards, a list");
+    shell.click("slate-wide");
+    measure(&mut shell, "200 cards, wide");
+    shell.click("slate-wide");
+    shell.until("the repo", |shell| shell.has("work-tab-issues"));
+    shell.click("work-tab-issues");
+    shell.until("the issues", |shell| shell.has("issue-7"));
+    measure(&mut shell, "293 issues");
+    shell.click("issue-7");
+    measure(&mut shell, "an issue with 50 long comments");
+    assert!(shell.has("issue-more"), "the rest waits to be asked for");
+}
+
 /// Pictures of the Slate, the Issues view and home, to hold against
 /// their mockups.
 #[test]
@@ -10871,9 +10930,13 @@ fn pictures_of_the_work_view() {
         store.card_started(card, session).unwrap();
         let waiting = live == Live::Waiting;
         let seam = SeamState {
-            mood: if waiting { Mood::Sad } else { Mood::Focused },
+            mood: if waiting {
+                Mood::Concerned
+            } else {
+                Mood::Focused
+            },
             fill: if waiting { 1. } else { 0.45 },
-            live: !waiting,
+            live: true,
             verb: "working",
             detail: String::new(),
         };

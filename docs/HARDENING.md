@@ -316,6 +316,21 @@ A second pass the same day covered what was added after the first: the Design pa
 
 Checked and left as they are: a repo's config can't turn the critique or online mockups on, or send the critic off this machine; the critic's own tool calls still ask as any worker's do; a critique runs at most once a turn, and its cost counts once. `cargo audit` reports no vulnerabilities, and the 18 warnings are unchanged from 2.5.0.
 
+## Code audit for 2.7.0 (2026-12-27)
+
+A read-through of everything since 2.6.0, focused on what now starts by itself, on text from GitHub, and on what a new worktree is given. Fixed in the audit itself:
+
+- **A quote mark after a tab crashed the window**, in every release so far. Drawing a quote reads its text again, and that line never lost its mark, so it went on until the stack ran out. A model could write one, and with the Issues view anyone could.
+- **What a chat learned from the web was never held for a closer look.** The check searched tool results for the name of the fetch tool, which they don't contain. With `auto_apply = "adds"`, a fact from a web page could be kept without a card. It now goes by the tool that ran, and counts searches, nostr, MCP servers, GitHub issues and the reports of the workers that read the web.
+- `gertie run --ephemeral` opened the real session store before setting it aside, which brings an older store up to date. It no longer touches it.
+- Moving a card to another issue kept the first issue's text, so its chat would have worked on the wrong one.
+- A card that starts in a new worktree doesn't have the work of the card it waited for. Its chat is now told where that work is.
+- Stop did nothing while a chat waited for its worktree's setup command. The message now comes back to the composer.
+- `gertie run` offered the model a tool that starts cards, with no window to start them in.
+- An issue with long comments was drawn whole on every frame. Comments past the first 15,000 characters wait behind a link.
+
+Checked and left as they are: Slate cards live in the session store and never in the repo, so a clone can't bring one; a setup command in a repo's own config is ignored and said; paths to copy or link can't leave the repo; a card never starts by itself with full access, and an edit by the model turns its automatic start off; an issue's text loads no pictures and its links don't open. Known limits: the model can rewrite or remove cards you haven't started, without asking, since that starts nothing. The marks around an issue tell a model to treat it as content, which lowers the risk of a planted instruction and doesn't remove it, so the permission level is still what protects you. `cargo audit` reports no vulnerabilities, and the 18 warnings are unchanged from 2.6.0.
+
 ## Taken over for 2.2.1 (2026-12-04)
 
 Four audit pull requests from an outside contributor, mptfire (#3, #4, #7, #13), had waited since before 2.0. They were rebuilt on the current code, with the changes their reviews asked for, and credited in each commit:

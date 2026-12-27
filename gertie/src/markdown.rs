@@ -134,7 +134,8 @@ pub fn parse_blocks(text: &str) -> Vec<Block> {
             while i < lines.len() && lines[i].trim_start().starts_with('>') {
                 // Flatten every level of `>`-nesting (and the space after
                 // it) in one pass.
-                let after = lines[i].trim_start_matches(['>', ' ']);
+                // Any blank counts, or a tab before the mark would leave it.
+                let after = lines[i].trim_start_matches(|c: char| c == '>' || c.is_whitespace());
                 inner.push_str(after);
                 inner.push('\n');
                 i += 1;
@@ -1117,10 +1118,24 @@ mod tests {
         // The invariant that bounds render's recursion: parsed quote
         // content never starts with `>`, so render → parse → Quote can
         // not loop. `>text` (no space) recursed forever before.
-        for input in [">x", "> x", ">>x", ">> x", ">", "> ", "> > y"] {
+        for input in [
+            ">x",
+            "> x",
+            ">>x",
+            ">> x",
+            ">",
+            "> ",
+            "> > y",
+            "\t> x",
+            ">\t> x",
+            "\u{a0}>\u{3000}> x",
+        ] {
             match parse_blocks(input)[..] {
                 [Block::Quote(ref inner)] => {
-                    assert!(!inner.starts_with('>'), "{input:?} → {inner:?}")
+                    assert!(
+                        !inner.trim_start().starts_with('>'),
+                        "{input:?} → {inner:?}"
+                    )
                 }
                 ref other => panic!("{input:?}: expected one quote, got {other:?}"),
             }
