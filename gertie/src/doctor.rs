@@ -413,6 +413,13 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
                     .as_str()
             );
         }
+        // The trial's numbers (#164): how the auto-applied adds fared
+        // in use, undo and replacement, next to the line above.
+        if let Ok(outcomes) = memory.auto_add_outcomes()
+            && let Some(line) = auto_add_line(&outcomes)
+        {
+            println!("{line}");
+        }
         if let Ok((reviewed, approved, applied, replaced)) = memory.promotion_inputs()
             && let Some(case) =
                 gertie_core::memory_turn::promotion_case(reviewed, approved, applied, replaced)
@@ -567,6 +574,24 @@ fn image_lines<'a>(
         .collect()
 }
 
+/// The tier-1 trial's numbers (#164): what became of the adds applied
+/// without review, judged by use rather than approval. None until one
+/// has landed, so the report stays quiet until there is something to
+/// judge.
+fn auto_add_line(outcomes: &gertie_core::AutoAddOutcomes) -> Option<String> {
+    (outcomes.applied > 0).then(|| {
+        format!(
+            "            {} auto-applied add{}: {} used by a later session, {} undone, \
+             {} replaced within a week",
+            outcomes.applied,
+            if outcomes.applied == 1 { "" } else { "s" },
+            outcomes.used,
+            outcomes.undone,
+            outcomes.replaced_within_week
+        )
+    })
+}
+
 /// The memory health summary as doctor prints it (#127).
 fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
     if health.current + health.replaced + health.retired == 0 {
@@ -673,6 +698,36 @@ mod tests {
                 "            2 replaced within a week of being written",
                 "            add proposals (extracted): 9 of 12 accepted",
             ]
+        );
+    }
+
+    /// #164: the trial's line names use, undo and replacement, and stays
+    /// quiet until an add has landed.
+    #[test]
+    fn the_auto_applied_adds_line_reads_plainly() {
+        assert_eq!(
+            auto_add_line(&gertie_core::AutoAddOutcomes::default()),
+            None,
+            "nothing applied automatically yet"
+        );
+        let outcomes = gertie_core::AutoAddOutcomes {
+            applied: 12,
+            used: 5,
+            undone: 1,
+            replaced_within_week: 2,
+        };
+        assert_eq!(
+            auto_add_line(&outcomes).unwrap(),
+            "            12 auto-applied adds: 5 used by a later session, 1 undone, \
+             2 replaced within a week"
+        );
+        let one = gertie_core::AutoAddOutcomes {
+            applied: 1,
+            ..Default::default()
+        };
+        assert!(
+            auto_add_line(&one).unwrap().contains("1 auto-applied add:"),
+            "one add is singular"
         );
     }
 

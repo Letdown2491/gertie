@@ -1677,6 +1677,78 @@ impl MemoryStore {
         Ok((reviewed, approved, auto_ids.len(), replaced))
     }
 
+    /// The trial's numbers (#164): of the adds this store applied
+    /// without review, how many a session later used (recall, search or
+    /// read, never the frozen index alone), how many were undone, and
+    /// how many were replaced within a week of landing. `applied` is the
+    /// base, and the other three count within it.
+    ///
+    /// Use is the same signal `health` reads for `never_used`: a recall
+    /// row, from a later session (the one that wrote it echoing the fact
+    /// back is not the trial's question), dated after the add so a
+    /// recycled entry id never counts.
+    pub fn auto_add_outcomes(&self) -> rusqlite::Result<AutoAddOutcomes> {
+        let [project, global] = self.root_keys();
+        let (applied, undone, used) = self.store.with_connection(|connection| {
+            let (applied, undone): (i64, i64) = connection.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(undone_at IS NOT NULL), 0) \
+                 FROM memory_autoapplied WHERE kind = 'add' AND root IN (?1, ?2)",
+                rusqlite::params![project, global],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut statement = connection.prepare(
+                "SELECT COUNT(DISTINCT a.id) FROM memory_autoapplied a \
+                 JOIN memory_recalls r ON r.entry_id = a.entry_id AND r.root = a.root \
+                 WHERE a.kind = 'add' AND a.root IN (?1, ?2) AND r.source != 'index' \
+                 AND r.recalled_at >= a.applied_at \
+                 AND (a.session_id IS NULL OR r.session_id != a.session_id)",
+            )?;
+            let used: i64 =
+                statement.query_row(rusqlite::params![project, global], |row| row.get(0))?;
+            Ok::<_, rusqlite::Error>((applied as usize, undone as usize, used as usize))
+        })?;
+        // Replacement reads the entries on disk, where a supersede left
+        // its dates. An undone add is gone from disk, so it is never
+        // counted here; the date check keeps a recycled id from counting
+        // an older row against a newer entry.
+        let entries = self.scan();
+        let replaced_within_week = self.store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT entry_id, substr(applied_at, 1, 10) FROM memory_autoapplied \
+                 WHERE kind = 'add' AND root IN (?1, ?2)",
+            )?;
+            let adds = statement
+                .query_map(rusqlite::params![project, global], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+            Ok::<_, rusqlite::Error>(
+                adds.iter()
+                    .filter_map(|(id, applied_on)| {
+                        let entry = entries.iter().find(|entry| &entry.id == id)?;
+                        let added = entry.added_at.as_deref()?;
+                        (added >= applied_on.as_str()).then_some(entry)
+                    })
+                    .filter(|entry| {
+                        entry.superseded_by.is_some()
+                            && entry
+                                .added_at
+                                .as_deref()
+                                .zip(entry.valid_until.as_deref())
+                                .and_then(|(from, to)| days_between(from, to))
+                                .is_some_and(|days| days <= 7)
+                    })
+                    .count(),
+            )
+        })?;
+        Ok(AutoAddOutcomes {
+            applied,
+            used,
+            undone,
+            replaced_within_week,
+        })
+    }
+
     /// When a dream is due (#126): its stamp, `dreams/.last-dream` in
     /// the project tier, is `days` old or missing. Zero days is never.
     pub fn dream_due(&self, days: u64) -> bool {
@@ -3429,6 +3501,17 @@ pub struct Health {
     pub acceptance: Vec<Acceptance>,
 }
 
+/// The outcomes of auto-applied adds (#164), for the tier-1 trial:
+/// how many landed unreviewed, how many a later session used, how
+/// many were undone, and how many were replaced within a week.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoAddOutcomes {
+    pub applied: usize,
+    pub used: usize,
+    pub undone: usize,
+    pub replaced_within_week: usize,
+}
+
 /// Whole days from one `YYYY-MM-DD` date to another, None when either
 /// doesn't parse.
 fn days_between(from: &str, to: &str) -> Option<i64> {
@@ -4391,6 +4474,124 @@ mod tests {
                 .undo_auto(changes[0].id)
                 .unwrap()
                 .contains("already undone")
+        );
+    }
+
+    /// #164: the trial's numbers count a later session's use, an undo,
+    /// and a replacement inside the week, and a listing in the frozen
+    /// index never counts as use.
+    #[test]
+    fn auto_add_outcomes_read_use_undo_and_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (memory, sessions) = store_holding(&tmp, HEALTH_LINES);
+        let writer = sessions.create_session("Write the release notes").unwrap();
+        let reader = sessions.create_session("Cut the release").unwrap();
+
+        // Three adds land unreviewed: one gets used, one is superseded
+        // the same day, one is undone.
+        let changes = memory
+            .apply_automatically(
+                Some(writer.0 as i64),
+                &[
+                    Op::Add {
+                        file: "gotchas.md".into(),
+                        text: "the release notes live in docs/releases".into(),
+                        source: None,
+                        evidence: Vec::new(),
+                    },
+                    Op::Add {
+                        file: "gotchas.md".into(),
+                        text: "the port is 8080".into(),
+                        source: None,
+                        evidence: Vec::new(),
+                    },
+                    Op::Add {
+                        file: "gotchas.md".into(),
+                        text: "the flake is the teardown".into(),
+                        source: None,
+                        evidence: Vec::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(changes.len(), 3);
+        let used_add = changes[0].entry_id.clone();
+        let replaced_add = changes[1].entry_id.clone();
+
+        let outcomes = memory.auto_add_outcomes().unwrap();
+        assert_eq!(
+            outcomes,
+            AutoAddOutcomes {
+                applied: 3,
+                used: 0,
+                undone: 0,
+                replaced_within_week: 0,
+            },
+            "nothing has happened to them yet"
+        );
+
+        // The frozen index alone is not use; a later session searching
+        // for the entry is. The session that wrote it echoing the fact
+        // back is not: the trial asks whether a later session needed it.
+        memory
+            .record_recalls(
+                reader.0 as i64,
+                RecallSource::Index,
+                std::slice::from_ref(&used_add),
+            )
+            .unwrap();
+        assert_eq!(memory.auto_add_outcomes().unwrap().used, 0, "index only");
+        memory
+            .record_recalls(
+                writer.0 as i64,
+                RecallSource::Read,
+                std::slice::from_ref(&used_add),
+            )
+            .unwrap();
+        assert_eq!(
+            memory.auto_add_outcomes().unwrap().used,
+            0,
+            "the writing session is not a later session"
+        );
+        memory
+            .record_recalls(
+                reader.0 as i64,
+                RecallSource::Search,
+                std::slice::from_ref(&used_add),
+            )
+            .unwrap();
+        assert_eq!(
+            memory.auto_add_outcomes().unwrap().used,
+            1,
+            "one entry used, however many sessions and sources say so"
+        );
+
+        // Superseded the same day: a replacement within the week.
+        memory
+            .apply(
+                &[Op::Supersede {
+                    id: replaced_add.clone(),
+                    by: Some(used_add.clone()),
+                }],
+                100,
+            )
+            .unwrap();
+        assert_eq!(memory.auto_add_outcomes().unwrap().replaced_within_week, 1);
+
+        assert_eq!(
+            memory.undo_auto(changes[2].id).unwrap(),
+            format!("removed {}", changes[2].entry_id)
+        );
+        let outcomes = memory.auto_add_outcomes().unwrap();
+        assert_eq!(
+            outcomes,
+            AutoAddOutcomes {
+                applied: 3,
+                used: 1,
+                undone: 1,
+                replaced_within_week: 1,
+            },
+            "undo keeps the row, marked; the superseded entry stays history"
         );
     }
 

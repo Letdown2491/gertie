@@ -44,8 +44,8 @@ pub use agent_loop::{
 pub use design::{Critique, CritiqueOutcome, DesignSettings, DesignSystemSource, LookAt};
 pub use directory_instructions::INSTRUCTIONS_CAP;
 pub use memory::{
-    CorrectionStep, Health, Link, MemoryEntry, MemoryHit, MemoryStore, Op, RecallSource, Tier,
-    blob_hash, correction_walk,
+    AutoAddOutcomes, CorrectionStep, Health, Link, MemoryEntry, MemoryHit, MemoryStore, Op,
+    RecallSource, Tier, blob_hash, correction_walk,
 };
 pub use permissions::{
     AskFilter, ModeScope, PendingAsk, PermissionBroker, PermissionMode, PromptSource, TurnToken,
