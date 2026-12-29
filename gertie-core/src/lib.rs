@@ -24,6 +24,7 @@ pub mod prune;
 pub mod repo_map;
 pub mod request;
 pub mod sent;
+pub mod skill_changes;
 pub mod slate;
 pub mod snapshot;
 #[doc(hidden)]
@@ -58,6 +59,10 @@ pub use request::{
     extract_image_markers, file_to_data_url, media_type_for_extension, save_data_url,
 };
 use rusqlite::Connection;
+pub use skill_changes::{
+    Change, ChangeFile, ChangeId, ChangeRequest, Outcome, RetentionReport, Scope, SkillChangeError,
+    SkillChangeStore, SkillRoot, SourceKind,
+};
 pub use snapshot::{
     AfterState, Checkpoint, CheckpointId, PruneReport, SnapshotStore, TurnBounds, TurnFileChange,
     TurnId,
@@ -455,6 +460,9 @@ impl SessionStore {
         crate::memory::migrate(&connection)?;
         crate::projects::migrate(&connection)?;
         crate::slate::migrate(&connection)?;
+        // The skill change record (#123): who proposed what, why, and how it
+        // ended, beside the bytes each change replaced.
+        crate::skill_changes::migrate(&connection)?;
         Ok(Self {
             connection: std::sync::Mutex::new(connection),
             slate_version: Default::default(),

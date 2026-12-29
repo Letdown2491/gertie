@@ -281,8 +281,10 @@ the editor is the work.
 ## Data layout (XDG)
 
 ```
-~/.config/gertie/     config.toml, keys
-~/.local/share/gertie/  SQLite (sessions, messages, snapshots index), content-addressed snapshot store,
+~/.config/gertie/     config.toml, keys, skills/ (the user skill root)
+~/.local/share/gertie/  SQLite (sessions, messages, snapshots index, skill change record),
+                       content-addressed snapshot store,
+                       skill-changes/objects/ (prior bytes of a skill change, per-file sha256),
                        global memory/ (cross-project memory tier)
 ~/.cache/gertie/      scratch
 ```
