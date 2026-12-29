@@ -386,15 +386,7 @@ fn save(root: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         crate::unique_stamp(),
         extension(bytes)
     ));
-    use std::io::Write as _;
-    crate::open_write_trunc_nofollow(&path, "generate_image")?
-        .write_all(bytes)
-        .map_err(|error| {
-            format!(
-                "generate_image: writing {} failed ({error})",
-                path.display()
-            )
-        })?;
+    crate::write_file_atomic(&path, "generate_image", bytes)?;
     Ok(path)
 }
 

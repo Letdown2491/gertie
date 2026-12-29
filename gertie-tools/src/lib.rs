@@ -644,26 +644,71 @@ const DENY_PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Writes through a final component that is guaranteed not to be a
-/// symlink at open time: `O_NOFOLLOW` makes the refusal atomic with
-/// the open, closing the window between `resolve()`'s canonicalization
-/// and the write where a raced-in symlink would turn an auto-approved
-/// edit into a write outside the checked path. ELOOP names itself.
-fn open_write_trunc_nofollow(path: &Path, label: &str) -> Result<std::fs::File, String> {
+/// Writes `bytes` to `path` atomically: the content goes to a fresh temp
+/// file in the target's own directory, and only a completed write is
+/// renamed over the target. `rename` is atomic on one filesystem, so a
+/// write that fails partway (a full disk, a killed process) leaves the
+/// target byte-identical instead of truncated, and a reader never sees a
+/// half-written file.
+///
+/// The `O_NOFOLLOW` posture holds: a target that is already a symlink is
+/// refused by name, and the rename itself never follows a final-component
+/// symlink, so a link raced in after the check is replaced rather than
+/// written through. The temp file is created fresh (`create_new`) with
+/// `O_NOFOLLOW` too, so a planted link at the temp name can't capture it.
+fn write_file_atomic(path: &Path, label: &str, bytes: &[u8]) -> Result<(), String> {
+    write_atomic(path, label, |file| std::io::Write::write_all(file, bytes))
+}
+
+/// The shape `write_file_atomic` and its failure-path test share: `fill`
+/// writes the content into the temp file beside the target, and only a
+/// successful `fill` is renamed into place. A `fill` that fails removes
+/// the temp and leaves the target untouched.
+fn write_atomic<F>(path: &Path, label: &str, fill: F) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
     use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
+    // resolve() folds a pre-existing final-component link into its target
+    // before this point, so a link seen here was planted after the check
+    // (or handed in directly). Refuse rather than clobber it; the rename
+    // below is the real guard, since it never follows a final-component
+    // symlink.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!(
+            "{label}: is a symlink, gertie does not write through links"
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    // Dot-named and stamped, so it is hidden from glob/grep and cannot
+    // collide with a concurrent write or a second gertie instance.
+    let temporary = parent.join(format!(".{name}.{}.tmp", unique_stamp()));
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(libc::ELOOP) {
-                format!("{label}: is a symlink, gertie does not write through links")
-            } else {
-                format!("{label}: {error}")
-            }
-        })
+        .open(&temporary)
+        .map_err(|error| format!("{label}: {error}"))?;
+    let written = fill(&mut file);
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("{label}: {error}"));
+    }
+    // A fresh temp file takes the umask's mode (0644 usually); an
+    // overwrite must keep the target's, or replacing an executable drops
+    // its bit and a 0600 file widens to 0644.
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&temporary, meta.permissions());
+    }
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        format!("{label}: {error}")
+    })
 }
 
 /// The deny list, compiled once. The vet runs on every bash call (the
@@ -935,9 +980,7 @@ impl Tool for WriteFile {
                     .map_err(|error| format!("{}: {error}", parent.display()))?;
             }
             let existed = path.exists();
-            let mut file = open_write_trunc_nofollow(&path, &args.path)?;
-            std::io::Write::write_all(&mut file, args.content.as_bytes())
-                .map_err(|error| format!("{}: {error}", args.path))?;
+            write_file_atomic(&path, &args.path, args.content.as_bytes())?;
             Ok(format!(
                 "{} {} ({} bytes)",
                 if existed { "overwrote" } else { "created" },
@@ -1018,9 +1061,7 @@ impl Tool for EditFile {
             } else {
                 text.replacen(&args.old_text, &args.new_text, 1)
             };
-            let mut file = open_write_trunc_nofollow(&path, &args.path)?;
-            std::io::Write::write_all(&mut file, edited.as_bytes())
-                .map_err(|error| format!("{}: {error}", args.path))?;
+            write_file_atomic(&path, &args.path, edited.as_bytes())?;
             Ok(format!(
                 "edited {} ({count} occurrence{})",
                 args.path,
@@ -1720,23 +1761,23 @@ mod tests {
     }
 
     /// The race this closes: resolve() canonicalizes at one instant,
-    /// the open happens at another, and a symlink planted into that
+    /// the write happens at another, and a symlink planted into that
     /// window used to become the write target (outside the checked
-    /// path). O_NOFOLLOW makes the refusal atomic with the open, so
-    /// the primitive refuses a symlinked final component whatever the
-    /// timing; pre-existing links are a different, deterministic case
-    /// (resolve() folds them into their target before any permission
-    /// decision, and that target is inside the checked workspace).
+    /// path). The atomic primitive refuses a symlinked final component
+    /// whatever the timing; pre-existing links are a different,
+    /// deterministic case (resolve() folds them into their target before
+    /// any permission decision, and that target is inside the checked
+    /// workspace).
     #[test]
     fn the_write_primitive_refuses_symlinks_atomically() {
         let dir = workspace();
         std::fs::write(dir.path().join("real.txt"), "real").unwrap();
         std::os::unix::fs::symlink("real.txt", dir.path().join("link")).unwrap();
 
-        let refused = open_write_trunc_nofollow(&dir.path().join("link"), "link");
+        let refused = write_file_atomic(&dir.path().join("link"), "link", b"clobber");
         assert!(
             refused.is_err(),
-            "the write primitive must not open through a symlink"
+            "the write primitive must not write through a symlink"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("real.txt")).unwrap(),
@@ -1744,9 +1785,60 @@ mod tests {
             "the link's target must stay untouched"
         );
 
-        // New files and ordinary files open exactly as before.
-        assert!(open_write_trunc_nofollow(&dir.path().join("brand-new.txt"), "new").is_ok());
-        assert!(open_write_trunc_nofollow(&dir.path().join("real.txt"), "real").is_ok());
+        // New files and ordinary files write exactly as before.
+        assert!(write_file_atomic(&dir.path().join("brand-new.txt"), "new", b"fresh").is_ok());
+        assert!(write_file_atomic(&dir.path().join("real.txt"), "real", b"again").is_ok());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("real.txt")).unwrap(),
+            "again"
+        );
+    }
+
+    /// #182: a write that dies after the temp file is open (a full disk,
+    /// a killed process) must leave the target byte-identical, not
+    /// truncated. `fill` stands in for the failing write: the temp is
+    /// discarded and the original is untouched.
+    #[test]
+    fn a_failed_write_leaves_the_target_untouched() {
+        let dir = workspace();
+        let target = dir.path().join("keep.txt");
+        std::fs::write(&target, "original").unwrap();
+
+        let failed = write_atomic(&target, "keep.txt", |file| {
+            std::io::Write::write_all(file, b"half a file")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        let message = failed.unwrap_err();
+        assert!(message.contains("disk full"), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original",
+            "the target must stay byte-identical after a failed write"
+        );
+
+        // No temp file left behind beside it.
+        let strays: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(strays.is_empty(), "a temp file was left behind: {strays:?}");
+    }
+
+    /// A fresh temp file takes the umask's mode; an overwrite must keep
+    /// the target's, or replacing an executable drops its bit.
+    #[test]
+    fn an_overwrite_keeps_the_targets_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = workspace();
+        let target = dir.path().join("run.sh");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_file_atomic(&target, "run.sh", b"new").unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the executable bit must survive an overwrite");
     }
 
     /// #147 (from #3 by mptfire): a command the model runs can't read
