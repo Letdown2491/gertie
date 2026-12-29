@@ -631,6 +631,12 @@ fn health_lines(health: &gertie_core::Health, retiring: usize) -> Vec<String> {
             String::new()
         }
     ));
+    if health.with_subjects > 0 {
+        lines.push(format!(
+            "            subjects: {} of {} current entries are about a cited file or a named symbol",
+            health.with_subjects, health.current
+        ));
+    }
     if health.replaced_within_week > 0 {
         lines.push(format!(
             "            {} replaced within a week of being written",
@@ -682,6 +688,7 @@ mod tests {
             recheck: 0,
             replaced_within_week: 2,
             never_used: 25,
+            with_subjects: 33,
             acceptance: vec![gertie_core::memory::Acceptance {
                 op: "add".into(),
                 origin: "extracted".into(),
@@ -695,6 +702,7 @@ mod tests {
                 "health      40 current, 6 replaced, 2 retired",
                 "            flagged: 3 with changed evidence",
                 "            25 current never used by a session (recall, search or read), 4 of them passed over in 5+ sessions (dreaming reviews them for archiving)",
+                "            subjects: 33 of 40 current entries are about a cited file or a named symbol",
                 "            2 replaced within a week of being written",
                 "            add proposals (extracted): 9 of 12 accepted",
             ]

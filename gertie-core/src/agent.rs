@@ -2016,7 +2016,7 @@ mod tests {
             .and_then(|message| message.content.as_deref())
             .expect("the read's result");
         assert!(
-            result.contains("[memory: entries citing src/pool.rs]")
+            result.contains("[memory: entries about src/pool.rs]")
                 && result.contains("the pool must stay at 8 slots"),
             "recall rode the worker's read: {result}"
         );

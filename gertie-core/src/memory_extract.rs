@@ -200,7 +200,7 @@ Ops:\n\
 - {{\"op\":\"update\",\"id\":\"<entry id>\",\"text\":\"<one-line replacement>\",\"support\":\"<exact quote from the session>\"}}\n\
 - {{\"op\":\"supersede\",\"id\":\"<entry id>\",\"by\":\"<id of the existing entry that replaces it, if any>\"}}\n\
 - {{\"op\":\"archive\",\"id\":\"<entry id>\"}}\n\
-- {{\"op\":\"link\",\"from\":\"<id>\",\"to\":\"<id>\",\"relation\":\"relates_to|solves|causes|builds_on|replaces\"}}\n\n\
+- {{\"op\":\"link\",\"from\":\"<id>\",\"to\":\"<id>\",\"relation\":\"relates_to|solves|causes|builds_on|replaces|contradicts\"}}\n\n\
 Corrections come first: a line \"user (rejected <tool> ...): <why>\", or a \
 user message telling the agent it got something wrong, states how this \
 project wants things done. Record each one that will hold beyond this task \

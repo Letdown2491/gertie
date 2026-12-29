@@ -37,7 +37,7 @@
 use crate::agent::sanitize_untrusted;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -140,7 +140,14 @@ pub struct Link {
 /// The relations a link may carry. Anything else is refused at the
 /// op, and a hand-written unknown relation leaves the bracket as
 /// entry text (the parser's rule for brackets it does not own).
-pub const RELATIONS: [&str; 5] = ["relates_to", "solves", "causes", "builds_on", "replaces"];
+pub const RELATIONS: [&str; 6] = [
+    "relates_to",
+    "solves",
+    "causes",
+    "builds_on",
+    "replaces",
+    "contradicts",
+];
 
 /// A search hit: enough to find the entry (the model reads the file),
 /// never the whole store.
@@ -1384,6 +1391,14 @@ impl MemoryStore {
                 "DELETE FROM memory_links WHERE root IN (?1, ?2)",
                 rusqlite::params![roots[0], roots[1]],
             )?;
+            // Subjects (#169) are rebuilt whole the same way: they are
+            // derived from the lines, so a rebuild can never disagree
+            // with the record, and a stale row would surface an entry
+            // under something it no longer mentions.
+            connection.execute(
+                "DELETE FROM memory_subjects WHERE root IN (?1, ?2)",
+                rusqlite::params![roots[0], roots[1]],
+            )?;
             for (tier, _, _, entries) in &on_disk {
                 let root = self.root_key(*tier);
                 for entry in entries {
@@ -1392,6 +1407,13 @@ impl MemoryStore {
                             "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, root)
                              VALUES (?1, ?2, ?3, ?4)",
                             rusqlite::params![entry.id, link.to, link.relation, root],
+                        )?;
+                    }
+                    for subject in subjects_of(entry) {
+                        connection.execute(
+                            "INSERT OR IGNORE INTO memory_subjects (root, subject, entry_id)
+                             VALUES (?1, ?2, ?3)",
+                            rusqlite::params![root, subject, entry.id],
                         )?;
                     }
                 }
@@ -2054,6 +2076,39 @@ impl MemoryStore {
         })
     }
 
+    /// Current entries with at least one subject, and how many current
+    /// entries there are (#169): `gertie doctor`'s coverage line. Read
+    /// from `memory_subjects`, so it reports what the last sync
+    /// derived, not what a fresh derivation would say.
+    pub fn subject_coverage(&self) -> rusqlite::Result<(usize, usize)> {
+        let covered = self.subject_ids()?;
+        let current: Vec<MemoryEntry> = self
+            .scan()
+            .into_iter()
+            .filter(|entry| entry.valid_until.is_none())
+            .collect();
+        let with = current
+            .iter()
+            .filter(|entry| covered.contains(&entry.id))
+            .count();
+        Ok((with, current.len()))
+    }
+
+    /// The ids of entries with at least one subject row, across this
+    /// store's two roots (#169).
+    fn subject_ids(&self) -> rusqlite::Result<BTreeSet<String>> {
+        let [project, global] = self.root_keys();
+        self.store.with_connection(|connection| {
+            let mut statement = connection
+                .prepare("SELECT DISTINCT entry_id FROM memory_subjects WHERE root IN (?1, ?2)")?;
+            statement
+                .query_map(rusqlite::params![project, global], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect()
+        })
+    }
+
     /// Current entries no session has used though many had the chance
     /// (#127): at least `min_sessions` sessions since the entry was
     /// added touched one of its cited files, or, for an entry citing
@@ -2156,6 +2211,8 @@ impl MemoryStore {
                 (Some(_), None) => health.retired += 1,
             }
         }
+        let (with_subjects, _) = self.subject_coverage()?;
+        health.with_subjects = with_subjects;
         health.acceptance = self.store.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT op, origin, sum(verdict != 'rejected'), count(*) \
@@ -3240,14 +3297,13 @@ fn parse_entry(line: &str, tier: Tier, file: &str) -> Option<MemoryEntry> {
 /// the file's vocabulary, not the entry's subject.
 const ANCHOR_MAX_LINES: usize = 5;
 
-/// An entry's specific terms in a file (#157): the code it names, as
-/// backticked spans and identifier-shaped words (`POOL_SIZE`,
-/// `reasoning_content`, `memoryIndex`, `panel2`), that `file` uses on 1
-/// to [`ANCHOR_MAX_LINES`] lines. Plain words don't count: measured on
-/// the gertie tier, "before", "under" and "must" sat on few enough
-/// lines of a source file to pass, and any rewrite touched them.
-fn anchor_terms(text: &str, file: &str) -> Vec<String> {
-    let lines: Vec<&str> = file.lines().collect();
+/// The code terms a text names, in order, deduped: backticked spans
+/// (a path or a call, which the shape test below would refuse), and
+/// identifier-shaped words (`POOL_SIZE`, `reasoning_content`,
+/// `memoryIndex`, `panel2`). Plain words don't count: measured on the
+/// gertie tier, "before", "under" and "must" passed the shape test and
+/// any rewrite touched them.
+pub(crate) fn code_terms(text: &str) -> Vec<String> {
     let code_like = |word: &str| {
         let letters = word.chars().any(char::is_alphabetic);
         word.contains('_')
@@ -3262,17 +3318,79 @@ fn anchor_terms(text: &str, file: &str) -> Vec<String> {
     let words = text
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|word| word.chars().count() >= 3 && code_like(word));
-    let mut anchors: Vec<String> = Vec::new();
+    let mut terms: Vec<String> = Vec::new();
     for term in backticked.chain(words).map(str::trim) {
-        if term.is_empty() || anchors.iter().any(|seen| seen == term) {
+        if term.is_empty() || terms.iter().any(|seen| seen == term) {
             continue;
         }
-        let uses = lines.iter().filter(|line| line.contains(term)).count();
-        if (1..=ANCHOR_MAX_LINES).contains(&uses) {
-            anchors.push(term.to_string());
+        terms.push(term.to_string());
+    }
+    terms
+}
+
+/// An entry's specific terms in a file (#157): the code it names
+/// ([`code_terms`]) that `file` uses on 1 to [`ANCHOR_MAX_LINES`]
+/// lines.
+fn anchor_terms(text: &str, file: &str) -> Vec<String> {
+    let lines: Vec<&str> = file.lines().collect();
+    code_terms(text)
+        .into_iter()
+        .filter(|term| {
+            (1..=ANCHOR_MAX_LINES).contains(
+                &lines
+                    .iter()
+                    .filter(|line| line.contains(term.as_str()))
+                    .count(),
+            )
+        })
+        .collect()
+}
+
+/// The terms of `candidates` that `file` uses on 1 to
+/// [`ANCHOR_MAX_LINES`] lines: [`anchor_terms`]' filter, applied to a
+/// whole file at once. Recall matches every current entry against the
+/// file one touch touched (#169), and testing each term against the
+/// file's lines one entry at a time would be millions of searches on a
+/// large store. The whole-file test first keeps a term the file never
+/// mentions down to one memchr.
+pub(crate) fn file_terms(file: &str, candidates: &BTreeSet<String>) -> BTreeSet<String> {
+    let lines: Vec<&str> = file.lines().collect();
+    candidates
+        .iter()
+        .filter(|term| {
+            file.contains(term.as_str())
+                && (1..=ANCHOR_MAX_LINES).contains(
+                    &lines
+                        .iter()
+                        .filter(|line| line.contains(term.as_str()))
+                        .take(ANCHOR_MAX_LINES + 1)
+                        .count(),
+                )
+        })
+        .cloned()
+        .collect()
+}
+
+/// The subjects an entry is about (#169): the files it cites, and the
+/// code terms its text names. Derived, never written: the entry's line
+/// is the record and the sidecar's `memory_subjects` is the index of
+/// it, rebuilt on every sync. An entry is about what it says, so the
+/// terms come from the entry's own text rather than from a file it
+/// cites: `read_cited` is a subject of an entry that names it even
+/// when the entry cites a design note, and that is what lets recall on
+/// touch reach the entry from the file that defines it.
+pub(crate) fn subjects_of(entry: &MemoryEntry) -> Vec<String> {
+    let mut subjects: Vec<String> = entry
+        .evidence
+        .iter()
+        .map(|cited| cited.path.clone())
+        .collect();
+    for term in code_terms(&entry.text) {
+        if !subjects.iter().any(|seen| seen == &term) {
+            subjects.push(term);
         }
     }
-    anchors
+    subjects
 }
 
 /// A markdown heading: one or more `#` and then a space or nothing.
@@ -3498,6 +3616,9 @@ pub struct Health {
     pub replaced_within_week: usize,
     /// Current entries no session has used (recall, search, read).
     pub never_used: usize,
+    /// Of the current entries, the ones with at least one subject in
+    /// the sidecar (#169): the files and code terms they are about.
+    pub with_subjects: usize,
     pub acceptance: Vec<Acceptance>,
 }
 
@@ -3952,6 +4073,15 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
              relation TEXT NOT NULL,
              PRIMARY KEY (from_id, to_id, relation)
          );
+         -- What each entry is about (#169): its cited files and the
+         -- code terms its text names. Derived and rebuilt whole on
+         -- sync, the way memory_links is.
+         CREATE TABLE IF NOT EXISTS memory_subjects (
+             root TEXT NOT NULL,
+             subject TEXT NOT NULL,
+             entry_id TEXT NOT NULL,
+             PRIMARY KEY (root, subject, entry_id)
+         );
          -- One-time data moves, by name.
          CREATE TABLE IF NOT EXISTS memory_migrations (
              name TEXT PRIMARY KEY
@@ -3977,7 +4107,7 @@ pub(crate) fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     )?;
     // Columns added after a table first shipped: CREATE TABLE IF NOT
     // EXISTS leaves an existing table as it was.
-    for table in ["memory_files", "memory_links"] {
+    for table in ["memory_files", "memory_links", "memory_subjects"] {
         let has_root = connection
             .prepare(&format!(
                 "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'root'"
@@ -4967,6 +5097,69 @@ mod tests {
         std::fs::write(&path, text.replace(" [links: builds_on p1]", "")).unwrap();
         store.sync().unwrap();
         assert_eq!(link_count(&session), 0);
+    }
+
+    /// #169: an entry's subjects are what it is about, derived from its
+    /// evidence and the code terms it names, and rebuilt whole on sync.
+    #[test]
+    fn subjects_are_derived_from_evidence_and_code_terms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, session) = store_holding(
+            &tmp,
+            "- [p1] helpful=0 harmful=0 `read_cited` resolves a cited path inside the workspace [evidence: gertie-core/src/memory.rs@0123456789ab] [source: added: 2026-11-01]\n\
+             - [p2] helpful=0 harmful=0 a prose entry names nothing in particular [source: added: 2026-11-01]\n\
+             - [p3] helpful=0 harmful=0 the pool is small [evidence: src/pool.rs@0123456789ab] [source: added: 2026-11-01]\n",
+        );
+        store.sync().unwrap();
+        let subjects = |id: &str| -> Vec<String> {
+            session
+                .with_connection(|connection| {
+                    connection
+                        .prepare(
+                            "SELECT subject FROM memory_subjects WHERE entry_id = ?1 \
+                             ORDER BY subject",
+                        )?
+                        .query_map([id], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            subjects("p1"),
+            vec![
+                "gertie-core/src/memory.rs".to_string(),
+                "read_cited".to_string()
+            ],
+            "the cited file and the symbol the text names"
+        );
+        assert_eq!(
+            subjects("p3"),
+            vec!["src/pool.rs".to_string()],
+            "a cited file is a subject on its own"
+        );
+        assert!(subjects("p2").is_empty(), "prose names nothing");
+        assert_eq!(store.subject_coverage().unwrap(), (2, 3));
+
+        // Derived, never written: rewriting the line rebuilds the rows,
+        // and a subject the text dropped goes with it.
+        let path = tmp.path().join("project-memory/gotchas.md");
+        std::fs::write(
+            &path,
+            "- [p1] helpful=0 harmful=0 now about `parse_entry` [source: added: 2026-11-01]\n",
+        )
+        .unwrap();
+        store.sync().unwrap();
+        assert_eq!(subjects("p1"), vec!["parse_entry".to_string()]);
+        assert_eq!(store.subject_coverage().unwrap(), (1, 1), "p2 and p3 left");
+
+        // Wiped, it comes back from the files, the way a clone's would.
+        session
+            .with_connection(|connection| {
+                connection.execute_batch("DELETE FROM memory_subjects; DELETE FROM memory_files;")
+            })
+            .unwrap();
+        store.sync().unwrap();
+        assert_eq!(subjects("p1"), vec!["parse_entry".to_string()]);
     }
 
     #[test]

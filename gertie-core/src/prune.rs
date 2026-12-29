@@ -26,7 +26,7 @@ pub const BATCH_CHARS: usize = 24_000;
 /// for them, and the model still needs what they said.
 const ATTACHED: [&str; 2] = [
     "\n\n[directory instructions: ",
-    "\n\n[memory: entries citing ",
+    "\n\n[memory: entries about ",
 ];
 
 const POINTER_OPENING: &str = "[read_file ";
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn attached_blocks_survive_the_collapse() {
         let first = format!(
-            "{}\n\n[memory: entries citing a.rs]\n- [p1] x\n[end memory]",
+            "{}\n\n[memory: entries about a.rs]\n- [p1] x\n[end memory]",
             big("body")
         );
         let mut messages = history(vec![
@@ -289,7 +289,7 @@ mod tests {
         let text = messages[1].content.as_deref().unwrap();
         assert!(text.starts_with("[read_file a.rs"), "{text}");
         assert!(
-            text.ends_with("\n\n[memory: entries citing a.rs]\n- [p1] x\n[end memory]"),
+            text.ends_with("\n\n[memory: entries about a.rs]\n- [p1] x\n[end memory]"),
             "{text}"
         );
         assert!(

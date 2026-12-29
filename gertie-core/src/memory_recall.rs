@@ -1,5 +1,7 @@
 //! Recall on touch (#36): when the work touches a file, the memory
-//! entries citing that file ride the tool result.
+//! entries about that file ride the tool result. An entry is about the
+//! file when it cites it, or when it names a code term the file
+//! defines (#169).
 //!
 //! Recall used to depend on the model choosing to look (the frozen
 //! index, `search_memory`, `memory view`). Strong models look; weaker
@@ -18,6 +20,7 @@
 use crate::Role;
 use crate::memory::{MemoryEntry, MemoryStore};
 use crate::request::WireMessage;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Entries attached per file: the strongest few, not the whole file's
@@ -27,7 +30,7 @@ pub const RECALL_PER_FILE: usize = 5;
 /// Files recalled per session (per history, so per compaction window).
 pub const RECALL_PER_SESSION: usize = 12;
 
-const OPENING: &str = "[memory: entries citing ";
+const OPENING: &str = "[memory: entries about ";
 /// Another project's block (#90): its ids are that project's, so the
 /// consulted-ids scan, which reads only [`OPENING`] blocks, never
 /// counts them against this workspace's entries.
@@ -38,7 +41,7 @@ const CLOSING: &str = "[end memory]";
 fn marker(relative: &str, project: Option<&str>) -> String {
     match project {
         None => format!("{OPENING}{relative}]"),
-        Some(project) => format!("{NESTED_OPENING}{project}: entries citing {relative}]"),
+        Some(project) => format!("{NESTED_OPENING}{project}: entries about {relative}]"),
     }
 }
 
@@ -120,23 +123,40 @@ fn block(
     if recalled >= RECALL_PER_SESSION {
         return None;
     }
-    let mut citing: Vec<MemoryEntry> = store
+    // Read the touched file once, and the entries once: an entry is
+    // about this file when it cites it, or when it names a code term
+    // the file defines (#169), even from another file's entry.
+    let contents = std::fs::read_to_string(&target).ok();
+    let mut current: Vec<MemoryEntry> = store
         .scan()
         .into_iter()
         .filter(|entry| entry.valid_until.is_none())
-        .filter(|entry| entry.evidence.iter().any(|cited| cited.path == relative))
         .collect();
-    if citing.is_empty() {
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for entry in &current {
+        candidates.extend(crate::memory::code_terms(&entry.text));
+    }
+    let defined = contents
+        .as_deref()
+        .map(|text| crate::memory::file_terms(text, &candidates))
+        .unwrap_or_default();
+    current.retain(|entry| {
+        entry.evidence.iter().any(|cited| cited.path == relative)
+            || crate::memory::code_terms(&entry.text)
+                .iter()
+                .any(|term| defined.contains(term))
+    });
+    if current.is_empty() {
         return None;
     }
     // The strongest first: votes, then the newest.
-    citing.sort_by(|a, b| {
+    current.sort_by(|a, b| {
         let score = |entry: &MemoryEntry| entry.helpful as i64 - entry.harmful as i64;
         score(b)
             .cmp(&score(a))
             .then_with(|| number(&b.id).cmp(&number(&a.id)))
     });
-    let lines: Vec<String> = citing
+    let lines: Vec<String> = current
         .iter()
         .take(RECALL_PER_FILE)
         .map(|entry| {
@@ -270,7 +290,7 @@ mod tests {
         let f = fixture(ENTRIES);
         let block = block_for(&f.store, &f.root, &f.root.join("src/pool.rs"), &[]).unwrap();
         assert!(
-            block.contains("[memory: entries citing src/pool.rs]"),
+            block.contains("[memory: entries about src/pool.rs]"),
             "{block}"
         );
         let ids = recalled_ids(&block);
@@ -303,6 +323,31 @@ mod tests {
         assert!(block_for(&f.store, &f.root, &f.root.join("src/plain.rs"), &[]).is_none());
         let memory_file = f.root.join(".gertie/memory/gotchas.md");
         assert!(block_for(&f.store, &f.root, &memory_file, &[]).is_none());
+    }
+
+    /// #169: recall reaches an entry by subject, not only by the file it
+    /// cites: the entry names a term the touched file defines.
+    #[test]
+    fn a_term_the_file_defines_recalls_an_entry_that_cites_elsewhere() {
+        let f = fixture(
+            "- [p1] helpful=0 harmful=0 the pool is sized for postgres [evidence: src/pool.rs@HASH] [source: added: 2026-11-01]\n\
+             - [p6] helpful=0 harmful=0 POOL_SIZE must stay 8 for the CI runners [evidence: src/other.rs@000000000000] [source: added: 2026-11-01]\n",
+        );
+        std::fs::write(
+            f.root.join("src/pool.rs"),
+            "pub const POOL_SIZE: usize = 8;\n",
+        )
+        .unwrap();
+        let block = block_for(&f.store, &f.root, &f.root.join("src/pool.rs"), &[]).unwrap();
+        assert!(
+            recalled_ids(&block).contains(&"p6".to_string()),
+            "the entry names what the file defines: {block}"
+        );
+        std::fs::write(f.root.join("src/plain.rs"), "x\n").unwrap();
+        assert!(
+            block_for(&f.store, &f.root, &f.root.join("src/plain.rs"), &[]).is_none(),
+            "a file the entry neither cites nor names recalls nothing"
+        );
     }
 
     #[test]
@@ -342,7 +387,7 @@ mod tests {
 
     #[test]
     fn recalled_ids_read_only_inside_the_block() {
-        let text = "- [p7] a line of the file itself\n\n[memory: entries citing a.rs]\n- [p2] x\n[end memory]";
+        let text = "- [p7] a line of the file itself\n\n[memory: entries about a.rs]\n- [p2] x\n[end memory]";
         assert_eq!(recalled_ids(text), vec!["p2".to_string()]);
     }
 
@@ -391,7 +436,7 @@ mod tests {
         let target = workspace.root.join("projects/alpha/src/x.rs");
         let block = nested_block_for(&workspace.store, &workspace.root, &target, &[]).unwrap();
         assert!(
-            block.contains("[memory from projects/alpha: entries citing src/x.rs]"),
+            block.contains("[memory from projects/alpha: entries about src/x.rs]"),
             "{block}"
         );
         assert!(block.contains("alpha's x is generated") && block.contains("tell the user"));

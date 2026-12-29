@@ -1,8 +1,9 @@
 //! Dreaming v2 (#126): consolidation that judges small groups and never
 //! rewrites the store.
 //!
-//! Three steps. Rust picks candidate groups with no model: entries that
-//! read alike or cite the same file, entries flagged by a changed file
+//! Three steps. Rust picks candidate groups with no model: entries
+//! about the same subject (#169), entries that read alike or cite the
+//! same file, entries flagged by a changed file
 //! or a correction, corrections worth promoting to AGENTS.md, and
 //! entries no session has used. The model judges one group per call, in
 //! the op vocabulary plus `keep` and `promote`. Rust validates every op
@@ -39,6 +40,9 @@ pub enum Reason {
     Flagged,
     /// Corrections that repeat, or one confirmed often: rule material.
     Corrections,
+    /// Entries about the same subject (#169): a file or a code term
+    /// they share.
+    SameSubject,
     /// Entries that share most of their terms.
     Alike,
     /// Entries that cite the same file.
@@ -57,6 +61,10 @@ impl Reason {
             Reason::Corrections => {
                 "These are the user's corrections, repeated or confirmed. Decide whether one \
                  is a standing rule that belongs in AGENTS.md, and whether any repeat another."
+            }
+            Reason::SameSubject => {
+                "These entries are about the same subject: they cite the same file or name the \
+                 same code term. Some may state the same fact, or contradict each other."
             }
             Reason::Alike => {
                 "These entries share most of their words. Some may state the same fact, or \
@@ -77,6 +85,7 @@ impl Reason {
         match self {
             Reason::Flagged => "flagged",
             Reason::Corrections => "corrections",
+            Reason::SameSubject => "same subject",
             Reason::Alike => "alike",
             Reason::SharedFile => "shared file",
             Reason::Unused => "unused",
@@ -173,6 +182,40 @@ fn all_groups(store: &MemoryStore) -> Vec<Group> {
             entries: members,
             files,
         });
+    }
+
+    // Entries about one subject (#169): a cited file or a code term
+    // they share. Claimed before alike and shared-file, which stand in
+    // for the same thing more weakly, so an entry that names a symbol
+    // is judged with what else is about it.
+    let mut by_subject: BTreeMap<String, Vec<MemoryEntry>> = BTreeMap::new();
+    for entry in &current {
+        if seen.contains(&entry.id) {
+            continue;
+        }
+        for subject in crate::memory::subjects_of(entry) {
+            by_subject
+                .entry(subject)
+                .or_default()
+                .push((*entry).clone());
+        }
+    }
+    for (_, members) in by_subject {
+        let fresh: Vec<MemoryEntry> = members
+            .into_iter()
+            .filter(|entry| !seen.contains(&entry.id))
+            .collect();
+        if fresh.len() < 2 {
+            continue;
+        }
+        for chunk in fresh.chunks(MAX_GROUP).filter(|chunk| chunk.len() >= 2) {
+            seen.extend(chunk.iter().map(|entry| entry.id.clone()));
+            groups.push(Group {
+                reason: Reason::SameSubject,
+                entries: chunk.to_vec(),
+                files: Vec::new(),
+            });
+        }
     }
 
     // Entries alike, joined transitively, inside one tier.
@@ -362,7 +405,7 @@ impl Outlook {
                 )
             } else {
                 "nothing to judge: no entry is flagged, alike another, sharing a file, \
-                 a confirmed correction, or passed over"
+                 about the same subject, a confirmed correction, or passed over"
                     .to_string()
             };
         }
@@ -388,13 +431,14 @@ impl Outlook {
 }
 
 /// The dream's slots, taken in turns by kind (flagged first in each
-/// round), so a store with many changed files still gets its alike and
-/// unused entries judged. On the daily driver's store (2026-12-04)
+/// round), so a store with many changed files still gets its same
+/// subject, alike and unused entries judged. On the daily driver's store (2026-12-04)
 /// flagged entries alone took all eight slots.
 fn share_slots(groups: Vec<Group>) -> Vec<Group> {
-    const ORDER: [Reason; 5] = [
+    const ORDER: [Reason; 6] = [
         Reason::Flagged,
         Reason::Corrections,
+        Reason::SameSubject,
         Reason::Alike,
         Reason::SharedFile,
         Reason::Unused,
@@ -435,7 +479,10 @@ fn share_slots(groups: Vec<Group>) -> Vec<Group> {
 /// corrected or unused entry comes first), or fewer than two remain to
 /// compare (alike, shared file).
 fn without_taken(mut group: Group, taken: &std::collections::HashSet<String>) -> Option<Group> {
-    let compared = matches!(group.reason, Reason::Alike | Reason::SharedFile);
+    let compared = matches!(
+        group.reason,
+        Reason::Alike | Reason::SharedFile | Reason::SameSubject
+    );
     if !compared
         && group
             .entries
@@ -543,7 +590,7 @@ pub fn prompt(group: &Group) -> String {
          longer matches the file\n\
          - {{\"op\":\"archive\",\"id\":\"pN\"}}: no longer holds, nothing replaces it\n\
          - {{\"op\":\"link\",\"from\":\"pA\",\"to\":\"pB\",\"relation\":\"builds_on\"}}: \
-         relation is one of relates_to, solves, causes, builds_on, replaces\n\
+         relation is one of relates_to, solves, causes, builds_on, replaces, contradicts\n\
          - {{\"op\":\"keep\",\"id\":\"pN\"}}: a flagged entry still holds as written\n\
          - {{\"op\":\"promote\",\"id\":\"pN\",\"rule\":\"...\"}}: a correction that should be \
          a standing AGENTS.md rule, written as one imperative line\n\
@@ -967,6 +1014,25 @@ mod tests {
         assert!(candidates(&store).is_empty());
     }
 
+    /// #169: a shared subject, a file or a code term, is its own reason.
+    #[test]
+    fn a_shared_subject_groups_entries_that_name_it() {
+        let (_tmp, store) = store(ALIKE, DECISIONS);
+        let groups = candidates(&store);
+        let subject: Vec<&Group> = groups
+            .iter()
+            .filter(|group| group.reason == Reason::SameSubject)
+            .collect();
+        assert_eq!(subject.len(), 1, "{groups:?}");
+        let mut ids: Vec<&str> = subject[0]
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["p3", "p4"], "the pool entries share POOL_SIZE");
+    }
+
     /// #158: a correction used in two sessions is rule material with
     /// no votes; one session is not enough.
     #[test]
@@ -1009,7 +1075,7 @@ mod tests {
         assert!(
             outlook
                 .line()
-                .starts_with("the next dream judges 2 groups (1 alike, 1 shared file)"),
+                .starts_with("the next dream judges 2 groups (1 same subject, 1 alike)"),
             "{}",
             outlook.line()
         );
@@ -1144,21 +1210,24 @@ mod tests {
             .filter(|group| group.reason != Reason::Unused)
             .collect();
         assert_eq!(groups.len(), 2, "{groups:?}");
+        // Slot order puts the same-subject group first (#169), so the
+        // pool pair is judged first and the alike pair second.
+        assert_eq!(groups[0].reason, Reason::SameSubject);
         let provider = Scripted::new(&[
-            r#"[{"op":"merge","keep":"p1","drop":"p2","text":"start the postgres container before integration tests","reason":"same fact"},
-                {"op":"archive","id":"p9","reason":"not in the group"}]"#,
-            r#"```json
-            [{"op":"supersede","id":"p3","by":"p4","reason":"p4 is newer"},
-             {"op":"merge","keep":"p3","drop":"p4","text":"x","reason":"different files"},
-             {"op":"update","id":"p4","text":"TEXT","reason":"too long"}]
-            ```"#
+            r#"[{"op":"supersede","id":"p3","by":"p4","reason":"p4 is newer"},
+                {"op":"merge","keep":"p3","drop":"p4","text":"x","reason":"different files"},
+                {"op":"update","id":"p4","text":"TEXT","reason":"too long"}]"#
                 .replace("TEXT", &"y".repeat(600))
                 .as_str(),
+            r#"```json
+            [{"op":"merge","keep":"p1","drop":"p2","text":"start the postgres container before integration tests","reason":"same fact"},
+             {"op":"archive","id":"p9","reason":"not in the group"}]
+            ```"#,
         ]);
         let entries = store.scan();
         let dream = crate::testing::block_on(dream(provider.clone(), groups, &entries));
         let kinds: Vec<String> = dream.judgement.ops.iter().map(describe_op).collect();
-        assert_eq!(kinds, vec!["merge p2 into p1", "supersede p3 by p4"]);
+        assert_eq!(kinds, vec!["supersede p3 by p4", "merge p2 into p1"]);
         assert_eq!(
             dream.judgement.dropped.len(),
             3,
@@ -1189,7 +1258,7 @@ mod tests {
         assert_eq!(dream.keys.len(), 2);
         let prompts = provider.prompts.lock().unwrap();
         assert!(
-            prompts[0].contains("[p1]") && !prompts[0].contains("[p4]"),
+            prompts[0].contains("[p3]") && !prompts[0].contains("[p1]"),
             "one group per call"
         );
     }

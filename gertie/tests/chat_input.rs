@@ -7650,7 +7650,7 @@ fn the_gate_kills_the_hand_tests_garbage() {
 }
 
 /// Recall on touch (#36): a model that never searches memory still
-/// gets the entries citing the file it reads, in that read's result,
+/// gets the entries about the file it reads, in that read's result,
 /// and the column counts them as consulted, so GROUNDED IN and the
 /// riding card fire with any model.
 #[test]
@@ -7731,8 +7731,7 @@ fn reading_a_cited_file_recalls_its_memory_without_a_search() {
         .find(|row| row.tool_name.as_deref() == Some("read_file"))
         .expect("the read row");
     assert!(
-        read.content
-            .contains("[memory: entries citing teardown.rs]"),
+        read.content.contains("[memory: entries about teardown.rs]"),
         "the recall rides the read's result: {}",
         read.content
     );
