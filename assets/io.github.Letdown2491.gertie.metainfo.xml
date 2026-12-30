@@ -25,6 +25,15 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
+    <release version="2.8.0" date="2026-12-30">
+      <description>
+        <p>Teach Gertie a procedure. Type /learn and it writes up what the chat worked out as a skill; give it a file or a page and it learns from that instead. It shows the whole diff, and saves nothing until you say so.</p>
+        <p>The proposal waits in the chat as a card: the reason, where the skill would go, and every line of the diff. It is read from the record, so it can still be answered after a restart; if a file changed while it waited, the save is refused rather than overwrite your edit.</p>
+        <p>Settings, Skills lists every change to a skill, with its reason, where it came from and how it ended, and a way to roll a saved one back. A rollback restores the files byte for byte, and never overwrites a hand edit.</p>
+        <p>Memory now knows when entries are about the same thing: reading a file reaches the entries that name a term it defines, and the weekly tidy groups by subject.</p>
+        <p>Fixed a write that failed partway and left the file already changed, and the doctor now counts what became of the facts it applied without review.</p>
+      </description>
+    </release>
     <release version="2.7.0" date="2026-12-27">
       <description>
         <p>A plan you can change: for bigger jobs the agent writes its steps down first. Edit, reorder or cross them out, before it starts or while it runs.</p>
