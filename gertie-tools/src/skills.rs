@@ -317,6 +317,12 @@ pub fn learn_message(source: &LearnSource) -> String {
 
 /// A message without the instructions [`learn_message`] added.
 pub fn without_learn_prompt(message: &str) -> std::borrow::Cow<'_, str> {
+    // Both branches below need the opening token, so a message without it is
+    // returned untouched. That is a cheap substring test; the full block is
+    // over a kilobyte, and this runs for every row on every drawn frame.
+    if !message.contains(LEARN_OPEN) {
+        return message.into();
+    }
     let block = format!("{LEARN_OPEN}{LEARN_PROMPT}{LEARN_CLOSE}");
     if message.contains(&block) {
         return message.replace(&block, "").into();
