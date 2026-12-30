@@ -96,6 +96,9 @@ pub struct Bootstrap {
     /// label and the doctor, never fatal.
     pub overlay_error: Option<String>,
     pub snapshots: Option<Arc<gertie_core::SnapshotStore>>,
+    /// Proposed skills and what became of them (#123). None in an ephemeral
+    /// run, which keeps no record to review.
+    pub skill_changes: Option<Arc<gertie_core::SkillChangeStore>>,
     pub system_prompt: Option<String>,
     /// The memory index snapshotted at boot for the load-time root.
     pub memory_index: Option<String>,
@@ -287,7 +290,7 @@ impl Bootstrap {
         self.live_config().resolve_origins(self.overlay.as_ref())
     }
 
-    fn skills_user_dir(&self) -> PathBuf {
+    pub(crate) fn skills_user_dir(&self) -> PathBuf {
         self.config_path
             .as_ref()
             .and_then(|path| path.parent().map(|parent| parent.join("skills")))
@@ -665,6 +668,25 @@ impl Bootstrap {
                 }
             });
         }
+        let skill_changes = crate::config::Config::data_dir()
+            .filter(|_| !ephemeral)
+            .and_then(|data_dir| {
+                let dir = data_dir.join("skill-changes");
+                match gertie_core::SkillChangeStore::open(&dir, store.clone()) {
+                    Ok(changes) => Some(Arc::new(changes)),
+                    Err(error) => {
+                        eprintln!("warning: skill proposals disabled: {error}");
+                        None
+                    }
+                }
+            });
+        if let Some(changes) = skill_changes.clone() {
+            std::thread::spawn(move || {
+                if let Err(error) = changes.retain_rejected(REJECTED_SKILL_DAYS) {
+                    eprintln!("warning: skill proposal sweep failed: {error}");
+                }
+            });
+        }
         // Sandbox: opt-in Landlock isolation for bash children,
         // yours, else the repo overlay's, else off.
         let sandbox = config.sandbox_for(&workspace_root, overlay.as_ref());
@@ -966,6 +988,17 @@ impl Bootstrap {
             }
         }
 
+        // After the workers' registries are cut: a worker has no chat to
+        // show the card in.
+        insert_propose_skill(
+            &mut tools,
+            skill_changes.as_ref(),
+            &workspace_root,
+            &skills_user,
+            &session_scope,
+            agent_endpoint.as_ref(),
+        );
+
         // The settings panel's snapshot of the effective config.
         let mut settings = crate::settings::SettingsSummary::from_config(&config);
         settings.skills = skills.len();
@@ -1017,6 +1050,7 @@ impl Bootstrap {
             overlay,
             overlay_error,
             snapshots,
+            skill_changes,
             system_prompt,
             instructions,
             memory_index,
@@ -1156,6 +1190,15 @@ impl Bootstrap {
             }
         }
 
+        insert_propose_skill(
+            &mut tools,
+            self.skill_changes.as_ref(),
+            &root,
+            &skills_user,
+            &scopes.session,
+            self.agent_endpoint().as_ref(),
+        );
+
         // Instructions: the global tier once, the project tier per
         // root. Each sanitized at the entrance (agent.rs's
         // sanitize_untrusted), 2048 characters per file.
@@ -1179,6 +1222,35 @@ impl Bootstrap {
             warnings,
         })
     }
+}
+
+/// How long a skill proposal the user let go keeps its text.
+const REJECTED_SKILL_DAYS: i64 = 30;
+
+/// The tool behind `/learn` (#119), where there is a store to propose to.
+fn insert_propose_skill(
+    tools: &mut gertie_core::ToolRegistry,
+    changes: Option<&Arc<gertie_core::SkillChangeStore>>,
+    root: &Path,
+    skills_user: &Path,
+    session: &gertie_core::SessionScope,
+    endpoint: Option<&gertie_providers::Endpoint>,
+) {
+    let Some(changes) = changes else {
+        return;
+    };
+    Arc::get_mut(tools)
+        .expect("registry not yet shared")
+        .insert(
+            gertie_tools::skills::PROPOSE_SKILL.into(),
+            Arc::new(gertie_tools::skills::ProposeSkill::new(
+                changes.clone(),
+                root,
+                skills_user,
+                session.clone(),
+                endpoint.map_or_else(String::new, |endpoint| endpoint.name.clone()),
+            )),
+        );
 }
 
 /// Connects every configured MCP server in parallel: the wait is the

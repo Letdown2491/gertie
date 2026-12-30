@@ -60,8 +60,9 @@ pub use request::{
 };
 use rusqlite::Connection;
 pub use skill_changes::{
-    Change, ChangeFile, ChangeId, ChangeRequest, Outcome, RetentionReport, Scope, SkillChangeError,
-    SkillChangeStore, SkillRoot, SourceKind,
+    Change, ChangeFile, ChangeId, ChangeRequest, HOME_PLACEHOLDER, Outcome, ProposedFile,
+    RetentionReport, SECRET_PLACEHOLDER, Scope, SkillChangeError, SkillChangeStore, SkillRoot,
+    SourceKind, TMP_PLACEHOLDER, WORKSPACE_PLACEHOLDER, sanitize_skill_files, sanitize_text,
 };
 pub use snapshot::{
     AfterState, Checkpoint, CheckpointId, PruneReport, SnapshotStore, TurnBounds, TurnFileChange,
@@ -1229,6 +1230,16 @@ impl SessionStore {
         )?;
         transaction.execute(
             "DELETE FROM memory_recalls WHERE session_id = ?1",
+            [session_id.0 as i64],
+        )?;
+        // Ids are used again: a skill learned here keeps this chat's title and
+        // must not cite the next one.
+        transaction.execute(
+            "UPDATE skill_changes
+             SET source_ref = NULL,
+                 source_title = COALESCE(
+                     (SELECT NULLIF(title, '') FROM sessions WHERE id = ?1), source_title)
+             WHERE source_kind = 'session' AND source_ref = CAST(?1 AS TEXT)",
             [session_id.0 as i64],
         )?;
         transaction.execute("DELETE FROM sessions WHERE id = ?1", [session_id.0 as i64])?;

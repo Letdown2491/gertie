@@ -42,8 +42,18 @@ fn split_lines(text: &str) -> Vec<&str> {
     trimmed.lines().collect()
 }
 
-/// The diff of `before` → `after`.
+/// The diff of `before` → `after`, cut to what a panel keeps.
 pub fn lines(before: &str, after: &str) -> Patch {
+    lines_within(before, after, MAX_LINES)
+}
+
+/// The same with every line kept, for a change approved on what it shows
+/// (#119).
+pub fn whole(before: &str, after: &str) -> Patch {
+    lines_within(before, after, usize::MAX)
+}
+
+fn lines_within(before: &str, after: &str, most: usize) -> Patch {
     let before = split_lines(before);
     let after = split_lines(after);
 
@@ -100,7 +110,7 @@ pub fn lines(before: &str, after: &str) -> Patch {
     let mut display: Vec<Line> = (0..start)
         .map(|index| Line::Same(before[index].to_string()))
         .collect();
-    let room = MAX_LINES.saturating_sub(display.len());
+    let room = most.saturating_sub(display.len());
     let kept = room.min(ops.len());
     display.extend(ops[..kept].iter().cloned());
     patch.omitted = ops.len() - kept;
@@ -225,6 +235,14 @@ mod tests {
                 Line::Remove(_) => "-",
             })
             .collect()
+    }
+
+    #[test]
+    fn a_whole_diff_drops_no_line() {
+        let long = "line\n".repeat(MAX_LINES + 50);
+        assert_eq!(lines("", &long).omitted, 50);
+        let patch = whole("", &long);
+        assert_eq!((patch.omitted, patch.lines.len()), (0, MAX_LINES + 50));
     }
 
     #[test]

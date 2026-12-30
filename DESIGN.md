@@ -637,6 +637,12 @@ session-end extraction may draft an abstract, placeholder-generalized workflow, 
 SKILL.md candidate, into the review inbox. The skills runtime is the destination; memory
 only nominates.
 
+**Asking for a skill outright (`/learn`, #119).** The session-end path depends on extraction noticing something worth keeping. `/learn` is the user saying so: on its own it learns from the chat, and with a file or a URL from that. Both paths end the same way, with a candidate a person reads before anything is saved. Neither installs a skill by itself. `/learn` is an ordinary message carrying the instructions for a good skill (the transcript shows only the command), so it queues, steers and resumes like any other. The model answers by calling `propose_skill`, which writes no skill file. It takes out invisible characters, turns this machine's paths into placeholders, redacts what looks like a secret, refuses a skill the loader would refuse, and records the proposal with its source in the skill change store (`SkillChangeStore::begin` in `gertie-core/src/skill_changes.rs`). A skill that exists is refined where it is, in the project or the user's own directory; a new one goes to the project unless the user asks otherwise. Workers don't get the tool, since they have no chat to show a card in.
+
+The call's row in the transcript is the review card: the reason, the source, where the skill would go and the whole diff, never cut. It is drawn from the store, so a proposal still waiting can be answered after a restart. Save writes the stored bytes (`SkillChangeStore::apply`) and rebuilds the open chats' skills, so the next message can load the new one. Let it go writes nothing, and the proposal's text is dropped after 30 days. If a file changed while its proposal waited, the diff no longer tells the truth, so saving is refused and the edit stays. A save lands whole or not at all: when a write fails, the files already written are put back, and the card offers another try or letting it go. Nothing is written through a symlink inside a skill, or inside the project's `.gertie/skills`.
+
+**A skill's history (#181)** is the Skills page in Settings: this project's skills and the user's own, each with its changes newest first, saying what the change was for, which chat, file or page it came from (a chat by its title as it is now), and how it ended. A saved change can be rolled back, after a confirmation: the files go back byte for byte, and a skill the change created is removed. When a later change was saved over it (the same file, or an addition to a skill it created), that one has to go first. A file edited by hand since is never overwritten: the rollback is refused and says so. A rollback that fails partway puts back what it had changed, so it can be tried again. A proposal still waiting can be let go here, since its chat may be gone; saying yes stays in the chat, where the diff is.
+
 **Defaults** (amended 2026-10-31): extraction on, dreaming on a 7-day cadence, the review
 inbox the only gate. The original default-off stance borrowed anti-evidence from
 unbounded-injection architectures gertie did not build; an empty store renders zero index
@@ -846,7 +852,7 @@ applies: a running turn keeps the root it started with, and the swap lands betwe
 turns (the transcript notes the move; the durable record is the ledger's, below). A
 worktree tab's word stays plain text, its root is the checkout it was opened for.
 Slash builtins cover the panel actions (/compact,
-/export, /new, /settings, /agents) beside file templates. Two templates ship,
+/export, /new, /settings, /agents) and /learn, beside file templates. Two templates ship,
 write-if-absent like the skills (a user edit is theirs, a project file shadows by
 name): `/explain`, and `/commit`, read the repo's recent subjects for its
 conventions, read the working diff, hand back a message plus the exact command;

@@ -660,7 +660,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ChatView> {
-        let panel = cx.new(|_| self.boot.settings_panel());
+        let panel = cx.new(|_| {
+            let mut panel = self.boot.settings_panel();
+            panel.set_skill_record(self.boot.skill_changes.clone().map(|changes| {
+                crate::settings_edit::SkillRecord {
+                    changes,
+                    user_skills: self.boot.skills_user_dir(),
+                }
+            }));
+            panel
+        });
         let guard = live_elsewhere(cx);
         let switch = switch_to_root(&self.boot);
         let router = Self::session_router(cx);
@@ -707,7 +716,11 @@ impl WorkspaceView {
             )
         });
         let retry = self.boot.live_config().retry_endpoint();
-        view.update(cx, |view, _| view.set_retry_endpoint(retry));
+        let skill_changes = self.boot.skill_changes.clone();
+        view.update(cx, |view, _| {
+            view.set_retry_endpoint(retry);
+            view.set_skill_changes(skill_changes);
+        });
         // Wiring needs &mut self, the caller does it (push_view).
         view
     }

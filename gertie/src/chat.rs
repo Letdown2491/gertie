@@ -17,6 +17,7 @@ mod retry;
 pub mod sent_view;
 pub mod shape;
 pub mod sidebar;
+mod skill_card;
 pub mod slate_view;
 pub mod status;
 pub mod transcript;
@@ -529,6 +530,10 @@ pub struct ChatView {
     endpoint_label: String,
     /// The other model a reply can be asked of again, when there is one.
     retry_endpoint: Option<gertie_providers::Endpoint>,
+    /// Proposed skills (#119), and the cards read from it. None for one
+    /// that is no longer on record.
+    skill_changes: Option<Arc<gertie_core::SkillChangeStore>>,
+    skill_cards: std::collections::HashMap<gertie_core::ChangeId, Option<skill_card::SkillCard>>,
     /// The latest request, when it was asked again of that model.
     retry: Option<retry::Retry>,
     /// Per-turn request framing (identity, policy, skill index). Not
@@ -1608,6 +1613,8 @@ impl ChatView {
             recall: None,
             pending_rewind: None,
             retry_endpoint: None,
+            skill_changes: None,
+            skill_cards: Default::default(),
             retry: None,
             live_elsewhere,
             switch,
@@ -2841,6 +2848,8 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.tools = switched.tools;
+        // A rollback in Settings comes through here: its card says so.
+        self.skill_cards.clear();
         self.system_prompt = switched.system_prompt;
         self.instructions = switched.instructions;
         self.templates = switched.templates;
@@ -3213,6 +3222,7 @@ impl ChatView {
             }
             crate::palette::PaletteCommand::Compact => self.compact_now(cx),
             crate::palette::PaletteCommand::Export => self.export_now(cx),
+            crate::palette::PaletteCommand::Learn => self.start_learn(window, cx),
             crate::palette::PaletteCommand::Settings => self.open_settings(window, cx),
             crate::palette::PaletteCommand::FullAccess => self.full_access_confirm(cx),
             crate::palette::PaletteCommand::Memory => self.toggle_memory(cx),
@@ -5617,7 +5627,7 @@ impl ChatView {
             return false;
         };
         let (builtin, text) = match first {
-            SlashMatch::Builtin(name, _) => (true, format!("/{name}")),
+            SlashMatch::Builtin(name, _) => (true, builtin_words(name, &value)),
             SlashMatch::Template(index) => {
                 let args = gertie_tools::templates::parse_invocation(&value)
                     .map(|(_, args)| args)
@@ -5733,6 +5743,15 @@ impl ChatView {
                     self.new_session(window, cx);
                     return;
                 }
+                // The one builtin that is a message: the model does the
+                // learning, and it queues and steers like any other.
+                "learn" => match self.learn_text(&args) {
+                    Ok(message) => message,
+                    Err(why) => {
+                        self.push_notice(why, cx);
+                        return;
+                    }
+                },
                 "settings" => {
                     self.input
                         .update(cx, |input, cx| input.set_value("", window, cx));
@@ -6084,6 +6103,7 @@ impl ChatView {
         let _ = self.store.remove_followup(id);
         self.sync_queue();
         let text = self.restore_marker_chips(&stored, cx);
+        let text = gertie_tools::skills::without_learn_prompt(&text).into_owned();
         let existing = self.input.read(cx).value().to_string();
         let value = if existing.trim().is_empty() {
             text
@@ -8469,7 +8489,7 @@ impl Render for ChatView {
                                                                     format!("/{name}"),
                                                                     description.to_string(),
                                                                     true,
-                                                                    format!("/{name}"),
+                                                                    builtin_words(name, &value),
                                                                 ),
                                                                 SlashMatch::Template(index) => {
                                                                     let template =
@@ -8755,6 +8775,7 @@ const NOTHING_SELECTED: &str =
     "nothing selected: drag across the words to select them, or use a turn's Copy button";
 
 fn display_text(text: &str) -> String {
+    let text = &gertie_tools::skills::without_learn_prompt(text);
     let (clean, images) = gertie_core::extract_image_markers(&gertie_core::strip_invisible(text));
     if images.is_empty() {
         clean
@@ -8871,6 +8892,15 @@ struct ToolFace {
     diff: Option<crate::diff::Patch>,
 }
 
+/// What accepting a builtin's row runs: the command alone, or as typed for
+/// the one that takes an argument.
+fn builtin_words(name: &str, value: &str) -> String {
+    match gertie_tools::templates::parse_invocation(value.trim()) {
+        Some((typed, args)) if name == "learn" && typed == name => format!("/{name} {args}"),
+        _ => format!("/{name}"),
+    }
+}
+
 /// What the current composer text would complete to, for the popup and
 /// for Enter routing. Builtins first, they always win over same-named
 /// files, then templates, filtered by prefix on the typed name. Empty
@@ -8896,6 +8926,12 @@ fn slash_matches(input: &str, templates: &[gertie_tools::templates::Template]) -
         matches.push(SlashMatch::Builtin(
             "export",
             "Write this conversation out as JSONL",
+        ));
+    }
+    if "learn".starts_with(name.as_str()) {
+        matches.push(SlashMatch::Builtin(
+            "learn",
+            "Keep what this chat worked out as a skill, or learn from a file or URL",
         ));
     }
     if "new".starts_with(name.as_str()) {

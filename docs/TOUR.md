@@ -149,6 +149,8 @@ repo. A skill is a name, a description of when to use it, and instructions. The
 `writing` skill shapes kept prose; `council` runs multi-model review. Write your own
 for your team's conventions.
 
+When a chat has worked something out that you'll want again, type `/learn`. Gertie writes the steps up as a skill and shows you the whole diff; nothing is saved until you say so. `/learn docs/RELEASING.md` or `/learn https://...` learns from a file or a page instead. To improve a skill you already have, ask for the change in your own words, and it comes back as a diff the same way. New skills go to the project's `.gertie/skills/` unless you ask for one in every project. Settings, Skills lists every change with its reason and where it came from, and can roll a saved one back.
+
 The writing skill matches a voice sample: a `voice.md` beside your config, seeded on
 first run and yours to edit, or `.gertie/voice.md` to give one project its own. It
 sets the sentence length, word choice and punctuation the agent uses for anything you
@@ -188,8 +190,8 @@ The rail on the window's left edge puts live chats first: one square per chat th
 ## Settings
 
 Settings opens as a modal over the whole window, from the gear on the rail, `/settings`
-in the composer, or the palette (`ctrl-k`, `>settings`): six sections in a left nav
-(Chat, Endpoints, Memory, Tools & agents, Design, Nostr), and every open lands on Chat. Every change
+in the composer, or the palette (`ctrl-k`, `>settings`): seven sections in a left nav
+(Chat, Endpoints, Memory, Tools & agents, Skills, Design, Nostr), and every open lands on Chat. Every change
 saves the moment you make it, into your `config.toml` with its comments kept; MCP servers'
 `args` and `env` pass through untouched. Every change applies right away, to a turn that is
 already running too, and no restart is needed. Escape closes it, so does the ✕ in its corner.

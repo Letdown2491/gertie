@@ -174,6 +174,13 @@ pub fn action_label(name: &str, arguments: &str, running: bool) -> String {
                     format!("Loaded the `{skill}` skill"),
                 )
             }
+            gertie_tools::skills::PROPOSE_SKILL => {
+                let skill = field("name");
+                tense(
+                    format!("Proposing the `{skill}` skill"),
+                    format!("Proposed the `{skill}` skill"),
+                )
+            }
             "ask_user" => {
                 // The question is prose, the model's words sanitized at
                 // the loop's parse, so quotes not backticks.

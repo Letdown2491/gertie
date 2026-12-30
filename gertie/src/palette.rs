@@ -33,6 +33,8 @@ pub enum PaletteCommand {
     FullAccess,
     /// The memory panel: read and vote on what gertie recalls.
     Memory,
+    /// Put `/learn` in the composer (#119).
+    Learn,
 }
 
 /// Every command: (search name, what it does, the action). The match
@@ -58,6 +60,11 @@ pub const COMMANDS: &[(&str, &str, PaletteCommand)] = &[
         "memory",
         "everything gertie remembers here, to mark, edit or forget",
         PaletteCommand::Memory,
+    ),
+    (
+        "learn",
+        "keep what this chat worked out, a file or a URL as a skill",
+        PaletteCommand::Learn,
     ),
     (
         "settings",

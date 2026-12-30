@@ -6896,7 +6896,7 @@ fn the_palette_gt_filter_runs_a_command() {
                 .read(cx)
                 .palette_command_names_for_test())
             .len(),
-        6,
+        7,
         "a bare > lists every command"
     );
 
@@ -11013,4 +11013,317 @@ fn pictures_of_the_plan() {
     fixture.shoot("plan-ran");
     fixture.act(|window, cx| window.click("work-tab-work", cx));
     fixture.shoot("plan-work-tab");
+}
+
+/// A chat that was told to learn from a file, up to the proposed skill's
+/// card (#119).
+struct Learned {
+    fixture: Fixture,
+    changes: Arc<gertie_core::SkillChangeStore>,
+    workspace: std::path::PathBuf,
+    card: usize,
+}
+
+impl Learned {
+    fn skill(&self) -> std::path::PathBuf {
+        self.workspace.join(".gertie/skills/release/SKILL.md")
+    }
+
+    fn give_store(fixture: &mut Fixture, changes: &Arc<gertie_core::SkillChangeStore>) {
+        fixture.cx.update(|cx| {
+            let view = fixture.view.upgrade().expect("view alive");
+            view.update(cx, |chat, cx| {
+                chat.set_skill_changes(Some(changes.clone()));
+                chat.settings_panel_for_test().update(cx, |panel, _| {
+                    panel.set_skill_record(Some(gertie::settings_edit::SkillRecord {
+                        changes: changes.clone(),
+                        user_skills: "no-user-skills".into(),
+                    }))
+                });
+                cx.notify();
+            });
+        });
+        pump(fixture, 3);
+    }
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("workspace");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("guide.md"), "test, then tag").expect("guide");
+        let store = Arc::new(memory_store());
+        let changes = Arc::new(
+            gertie_core::SkillChangeStore::open(&dir.path().join("changes"), store.clone())
+                .expect("skill changes"),
+        );
+        let tool = gertie_tools::skills::ProposeSkill::new(
+            changes.clone(),
+            &workspace,
+            &dir.path().join("skills"),
+            gertie_core::SessionScope::new(),
+            "test".into(),
+        );
+        let arguments = serde_json::json!({
+            "name": "release", "reason": "The guide's steps.", "source": "guide.md",
+            "files": [{"path": "SKILL.md", "content":
+                "---\nname: release\ndescription: Use when releasing.\n---\nTest, then tag.\n"}]
+        });
+        let (provider, scenarios) = replay_provider(&format!(
+            "[[steps]]\ntext = ''\n\n\
+             [[steps.tool_calls]]\nname = \"propose_skill\"\narguments = \'{}\'\n\n\
+             [[steps]]\ntext = 'Proposed it.'\n",
+            arguments.to_string().replace('\'', "\\u0027")
+        ));
+        let mut fixture = fixture_built(
+            store,
+            None,
+            Some(workspace.clone()),
+            None,
+            Some(provider),
+            None,
+            vec![Arc::new(tool)],
+            None,
+            None,
+        );
+        fixture.hold = vec![scenarios, dir];
+        Self::give_store(&mut fixture, &changes);
+        fixture.act(|window, cx| {
+            window.input("/learn guide.md", cx);
+            window.press("enter", cx);
+        });
+        pump_until_done(&mut fixture);
+        let card = Self::card_of(&mut fixture).expect("a proposed skill's card");
+        Self {
+            fixture,
+            changes,
+            workspace,
+            card,
+        }
+    }
+
+    fn card_of(fixture: &mut Fixture) -> Option<usize> {
+        (0..8).find(|index| shown(fixture, &[&format!("skill-{index}")])[0])
+    }
+
+    fn answers(&mut self) -> Vec<bool> {
+        let card = self.card;
+        shown(
+            &mut self.fixture,
+            &[
+                &format!("skill-{card}"),
+                &format!("save-skill-{card}"),
+                &format!("drop-skill-{card}"),
+            ],
+        )
+    }
+
+    fn click(&mut self, name: &str) {
+        let id = format!("{name}-{}", self.card);
+        self.fixture.act(|window, cx| window.click(id, cx));
+        pump(&mut self.fixture, 5);
+    }
+
+    fn outcome(&self) -> gertie_core::Outcome {
+        self.changes
+            .change(gertie_core::ChangeId(1))
+            .expect("record")
+            .expect("the change")
+            .outcome
+    }
+}
+
+#[test]
+fn a_learned_skill_is_saved_only_by_a_yes() {
+    let mut at = Learned::new();
+    let session = at.fixture.store.list_sessions().unwrap()[0].id;
+    let messages = at.fixture.store.load_messages(session).unwrap();
+    assert!(
+        messages[0].content.starts_with("/learn guide.md")
+            && messages[0].content.contains("propose_skill"),
+        "the command keeps its argument and carries the instructions: {}",
+        messages[0].content
+    );
+    assert_eq!(at.answers(), vec![true, true, true]);
+    assert!(!at.skill().exists(), "a proposal writes nothing");
+
+    at.click("save-skill");
+    assert_eq!(at.answers(), vec![true, false, false], "the card folds");
+    assert_eq!(at.outcome(), gertie_core::Outcome::Approved);
+    let (skills, warnings) = gertie_tools::skills::discover(
+        &at.workspace.join("none"),
+        &at.workspace.join(".gertie/skills"),
+    );
+    assert_eq!(
+        skills[0].name, "release",
+        "the loader finds it: {warnings:?}"
+    );
+}
+
+/// The card is read from the record, so it outlives the window; a no writes
+/// nothing.
+#[test]
+fn a_waiting_skill_is_still_answerable_after_a_restart_and_a_no_writes_nothing() {
+    let mut at = Learned::new();
+    let mut reopened = fixture_built(
+        at.fixture.store.clone(),
+        None,
+        Some(at.workspace.clone()),
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+    );
+    reopened.hold = std::mem::take(&mut at.fixture.hold);
+    Learned::give_store(&mut reopened, &at.changes);
+    at.card = Learned::card_of(&mut reopened).expect("the card is back");
+    at.fixture = reopened;
+    assert_eq!(at.answers(), vec![true, true, true]);
+    at.click("drop-skill");
+    assert_eq!(at.answers(), vec![true, false, false]);
+    assert_eq!(at.outcome(), gertie_core::Outcome::Rejected);
+    assert!(!at.skill().exists());
+}
+
+/// A file that appeared while the proposal waited isn't on the diff: yes
+/// leaves it alone, and the proposal can still be let go.
+#[test]
+fn a_stale_skill_proposal_never_overwrites_an_edit() {
+    let mut at = Learned::new();
+    std::fs::create_dir_all(at.skill().parent().unwrap()).unwrap();
+    std::fs::write(at.skill(), "mine").unwrap();
+    at.click("save-skill");
+    assert_eq!(std::fs::read_to_string(at.skill()).unwrap(), "mine");
+    assert_eq!(at.outcome(), gertie_core::Outcome::Proposed);
+    at.click("drop-skill");
+    assert_eq!(at.outcome(), gertie_core::Outcome::Rejected);
+}
+
+/// A yes that couldn't be saved is not a trap: the card offers both again.
+#[test]
+fn an_unsaved_yes_and_an_unreadable_proposal_can_be_let_go() {
+    for unreadable in [false, true] {
+        let mut at = Learned::new();
+        let id = gertie_core::ChangeId(1);
+        if unreadable {
+            let change = at.changes.change(id).unwrap().unwrap();
+            let blob = change.files[0].proposed_blob.clone().unwrap();
+            std::fs::write(at.changes.objects_dir().join(blob), "").unwrap();
+        } else {
+            at.changes
+                .settle(id, gertie_core::memory::Verdict::Approved)
+                .unwrap();
+        }
+        let changes = at.changes.clone();
+        Learned::give_store(&mut at.fixture, &changes);
+        assert_eq!(at.answers(), vec![true, !unreadable, true]);
+        at.click("drop-skill");
+        assert_eq!(at.answers(), vec![true, false, false]);
+        assert_eq!(at.outcome(), gertie_core::Outcome::Rejected);
+    }
+}
+
+/// Its chat may be gone, so a waiting proposal can be let go in Settings.
+#[test]
+fn a_waiting_skill_can_be_let_go_from_settings() {
+    let mut at = Learned::new();
+    at.fixture
+        .act(|window, cx| window.click("toggle-settings", cx));
+    at.fixture.act(|window, cx| window.click("nav-skills", cx));
+    assert_eq!(
+        shown(&mut at.fixture, &["let-go-1", "rollback-1"]),
+        vec![true, false]
+    );
+    at.fixture.act(|window, cx| window.click("let-go-1", cx));
+    pump(&mut at.fixture, 3);
+    assert_eq!(at.outcome(), gertie_core::Outcome::Rejected);
+    assert_eq!(
+        shown(&mut at.fixture, &["skill-change-1", "let-go-1"]),
+        vec![true, false]
+    );
+    assert!(!at.skill().exists());
+}
+
+#[test]
+fn learn_with_nothing_to_learn_from_sends_nothing() {
+    let mut fixture = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let changes =
+        Arc::new(gertie_core::SkillChangeStore::open(dir.path(), fixture.store.clone()).unwrap());
+    Learned::give_store(&mut fixture, &changes);
+    for words in ["/learn", "/learn no-such-file.md"] {
+        fixture.act(|window, cx| {
+            window.input(words, cx);
+            window.press("enter", cx);
+        });
+        assert!(fixture.store.list_sessions().unwrap().is_empty(), "{words}");
+        fixture.act(|window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+        });
+    }
+}
+
+#[test]
+#[ignore = "saves pictures: set GERTIE_SHOTS"]
+fn pictures_a_proposed_skill() {
+    let mut at = Learned::new();
+    at.fixture.shoot("skill-proposed");
+    at.fixture
+        .act(|window, cx| window.click("toggle-settings", cx));
+    at.fixture.act(|window, cx| window.click("nav-skills", cx));
+    at.fixture.shoot("skill-waiting");
+    at.fixture.act(|window, cx| window.press("escape", cx));
+    at.click("save-skill");
+    at.fixture.shoot("skill-saved");
+    at.fixture
+        .act(|window, cx| window.click("toggle-settings", cx));
+    at.fixture.act(|window, cx| window.click("nav-skills", cx));
+    at.fixture.act(|window, cx| window.click("rollback-1", cx));
+    at.fixture.shoot("skill-history");
+}
+
+/// Settings' Skills page (#181): a saved change is rolled back after a
+/// second yes, and one edited by hand since is refused.
+#[test]
+fn a_saved_skill_rolls_back_from_settings_unless_it_was_edited() {
+    let mut at = Learned::new();
+    at.click("save-skill");
+    at.fixture
+        .act(|window, cx| window.click("toggle-settings", cx));
+    at.fixture.act(|window, cx| window.click("nav-skills", cx));
+    let press = |at: &mut Learned, id: &'static str| {
+        at.fixture.act(|window, cx| window.click(id, cx));
+        pump(&mut at.fixture, 3);
+    };
+    assert_eq!(
+        shown(
+            &mut at.fixture,
+            &["skill-history-release", "rollback-1", "rollback-yes-1"]
+        ),
+        vec![true, true, false]
+    );
+    press(&mut at, "rollback-1");
+    press(&mut at, "rollback-no-1");
+    assert!(at.skill().exists(), "a click alone does nothing");
+
+    let saved = std::fs::read(at.skill()).unwrap();
+    std::fs::write(at.skill(), "mine").unwrap();
+    press(&mut at, "rollback-1");
+    press(&mut at, "rollback-yes-1");
+    assert_eq!(std::fs::read_to_string(at.skill()).unwrap(), "mine");
+
+    std::fs::write(at.skill(), saved).unwrap();
+    press(&mut at, "rollback-1");
+    press(&mut at, "rollback-yes-1");
+    assert!(
+        !at.skill().parent().unwrap().exists(),
+        "the skill it created goes, directory and all"
+    );
+    assert_eq!(
+        shown(&mut at.fixture, &["skill-change-1", "rollback-1"]),
+        vec![true, false],
+        "the row stays, its button goes"
+    );
 }

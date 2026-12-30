@@ -11,6 +11,7 @@
 //! servers reconnect in the background when they changed.
 
 mod nostr;
+mod skills;
 use crate::chat::grouped;
 use crate::config::{
     AgentConfig, Config, ConfigEdits, EndpointConfig, Invocation, McpServerConfig,
@@ -32,6 +33,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Window, div,
     px,
 };
+pub use skills::SkillRecord;
 
 /// Emitted after a successful save, the workspace reloads the
 /// bootstrap and pushes the new provider into every open tab.
@@ -357,6 +359,8 @@ pub struct SettingsPanelView {
     nostr_bunker_input: Option<Entity<InputState>>,
     nostr_error: Option<String>,
     nostr_watching: bool,
+    /// The Skills page (#181).
+    skills: skills::SkillsPage,
     form: Option<EndpointForm>,
     /// The endpoint form shows its seldom-used fields too.
     form_more: bool,
@@ -404,6 +408,7 @@ pub enum SettingsSection {
     Endpoints,
     Memory,
     Tools,
+    Skills,
     Design,
     Nostr,
 }
@@ -416,6 +421,7 @@ impl SettingsSection {
             SettingsSection::Endpoints => "endpoints",
             SettingsSection::Memory => "memory",
             SettingsSection::Tools => "tools",
+            SettingsSection::Skills => "skills",
             SettingsSection::Design => "design",
             SettingsSection::Nostr => "nostr",
         }
@@ -428,6 +434,7 @@ impl SettingsSection {
             SettingsSection::Endpoints => "Endpoints",
             SettingsSection::Memory => "Memory & search",
             SettingsSection::Tools => "Tools & agents",
+            SettingsSection::Skills => "Skills",
             SettingsSection::Design => "Design",
             SettingsSection::Nostr => "Nostr",
         }
@@ -441,6 +448,7 @@ impl SettingsSection {
             SettingsSection::Endpoints => Some("models and keys"),
             SettingsSection::Memory => Some("remember, web search"),
             SettingsSection::Tools => Some("sandbox, budgets, MCP"),
+            SettingsSection::Skills => Some("what changed, undo"),
             SettingsSection::Design => Some("critique, mockups"),
             SettingsSection::Nostr => None,
         }
@@ -471,6 +479,7 @@ impl SettingsPanelView {
             nostr_bunker_input: None,
             nostr_error: None,
             nostr_watching: false,
+            skills: Default::default(),
             search_base_url_input: None,
             search_key_env_draft: String::new(),
             search_key_env_input: None,
@@ -604,6 +613,7 @@ impl SettingsPanelView {
         self.project = Some((root, design));
         if moved {
             self.load_worktree();
+            self.load_skills();
         }
         cx.notify();
     }
@@ -1772,7 +1782,7 @@ fn agent_row(
 }
 
 /// One settings group: a titled card, the panel's unit of reading.
-fn settings_card(title: &'static str, cx: &App) -> gpui_kit::Div {
+fn settings_card(title: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
     let pal = crate::ink::palette(cx);
     v_flex()
         .w_full()
@@ -1788,7 +1798,7 @@ fn settings_card(title: &'static str, cx: &App) -> gpui_kit::Div {
                 .text_size(px(12.))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(pal.text)
-                .child(title),
+                .child(title.into()),
         )
 }
 
@@ -2950,6 +2960,7 @@ impl Render for SettingsPanelView {
                     SettingsSection::Endpoints,
                     SettingsSection::Memory,
                     SettingsSection::Tools,
+                    SettingsSection::Skills,
                     SettingsSection::Design,
                     SettingsSection::Nostr,
                 ]
@@ -2967,6 +2978,9 @@ impl Render for SettingsPanelView {
                         .hover(|row| row.bg(pal.text.opacity(0.06)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.section = id;
+                            if id == SettingsSection::Skills {
+                                this.load_skills();
+                            }
                             cx.notify();
                         }))
                         .child(
@@ -2991,6 +3005,7 @@ impl Render for SettingsPanelView {
             SettingsSection::Endpoints => self.render_endpoints_section(cx),
             SettingsSection::Memory => self.render_memory_section(window, cx),
             SettingsSection::Tools => self.render_tools_section(window, cx),
+            SettingsSection::Skills => self.render_skills_section(cx),
             SettingsSection::Design => self.render_design_section(cx),
             SettingsSection::Nostr => vec![self.render_nostr(window, cx)],
         };

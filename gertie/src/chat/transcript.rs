@@ -41,6 +41,10 @@ impl ChatView {
         {
             return words_row(super::plan_view::edit_row(words, cx));
         }
+        // A proposed skill is its own card (#119).
+        if let Some(id) = self.skill_change_at(index) {
+            return words_row(self.render_skill_card(index, id, cx));
+        }
         if let Turn::Tool { call, status, .. } = &self.turns[index] {
             match self.kind_of_call(call) {
                 super::shape::Kind::Ask => {}

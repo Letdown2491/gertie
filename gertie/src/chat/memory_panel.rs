@@ -24,7 +24,7 @@ fn topic_title(file: &str) -> String {
 }
 
 /// `2026-11-28` as "Nov 28"; anything else as written.
-fn short_date(date: &str) -> String {
+pub(crate) fn short_date(date: &str) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
