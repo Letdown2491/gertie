@@ -18,6 +18,8 @@ pub mod keymap;
 pub mod markdown;
 pub mod notices;
 pub mod palette;
+pub mod qr;
+pub mod remote;
 pub mod selectable;
 pub mod settings;
 pub mod settings_edit;

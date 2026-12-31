@@ -69,6 +69,92 @@ pub struct Config {
     /// How HTML pages render in the chat (#175). Absent = offline.
     #[serde(default)]
     pub mockups: Option<MockupsConfig>,
+    /// Remote access web page (#65). Absent = off, port 7171.
+    #[serde(default)]
+    pub remote: RemoteConfig,
+}
+
+/// `[remote]`: the loopback web page for other devices, off by default (#65).
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct RemoteConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub port: u16,
+    /// Friendly Noscat device name override for the URL shown in Settings.
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+fn default_remote_port() -> u16 {
+    7171
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: default_remote_port(),
+            device_name: None,
+        }
+    }
+}
+
+/// What Settings' Remote access page owns. Empty fields leave `[remote]` untouched.
+#[derive(Debug, Default, Clone)]
+pub struct RemoteEdits {
+    pub enabled: Option<bool>,
+    pub port: Option<u16>,
+    pub device_name: Option<Option<String>>,
+}
+
+impl RemoteEdits {
+    /// Writes only `[remote]` into `config.toml`, preserving comments and
+    /// leaving every other section's draft untouched.
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let mut doc: toml_edit::DocumentMut = raw.parse().map_err(|error| {
+            format!(
+                "{} does not parse, so it can't be edited from the panel: {error}",
+                path.display()
+            )
+        })?;
+        self.apply(doc.as_table_mut());
+        if let Some(parent) = path.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return Err(format!("could not create {}: {error}", parent.display()));
+        }
+        write_private(path, &doc.to_string())
+    }
+
+    fn apply(&self, root: &mut toml_edit::Table) {
+        if self.enabled.is_none() && self.port.is_none() && self.device_name.is_none() {
+            return;
+        }
+        if !matches!(root.get("remote"), Some(toml_edit::Item::Table(_))) {
+            root.insert("remote", toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        let Some(toml_edit::Item::Table(remote)) = root.get_mut("remote") else {
+            return;
+        };
+        if let Some(enabled) = self.enabled {
+            remote.insert("enabled", toml_edit::value(enabled));
+        }
+        if let Some(port) = self.port {
+            remote.insert("port", toml_edit::value(port as i64));
+        }
+        if let Some(device_name) = &self.device_name {
+            match device_name {
+                Some(name) => {
+                    remote.insert("device_name", toml_edit::value(name.clone()));
+                }
+                None => {
+                    remote.remove("device_name");
+                }
+            }
+        }
+    }
 }
 
 /// `[design]`: the lens a UI edit brings, and the critique before a UI
@@ -1032,6 +1118,7 @@ pub struct ConfigEdits {
     /// The Design page's changes, when it made any.
     pub design: DesignEdits,
     pub worktree: WorktreeEdits,
+    pub remote: RemoteEdits,
 }
 
 impl ConfigEdits {
@@ -1386,6 +1473,7 @@ impl ConfigEdits {
             Self::carry_header_comment(root, "agents", first);
         }
         root.insert("agents", toml_edit::Item::ArrayOfTables(agents));
+        self.remote.apply(root);
     }
 
     /// Writes these edits to `path`, preserving every comment,

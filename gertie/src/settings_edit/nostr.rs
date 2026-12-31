@@ -6,11 +6,6 @@
 use super::*;
 use gertie_tools::nostr::{Nostr, Status};
 
-/// A QR module's size on screen, and the quiet margin around the code,
-/// in modules.
-const MODULE: f32 = 4.;
-const QUIET: usize = 3;
-
 impl SettingsPanelView {
     /// Follows the login's status, so the page changes as the signer
     /// answers. Started once, on the page's first draw.
@@ -210,37 +205,6 @@ fn cancel_button(cx: &mut Context<SettingsPanelView>) -> Button {
         }))
 }
 
-/// The pairing link as a QR code: dark modules on white whatever the
-/// theme, since scanners want that, each row's dark runs one element.
 fn qr_code(link: &str) -> AnyElement {
-    let Ok(code) = qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::L) else {
-        return div().into_any_element();
-    };
-    let width = code.width();
-    let colors = code.to_colors();
-    let rows = (0..width).map(|y| {
-        let mut row = h_flex().h(px(MODULE));
-        let mut x = 0;
-        while x < width {
-            let dark = colors[y * width + x] == qrcode::Color::Dark;
-            let start = x;
-            while x < width && (colors[y * width + x] == qrcode::Color::Dark) == dark {
-                x += 1;
-            }
-            let run = div()
-                .w(px(MODULE * (x - start) as f32))
-                .h_full()
-                .when(dark, |run| run.bg(gpui_kit::black()));
-            row = row.child(run);
-        }
-        row
-    });
-    div()
-        .id("nostr-qr")
-        .test_support()
-        .p(px(MODULE * QUIET as f32))
-        .bg(gpui_kit::white())
-        .rounded(px(6.))
-        .child(v_flex().children(rows))
-        .into_any_element()
+    crate::qr::qr_code_element(link, "nostr-qr")
 }

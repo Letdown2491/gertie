@@ -11,6 +11,7 @@
 //! servers reconnect in the background when they changed.
 
 mod nostr;
+pub(crate) mod remote;
 mod skills;
 use crate::chat::grouped;
 use crate::config::{
@@ -361,6 +362,15 @@ pub struct SettingsPanelView {
     worktree_inputs: Option<[Entity<InputState>; 3]>,
     /// The Nostr page (#108): the pasted bunker link, the last error,
     /// and whether the page follows the login's status yet.
+    remote_enabled: bool,
+    remote_port_draft: String,
+    remote_port_input: Option<Entity<InputState>>,
+    remote_device_draft: String,
+    remote_device_input: Option<Entity<InputState>>,
+    remote_pair_code: Option<String>,
+    remote_status: Option<(String, bool)>,
+    remote_noscat_result: Option<(String, bool)>,
+    remote_watching: bool,
     nostr_bunker_input: Option<Entity<InputState>>,
     nostr_error: Option<String>,
     nostr_watching: bool,
@@ -416,6 +426,7 @@ pub enum SettingsSection {
     Skills,
     Design,
     Nostr,
+    Remote,
 }
 
 impl SettingsSection {
@@ -429,6 +440,7 @@ impl SettingsSection {
             SettingsSection::Skills => "skills",
             SettingsSection::Design => "design",
             SettingsSection::Nostr => "nostr",
+            SettingsSection::Remote => "remote",
         }
     }
 
@@ -442,6 +454,7 @@ impl SettingsSection {
             SettingsSection::Skills => "Skills",
             SettingsSection::Design => "Design",
             SettingsSection::Nostr => "Nostr",
+            SettingsSection::Remote => "Remote access",
         }
     }
 
@@ -456,6 +469,7 @@ impl SettingsSection {
             SettingsSection::Skills => Some("what changed, undo"),
             SettingsSection::Design => Some("critique, mockups"),
             SettingsSection::Nostr => None,
+            SettingsSection::Remote => Some("other devices, pairing, security"),
         }
     }
 }
@@ -487,6 +501,15 @@ impl SettingsPanelView {
             repo_map_budget_input: None,
             search_backend: "none".into(),
             search_base_url_draft: String::new(),
+            remote_enabled: config.remote.enabled,
+            remote_port_draft: config.remote.port.to_string(),
+            remote_port_input: None,
+            remote_device_draft: config.remote.device_name.clone().unwrap_or_default(),
+            remote_device_input: None,
+            remote_pair_code: None,
+            remote_status: None,
+            remote_noscat_result: None,
+            remote_watching: false,
             nostr_bunker_input: None,
             nostr_error: None,
             nostr_watching: false,
@@ -762,6 +785,12 @@ impl SettingsPanelView {
     }
 
     fn reset_pending(&mut self, config: &Config) {
+        self.remote_enabled = config.remote.enabled;
+        self.remote_port_draft = config.remote.port.to_string();
+        self.remote_port_input = None;
+        self.remote_device_draft = config.remote.device_name.clone().unwrap_or_default();
+        self.remote_device_input = None;
+        self.remote_pair_code = None;
         self.design = config.design.clone().unwrap_or_default();
         self.mockups = config.mockups.clone().unwrap_or_default();
         self.design_edits = Default::default();
@@ -823,6 +852,11 @@ impl SettingsPanelView {
             .and_then(|search| search.api_key_env.clone())
             .unwrap_or_default();
         self.search_key_env_input = None;
+        self.remote_enabled = self.summary.remote.enabled;
+        self.remote_port_draft = self.summary.remote.port.to_string();
+        self.remote_device_draft = self.summary.remote.device_name.clone().unwrap_or_default();
+        self.remote_port_input = None;
+        self.remote_device_input = None;
         // The budget drafts pre-fill from the file's keys (absent =
         // empty, the panel doesn't own them). The placeholder shows
         // the built-in default, never a written value: writing the
@@ -1600,6 +1634,9 @@ impl SettingsPanelView {
                 .then(|| self.search_key_env_draft.trim().to_string()),
             design: self.design_changes(),
             worktree: self.worktree_changes(cx),
+            // Remote's own page writes `[remote]` on its own controls
+            // (`RemoteEdits::save`); another page's Save leaves it alone.
+            remote: crate::config::RemoteEdits::default(),
         };
         match edits.save(&path) {
             Ok(()) => {
@@ -3076,6 +3113,7 @@ impl Render for SettingsPanelView {
                     SettingsSection::Skills,
                     SettingsSection::Design,
                     SettingsSection::Nostr,
+                    SettingsSection::Remote,
                 ]
                 .map(|id| {
                     let active = section == id;
@@ -3121,6 +3159,7 @@ impl Render for SettingsPanelView {
             SettingsSection::Skills => self.render_skills_section(cx),
             SettingsSection::Design => self.render_design_section(cx),
             SettingsSection::Nostr => vec![self.render_nostr(window, cx)],
+            SettingsSection::Remote => vec![self.render_remote(window, cx)],
         };
 
         // What the last save said, above the section, so it reports

@@ -159,6 +159,11 @@ version of this whole list.
   kernel level (opt-in), and a sandboxed command the auto mode runs unasked can't change those files either. `screenshot` asks before capturing; the auto mode runs a
   capture of a project page or a localhost dev server unasked, never a window, the
   screen, or a remote page. A page shown as a mockup renders offline unless you turn on loading from the web in Settings (a repo can't), and even then it can't reach your computer or local network unless you allow private fetches. Mockups and screenshots of project pages load no file from outside the workspace.
+- Remote access (Settings → Remote access) is off by default and serves only `127.0.0.1` for paired
+  devices. Other local user accounts and processes on this computer can still reach that loopback
+  port, so pairing codes and device sessions guard it; turning Remote access off closes the port.
+  Switching to Full access, nostr posts, and skill proposals
+  always stay in the desktop window and cannot be approved from the phone.
 - MCP tools are third-party code: descriptions are sanitized untrusted input and every
   call prompts: the user is the capability system.
 - Long-term memory is advisory and auditable: plain markdown files you can read and edit, every entry traced to its source session. By default the only change that applies without asking is a link between two memories you already have, shown on a card that undoes it; every new fact and every change to an entry waits for you (`auto_apply` in `[memory]` sets this). A memory file a cloned repo ships is untrusted: the files it cites are read only inside the workspace. See [docs/memory.md](docs/memory.md).

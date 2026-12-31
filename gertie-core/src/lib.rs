@@ -21,6 +21,7 @@ pub mod progress;
 pub mod projects;
 pub mod provider;
 pub mod prune;
+pub mod remote;
 pub mod repo_map;
 pub mod request;
 pub mod sent;
@@ -281,6 +282,8 @@ pub struct HistoryHit {
 /// then move to any thread (background writes arrive in M3).
 pub struct SessionStore {
     connection: std::sync::Mutex<Connection>,
+    /// On-disk SQLite path (None for in-memory stores).
+    path: Option<std::path::PathBuf>,
     /// Counts the changes to every slate ([`slate`]).
     slate_version: std::sync::atomic::AtomicU64,
 }
@@ -465,7 +468,9 @@ impl SessionStore {
         // The skill change record (#123): who proposed what, why, and how it
         // ended, beside the bytes each change replaced.
         crate::skill_changes::migrate(&connection)?;
+        crate::remote::migrate(&connection)?;
         Ok(Self {
+            path: (path != Path::new(":memory:")).then(|| path.to_path_buf()),
             connection: std::sync::Mutex::new(connection),
             slate_version: Default::default(),
         })
@@ -474,6 +479,11 @@ impl SessionStore {
     /// Runs one closure with the store's connection. Memory's sidecar
     /// needs raw access (batched rewrites, FTS maintenance); the lock
     /// stays inside, callers never hold it across awaits.
+    /// The on-disk database path, when this store is not in-memory.
+    pub fn db_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
     pub fn with_connection<T>(&self, run: impl FnOnce(&rusqlite::Connection) -> T) -> T {
         let connection = self.connection.lock().unwrap();
         run(&connection)

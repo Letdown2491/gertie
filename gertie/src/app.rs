@@ -52,6 +52,22 @@ pub fn run_with(config_path: Option<std::path::PathBuf>) {
         // Background jobs (#177) end with the app that reports on them.
         cx.on_app_quit(|_| async { gertie_tools::jobs::stop_all() })
             .detach();
+        {
+            let controller = crate::remote::ensure_global_controller(cx, boot.store.clone());
+            let cfg = boot.live_config();
+            let config_path = boot.config_path.clone();
+            let initial_views: Vec<(String, gpui_kit::Entity<crate::chat::ChatView>)> = Vec::new();
+            controller.update(cx, |c, cx| {
+                c.config_path = config_path;
+                c.reconcile_config(
+                    cfg.remote.enabled,
+                    cfg.remote.port,
+                    cfg.remote.device_name.as_deref(),
+                    cx,
+                );
+            });
+            let _ = initial_views;
+        }
         open_chat_window(boot.clone(), cx);
         cx.activate(true);
     });

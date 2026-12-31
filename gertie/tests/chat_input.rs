@@ -138,12 +138,6 @@ fn fixture_full(
             gpui_kit::component::Theme::change(dark, None, cx);
         }
     });
-    let window_size = match shots() {
-        Some(_) => size(px(1440.), px(900.)),
-        None => size(px(900.), px(640.)),
-    };
-    let mut view_entity = None;
-    let guard = guard.unwrap_or_else(|| Arc::new(|_, _, _| Ok(())));
     let root = workspace
         .clone()
         .unwrap_or_else(|| Path::new(".").to_path_buf());
@@ -157,6 +151,56 @@ fn fixture_full(
             store.set_session_workspace(summary.id, &root);
         }
     }
+    let (window, view_entity) = open_chat_window(
+        &mut cx,
+        store.clone(),
+        snapshots.clone(),
+        workspace,
+        settle_command,
+        provider,
+        broker,
+        extra_tools,
+        naming,
+        guard,
+        memory,
+        true,
+    );
+    Fixture {
+        cx,
+        window,
+        view: view_entity,
+        store,
+        snapshots,
+        hold: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_chat_window(
+    cx: &mut HeadlessAppContext,
+    store: Arc<SessionStore>,
+    snapshots: Option<Arc<gertie_core::SnapshotStore>>,
+    workspace: Option<std::path::PathBuf>,
+    settle_command: Option<String>,
+    provider: Option<Arc<gertie_providers::AnyProvider>>,
+    broker: Option<Arc<gertie_core::PermissionBroker>>,
+    extra_tools: Vec<Arc<dyn gertie_core::Tool>>,
+    naming: Option<gertie::worktree::BranchNaming>,
+    guard: Option<gertie::chat::LiveElsewhere>,
+    memory: Option<Arc<gertie_core::MemoryStore>>,
+    resume: bool,
+) -> (WindowHandle<Root>, WeakEntity<ChatView>) {
+    let window_size = if shots().is_some() {
+        size(px(1440.), px(900.))
+    } else {
+        size(px(900.), px(640.))
+    };
+    let live_elsewhere: gertie::chat::LiveElsewhere =
+        guard.unwrap_or_else(|| Arc::new(|_, _, _| Ok(())));
+    let root = workspace
+        .clone()
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+    let mut view_entity: Option<WeakEntity<ChatView>> = None;
     let window = cx
         .open_window(window_size, |window, cx| {
             let view = cx.new(|cx| {
@@ -204,9 +248,9 @@ fn fixture_full(
                         sandbox_bash: false,
                         default_mode: gertie_core::PermissionMode::Supervised,
                         settings_panel: panel,
-                        resume: true,
+                        resume,
                         branch_naming: naming,
-                        live_elsewhere: guard.clone(),
+                        live_elsewhere: live_elsewhere.clone(),
                         switch: Arc::new(move |root: &Path, _scopes| {
                             Ok(gertie::bootstrap::Switched {
                                 tools: merge_tools(extra_tools.clone(), root),
@@ -234,15 +278,8 @@ fn fixture_full(
             cx.new(|cx| Root::new(view, window, cx))
         })
         .expect("chat window");
-    settle(&mut cx, window.into());
-    Fixture {
-        cx,
-        window,
-        view: view_entity.expect("view entity"),
-        store,
-        snapshots,
-        hold: Vec::new(),
-    }
+    settle(cx, window.into());
+    (window, view_entity.expect("view entity"))
 }
 
 /// The common fixture: no naming (a shared-workspace tab), no guard.
@@ -11769,4 +11806,1294 @@ fn memory_auto_apply_picker_writes_config_toml() {
     }
     let _ = panel_handle;
     let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+use std::time::Duration as StdDuration;
+
+// ── Remote bridge routing (#65) ─────────────────────────────────────────────
+
+struct RemoteHttp {
+    status: u16,
+    body: String,
+    headers: Vec<(String, String)>,
+}
+
+impl RemoteHttp {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|e| panic!("JSON body ({e}): {}", self.body))
+    }
+
+    fn cookie(&self) -> Option<String> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .and_then(|(_, v)| v.split(';').next().map(str::to_string))
+    }
+}
+
+fn http_plain(
+    method: &str,
+    url: &str,
+    cookie: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> RemoteHttp {
+    let origin_owned;
+    let origin = if method == "GET" {
+        None
+    } else {
+        origin_owned = {
+            let rest = url.strip_prefix("http://").unwrap_or(url);
+            let authority = rest.split('/').next().unwrap_or("127.0.0.1");
+            format!("http://{authority}")
+        };
+        Some(origin_owned.as_str())
+    };
+    let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(StdDuration::from_secs(15))
+        .build()
+        .expect("http client")
+        .request(method.parse::<reqwest::Method>().expect("method"), url);
+    if let Some(c) = cookie {
+        builder = builder.header("Cookie", c);
+    }
+    if let Some(o) = origin {
+        builder = builder.header("Origin", o);
+    }
+    if let Some(b) = body {
+        builder = builder.json(&b);
+    }
+    let res = builder.send().expect("http response");
+    let status = res.status().as_u16();
+    let headers = res
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let body = res.text().unwrap_or_default();
+    RemoteHttp {
+        status,
+        body,
+        headers,
+    }
+}
+
+/// Runs the real `RemoteController` listener on `127.0.0.1:0` and its
+/// command bridge into `ChatView` windows inside one `HeadlessAppContext`
+/// (all windows share one App, as in Gertie). HTTP calls go out on a
+/// helper thread while the main thread pumps GPUI's executor, because
+/// `pump_bridge` lives on GPUI's main-thread executor.
+struct RemoteRig {
+    cx: HeadlessAppContext,
+    store: Arc<SessionStore>,
+    controller: gpui_kit::Entity<gertie::remote::RemoteController>,
+    cookie: String,
+    windows: Vec<(WindowHandle<Root>, WeakEntity<ChatView>, String)>,
+    hold: Vec<tempfile::TempDir>,
+}
+
+impl RemoteRig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("remote test dir");
+        let store = Arc::new(
+            SessionStore::open(&dir.path().join("sessions.db")).expect("temp session store"),
+        );
+        store
+            .set_store_flag("sidebar_expanded", true)
+            .expect("sidebar flag");
+        let mut cx = headless();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gertie::chat::bind_chat_keys(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        });
+        // Off by default: nothing listens on the default port.
+        let controller = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut c = gertie::remote::RemoteController::new(store.clone());
+                assert_eq!(c.running_port(), None);
+                assert!(
+                    std::net::TcpStream::connect(("127.0.0.1", gertie::remote::DEFAULT_PORT))
+                        .is_err()
+                );
+                c.reconcile_config(true, 0, Some("testbox"), cx);
+                c
+            })
+        });
+        let port = cx
+            .update(|cx| controller.read(cx).running_port())
+            .expect("listener running");
+        assert_ne!(port, 0, "ephemeral port bound");
+        assert_ne!(port, gertie::remote::DEFAULT_PORT);
+        let base = format!("http://127.0.0.1:{port}");
+        assert!(
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok(),
+            "loopback reachable"
+        );
+
+        let code = cx
+            .update(|cx| controller.read(cx).mint_pair_code())
+            .expect("pair code");
+        let paired = http_plain(
+            "POST",
+            &format!("{base}/api/pair"),
+            None,
+            Some(serde_json::json!({ "code": code, "label": "Test phone" })),
+        );
+        assert_eq!(paired.status, 200, "pairing failed: {}", paired.body);
+        let cookie = paired.cookie().expect("session cookie");
+
+        Self {
+            cx,
+            store,
+            controller,
+            cookie,
+            windows: Vec::new(),
+            hold: vec![dir],
+        }
+    }
+
+    fn request(&mut self, method: &str, path: &str, body: Option<serde_json::Value>) -> RemoteHttp {
+        let port = self.port();
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let cookie = self.cookie.clone();
+        let method = method.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let label_method = method.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(http_plain(&method, &url, Some(&cookie), body));
+        });
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(25);
+        loop {
+            self.cx.update(|cx| {
+                self.controller.update(cx, |c, cx| {
+                    c.flush_dirty(cx);
+                    cx.notify();
+                });
+            });
+            self.cx.run_until_parked();
+            for (w, _, _) in &self.windows {
+                self.cx
+                    .update_window((*w).into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                    })
+                    .ok();
+            }
+            self.cx
+                .background_executor
+                .advance_clock(StdDuration::from_millis(20));
+            match rx.try_recv() {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "HTTP {label_method} {path} timed out waiting for the bridge"
+                    );
+                    std::thread::sleep(StdDuration::from_millis(5));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("HTTP worker thread died on {label_method} {path}");
+                }
+            }
+        }
+    }
+
+    fn get(&mut self, path: &str) -> RemoteHttp {
+        self.request("GET", path, None)
+    }
+
+    fn post(&mut self, path: &str, body: serde_json::Value) -> RemoteHttp {
+        self.request("POST", path, Some(body))
+    }
+
+    fn port(&mut self) -> u16 {
+        self.cx
+            .update(|cx| self.controller.read(cx).running_port())
+            .expect("listener port")
+    }
+
+    fn sync_views(&mut self) {
+        let pairs: Vec<(String, gpui_kit::Entity<ChatView>)> = self
+            .windows
+            .iter()
+            .filter_map(|(_, weak, id)| weak.upgrade().map(|e| (id.clone(), e)))
+            .collect();
+        self.cx.update(|cx| {
+            self.controller.update(cx, |c, cx| {
+                c.sync_views(pairs, cx);
+            });
+        });
+    }
+
+    fn pump(&mut self, passes: usize) {
+        for _ in 0..passes {
+            self.sync_views();
+            self.cx
+                .background_executor
+                .advance_clock(StdDuration::from_millis(20));
+            self.cx.run_until_parked();
+            for (w, _, _) in &self.windows {
+                self.cx
+                    .update_window((*w).into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                    })
+                    .ok();
+            }
+        }
+    }
+
+    fn add_window(
+        &mut self,
+        chat_id: &str,
+        provider: Option<Arc<gertie_providers::AnyProvider>>,
+        broker: Option<Arc<gertie_core::PermissionBroker>>,
+        extra_tools: Vec<Arc<dyn gertie_core::Tool>>,
+        workspace: &std::path::Path,
+    ) -> usize {
+        let (window, view) = open_chat_window(
+            &mut self.cx,
+            self.store.clone(),
+            None,
+            Some(workspace.to_path_buf()),
+            None,
+            provider,
+            broker,
+            extra_tools,
+            None,
+            None,
+            None,
+            false,
+        );
+        self.windows.push((window, view, chat_id.to_string()));
+        self.sync_views();
+        self.windows.len() - 1
+    }
+
+    fn entity(&self, idx: usize) -> gpui_kit::Entity<ChatView> {
+        self.windows[idx].1.upgrade().expect("chat window alive")
+    }
+
+    fn read<T>(&mut self, idx: usize, f: impl FnOnce(&ChatView, &gpui_kit::App) -> T) -> T {
+        let entity = self.entity(idx);
+        self.cx
+            .update(|cx| cx.read_entity(&entity, |chat, cx| f(chat, cx)))
+    }
+
+    fn update<T>(
+        &mut self,
+        idx: usize,
+        f: impl FnOnce(&mut ChatView, &mut gpui_kit::Context<ChatView>) -> T,
+    ) -> T {
+        let entity = self.entity(idx);
+        self.cx.update(|cx| entity.update(cx, f))
+    }
+
+    fn update_with_window<T>(
+        &mut self,
+        idx: usize,
+        f: impl FnOnce(&mut ChatView, &mut gpui_kit::Window, &mut gpui_kit::Context<ChatView>) -> T,
+    ) -> T {
+        let w = self.windows[idx].0;
+        let entity = self.entity(idx);
+        self.cx
+            .update_window(w.into(), |_, window, cx| {
+                entity.update(cx, |chat, cx| f(chat, window, cx))
+            })
+            .expect("update with window")
+    }
+
+    fn focus_composer(&mut self, idx: usize) {
+        let entity = self.entity(idx);
+        self.cx
+            .update_window(self.windows[idx].0.into(), |_, window, cx| {
+                entity.update(cx, |chat, cx| {
+                    let focus = chat.composer_focus_for_test(cx);
+                    window.focus(&focus, cx);
+                });
+            })
+            .expect("focus composer");
+    }
+
+    fn act(&mut self, idx: usize, f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App)) {
+        let w = self.windows[idx].0;
+        self.cx
+            .update_window(w.into(), |_, window, cx| f(window, cx))
+            .expect("act on window");
+    }
+
+    fn detail(&mut self, chat_id: &str) -> serde_json::Value {
+        self.sync_views();
+        let res = self.get(&format!("/api/chats/{chat_id}"));
+        assert_eq!(res.status, 200, "detail {}: {}", res.status, res.body);
+        res.json()
+    }
+
+    fn answer(
+        &mut self,
+        chat_id: &str,
+        card: &serde_json::Value,
+        answer: serde_json::Value,
+    ) -> RemoteHttp {
+        let mut body = serde_json::json!({
+            "turn_index": card["turn_index"],
+            "call_id": card["call_id"],
+            "card_kind": card["card_kind"],
+        });
+        if let (Some(obj), Some(extra)) = (body.as_object_mut(), answer.as_object()) {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        self.post(&format!("/api/chats/{chat_id}/answer"), body)
+    }
+}
+
+impl Drop for RemoteRig {
+    fn drop(&mut self) {
+        self.cx.update(|cx| {
+            self.controller.update(cx, |c, _| c.stop());
+        });
+    }
+}
+
+fn remote_card<'a>(detail: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    detail["cards"]
+        .as_array()
+        .expect("cards array")
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no card named {name} in {detail}"))
+}
+
+fn replay_for(
+    model: &str,
+    scenario: &str,
+) -> (Arc<gertie_providers::AnyProvider>, tempfile::TempDir) {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(scenarios.path().join(format!("{model}.toml")), scenario)
+        .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: model.into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    (provider, scenarios)
+}
+
+fn wait_until(
+    rig: &mut RemoteRig,
+    budget_s: u64,
+    mut cond: impl FnMut(&mut RemoteRig) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(budget_s);
+    while std::time::Instant::now() < deadline {
+        rig.pump(4);
+        if cond(rig) {
+            return true;
+        }
+    }
+    cond(rig)
+}
+
+/// Done-when line 111 + spec line 104: with Remote access off nothing
+/// listens; turning it on binds 127.0.0.1 only. A remote `bash` approve
+/// routed through the command bridge produces the identical outcome and
+/// transcript card state as clicking Approve on desktop, a desktop click
+/// afterwards does nothing, and a second remote answer is 409.
+#[test]
+fn remote_bash_approve_matches_desktop_click_and_first_answer_wins() {
+    let mut rig = RemoteRig::new();
+    let (provider, scen) = replay_for(
+        "bash",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"bash\"\n\
+         arguments = '{\"command\": \"printf remote-ran\"}'\n\n\
+         [[steps]]\ntext = 'Done.'\n",
+    );
+    rig.hold.push(scen);
+    let ws_a = tempfile::tempdir().expect("workspace a");
+    let ws_b = tempfile::tempdir().expect("workspace b");
+    rig.hold.push(ws_a);
+    rig.hold.push(ws_b);
+    let ws_a_path = rig.hold[rig.hold.len() - 2].path().to_path_buf();
+    let ws_b_path = rig.hold[rig.hold.len() - 1].path().to_path_buf();
+
+    let (provider_d, scen_d) = replay_for(
+        "bash",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"bash\"\n\
+         arguments = '{\"command\": \"printf remote-ran\"}'\n\n\
+         [[steps]]\ntext = 'Done.'\n",
+    );
+    rig.hold.push(scen_d);
+    let r = rig.add_window("remote-chat", Some(provider), None, Vec::new(), &ws_a_path);
+    let d = rig.add_window(
+        "desktop-chat",
+        Some(provider_d),
+        None,
+        Vec::new(),
+        &ws_b_path,
+    );
+
+    for idx in [r, d] {
+        rig.focus_composer(idx);
+        rig.act(idx, |window, cx| {
+            window.input("run bash please", cx);
+            window.press("enter", cx);
+        });
+    }
+    let both = wait_until(&mut rig, 10, |rig| {
+        rig.read(r, |c, _| c.pending_card_index_for_test("bash").is_some())
+            && rig.read(d, |c, _| c.pending_card_index_for_test("bash").is_some())
+    });
+    assert!(
+        both,
+        "bash cards pending: r={:?} stream={} sess={:?}; d={:?} stream={} sess={:?}; detail={}",
+        rig.read(r, |c, _| c.tool_card_states_for_test()),
+        rig.read(r, |c, _| c.streaming_state_for_test()),
+        rig.read(r, |c, _| c.session_id()),
+        rig.read(d, |c, _| c.tool_card_states_for_test()),
+        rig.read(d, |c, _| c.streaming_state_for_test()),
+        rig.read(d, |c, _| c.session_id()),
+        rig.detail("remote-chat")["cards"],
+    );
+
+    rig.sync_views();
+    let detail = rig.detail("remote-chat");
+    let card = remote_card(&detail, "bash");
+    assert_eq!(card["remote_answerable"], true);
+    assert_eq!(card["card_kind"], "permission");
+    assert_eq!(detail["summary"]["needs_you"], true);
+    assert_eq!(detail["summary"]["pending_asks"], 1);
+
+    let approved = rig.answer(
+        "remote-chat",
+        card,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(
+        approved.status, 200,
+        "remote approve failed: {}",
+        approved.body
+    );
+
+    let desktop_index = rig
+        .read(d, |c, _| c.pending_card_index_for_test("bash"))
+        .expect("desktop index");
+    rig.act(d, |window, cx| {
+        window.click(
+            gpui_kit::SharedString::from(format!("approve-{desktop_index}")),
+            cx,
+        )
+    });
+
+    assert!(
+        wait_until(&mut rig, 15, |rig| {
+            let done = |rig: &mut RemoteRig, i: usize| {
+                rig.read(i, |c, _| {
+                    c.tool_card_states_for_test()
+                        .iter()
+                        .any(|(n, s, _)| n == "bash" && *s == "done")
+                })
+            };
+            done(rig, r) && done(rig, d)
+        }),
+        "both bash runs completed"
+    );
+
+    let r_states = rig.read(r, |c, _| c.tool_card_states_for_test());
+    let d_states = rig.read(d, |c, _| c.tool_card_states_for_test());
+    let r_bash = r_states
+        .iter()
+        .find(|(n, _, _)| n == "bash")
+        .expect("r bash");
+    let d_bash = d_states
+        .iter()
+        .find(|(n, _, _)| n == "bash")
+        .expect("d bash");
+    assert_eq!(r_bash.2, d_bash.2, "identical tool outcome text");
+    assert!(
+        r_bash.2.as_deref().unwrap_or("").contains("remote-ran"),
+        "bash actually ran once: {r_bash:?}"
+    );
+    assert!(rig.read(r, |c, _| c.non_done_tool_cards_for_test().is_empty()));
+
+    // Desktop click on Approve afterwards is a no-op.
+    rig.act(d, |window, cx| {
+        if window
+            .try_find(gpui_kit::SharedString::from(format!(
+                "approve-{desktop_index}"
+            )))
+            .is_some()
+        {
+            window.click(
+                gpui_kit::SharedString::from(format!("approve-{desktop_index}")),
+                cx,
+            )
+        }
+    });
+    rig.pump(5);
+    assert_eq!(
+        rig.read(d, |c, _| c.tool_card_states_for_test()),
+        d_states,
+        "desktop re-answer does not double-execute"
+    );
+
+    // A second remote answer is 409, never a second run.
+    let second = rig.answer(
+        "remote-chat",
+        card,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(
+        second.status, 409,
+        "second answer must be 409: {}",
+        second.body
+    );
+
+    // Desktop first, remote second: the remote answer is also 409.
+    let (provider2, scen2) = replay_for(
+        "bash2",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"bash\"\n\
+         arguments = '{\"command\": \"printf once-only\"}'\n\n\
+         [[steps]]\ntext = 'Done2.'\n",
+    );
+    rig.hold.push(scen2);
+    let r2 = rig.add_window(
+        "remote-chat-2",
+        Some(provider2),
+        None,
+        Vec::new(),
+        &ws_a_path,
+    );
+    rig.focus_composer(r2);
+    rig.act(r2, |window, cx| {
+        window.input("run once", cx);
+        window.press("enter", cx);
+    });
+    assert!(wait_until(&mut rig, 10, |rig| {
+        rig.read(r2, |c, _| c.pending_card_index_for_test("bash").is_some())
+    }));
+    let detail2 = rig.detail("remote-chat-2");
+    let card2 = remote_card(&detail2, "bash").clone();
+    let r2_index = rig
+        .read(r2, |c, _| c.pending_card_index_for_test("bash"))
+        .unwrap();
+    rig.act(r2, |window, cx| {
+        window.click(
+            gpui_kit::SharedString::from(format!("approve-{r2_index}")),
+            cx,
+        )
+    });
+    let remote_after_desktop = rig.answer(
+        "remote-chat-2",
+        &card2,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(
+        remote_after_desktop.status, 409,
+        "remote answer after desktop click must be 409: {}",
+        remote_after_desktop.body
+    );
+}
+
+/// Plan go/no-go cards: steps render on the phone, and remote Deny with
+/// feedback reaches the model the same way desktop's Reply box does.
+#[test]
+fn remote_plan_approve_and_deny_with_feedback_match_desktop() {
+    let mut rig = RemoteRig::new();
+    let (provider, scen) = replay_for(
+        "plan",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"plan\"\n\
+         arguments = '{\"headline\":\"Ship it\",\"steps\":[{\"text\":\"Read code\"},{\"text\":\"Run tests\"}]}'\n\n\
+         [[steps]]\ntext = 'Plan settled.'\n",
+    );
+    let (provider_d, scen_d) = replay_for(
+        "plan_d",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"plan\"\n\
+         arguments = '{\"headline\":\"Ship it\",\"steps\":[{\"text\":\"Read code\"},{\"text\":\"Run tests\"}]}'\n\n\
+         [[steps]]\ntext = 'Plan settled.'\n",
+    );
+    rig.hold.push(scen_d);
+    rig.hold.push(scen);
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    rig.hold.push(ws);
+    let plan_tools =
+        || -> Vec<Arc<dyn gertie_core::Tool>> { vec![Arc::new(gertie_tools::PlanTool)] };
+    let r = rig.add_window("plan-r", Some(provider), None, plan_tools(), &ws_path);
+    let d = rig.add_window("plan-d", Some(provider_d), None, plan_tools(), &ws_path);
+    for idx in [r, d] {
+        rig.focus_composer(idx);
+        rig.act(idx, |window, cx| {
+            window.input("make a plan", cx);
+            window.press("enter", cx);
+        });
+    }
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.read(r, |c, _| c.pending_card_index_for_test("plan").is_some())
+                && rig.read(d, |c, _| c.pending_card_index_for_test("plan").is_some())
+        }),
+        "plan cards pending"
+    );
+
+    let detail = rig.detail("plan-r");
+    let card = remote_card(&detail, "plan");
+    assert_eq!(card["card_kind"], "plan");
+    assert_eq!(card["remote_answerable"], true);
+    assert_eq!(card["plan_steps"][0]["text"], "Read code");
+    assert_eq!(card["plan_steps"][0]["state"], "to do");
+
+    rig.pump(3);
+    let d_index = rig
+        .read(d, |c, _| c.pending_card_index_for_test("plan"))
+        .unwrap();
+    rig.pump(3);
+    rig.update_with_window(d, |chat, window, cx| {
+        chat.set_approval_reply_for_test(d_index, "Split step two", window, cx);
+    });
+    rig.pump(2);
+    rig.act(d, |window, cx| {
+        window.click(gpui_kit::SharedString::from(format!("reply-{d_index}")), cx)
+    });
+    let denied_r = rig.answer(
+        "plan-r",
+        card,
+        serde_json::json!({ "action": "deny", "reason": "Split step two" }),
+    );
+    assert_eq!(denied_r.status, 200, "plan deny failed: {}", denied_r.body);
+
+    assert!(
+        wait_until(&mut rig, 15, |rig| {
+            let done = |rig: &mut RemoteRig, i: usize| {
+                rig.read(i, |c, _| {
+                    c.tool_card_states_for_test()
+                        .iter()
+                        .any(|(n, s, _)| n == "plan" && *s == "done")
+                })
+            };
+            done(rig, r) && done(rig, d)
+        }),
+        "both plan denials settled and loop continued"
+    );
+
+    let feedback_of = |rig: &mut RemoteRig, i: usize| {
+        let sid = rig.read(i, |c, _| c.session_id()).expect("session id");
+        rig.store
+            .load_messages(sid)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == gertie_core::Role::Tool)
+            .map(|m| m.content)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let r_fb = feedback_of(&mut rig, r);
+    let d_fb = feedback_of(&mut rig, d);
+    assert!(
+        r_fb.contains("Split step two"),
+        "model got remote feedback: {r_fb}"
+    );
+    assert_eq!(
+        r_fb, d_fb,
+        "remote and desktop feedback produce identical tool results"
+    );
+
+    // Plan Approve on the phone starts the work (approve action -> PermissionDecision::Approve).
+    let (provider_a, scen_a) = replay_for(
+        "planapprove",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"plan\"\n\
+         arguments = '{\"headline\":\"Go\",\"steps\":[{\"text\":\"Do it\"}]}'\n\n\
+         [[steps]]\ntext = 'Started.'\n",
+    );
+    rig.hold.push(scen_a);
+    let ra = rig.add_window(
+        "plan-ra",
+        Some(provider_a),
+        None,
+        vec![Arc::new(gertie_tools::PlanTool)],
+        &ws_path,
+    );
+    rig.focus_composer(ra);
+    rig.act(ra, |window, cx| {
+        window.input("plan to approve", cx);
+        window.press("enter", cx);
+    });
+    assert!(wait_until(&mut rig, 10, |rig| {
+        rig.read(ra, |c, _| c.pending_card_index_for_test("plan").is_some())
+    }));
+    let detail_a = rig.detail("plan-ra");
+    let card_a = remote_card(&detail_a, "plan").clone();
+    let ok = rig.answer(
+        "plan-ra",
+        &card_a,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(ok.status, 200, "plan approve failed: {}", ok.body);
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.read(ra, |c, _| {
+                !c.waiting_on_human_for_test() && !c.streaming_state_for_test()
+            })
+        }),
+        "plan approved and turn finished"
+    );
+}
+
+/// `ask_user` option answer via the remote command sends the exact same
+/// `PermissionDecision` as clicking that option on desktop: the model
+/// receives the option text, not a dismissal.
+#[test]
+fn remote_ask_user_option_sends_option_text_not_dismissal() {
+    let mut rig = RemoteRig::new();
+    let (provider, scen) = replay_for(
+        "ask",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"ask_user\"\n\
+         arguments = '{\"question\":\"Pick one\",\"options\":[\"Alpha\",\"Beta\"],\"allow_custom\":false}'\n\n\
+         [[steps]]\ntext = 'Answered.'\n",
+    );
+    let (provider_d, scen_d) = replay_for(
+        "ask_d",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"ask_user\"\n\
+         arguments = '{\"question\":\"Pick one\",\"options\":[\"Alpha\",\"Beta\"],\"allow_custom\":false}'\n\n\
+         [[steps]]\ntext = 'Answered.'\n",
+    );
+    rig.hold.push(scen_d);
+    rig.hold.push(scen);
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    rig.hold.push(ws);
+    let r = rig.add_window(
+        "ask-r",
+        Some(provider),
+        None,
+        vec![Arc::new(gertie_tools::AskUser)],
+        &ws_path,
+    );
+    let d = rig.add_window(
+        "ask-d",
+        Some(provider_d),
+        None,
+        vec![Arc::new(gertie_tools::AskUser)],
+        &ws_path,
+    );
+    for idx in [r, d] {
+        rig.focus_composer(idx);
+        rig.act(idx, |window, cx| {
+            window.input("ask me", cx);
+            window.press("enter", cx);
+        });
+    }
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.read(r, |c, _| {
+                c.pending_card_index_for_test("ask_user").is_some()
+            }) && rig.read(d, |c, _| {
+                c.pending_card_index_for_test("ask_user").is_some()
+            })
+        }),
+        "ask_user cards pending"
+    );
+
+    let detail = rig.detail("ask-r");
+    let card = remote_card(&detail, "ask_user");
+    assert_eq!(card["card_kind"], "ask_user");
+    assert_eq!(card["remote_answerable"], true);
+    assert_eq!(card["ask_options"], serde_json::json!(["Alpha", "Beta"]));
+
+    rig.pump(3);
+    let d_index = rig
+        .read(d, |c, _| c.pending_card_index_for_test("ask_user"))
+        .unwrap();
+    rig.pump(3);
+    rig.act(d, |window, cx| {
+        window.click(gpui_kit::SharedString::from(format!("ask-{d_index}-1")), cx)
+    });
+    let remote_answer = rig.answer(
+        "ask-r",
+        card,
+        serde_json::json!({ "action": "reply", "text": "Beta" }),
+    );
+    assert_eq!(
+        remote_answer.status, 200,
+        "remote option failed: {}",
+        remote_answer.body
+    );
+
+    assert!(
+        wait_until(&mut rig, 15, |rig| {
+            let done = |rig: &mut RemoteRig, i: usize| {
+                rig.read(i, |c, _| {
+                    c.tool_card_states_for_test()
+                        .iter()
+                        .any(|(n, s, _)| n == "ask_user" && *s == "done")
+                })
+            };
+            done(rig, r) && done(rig, d)
+        }),
+        "both asks answered and turn completed"
+    );
+
+    let tool_results = |rig: &mut RemoteRig, i: usize| {
+        let sid = rig.read(i, |c, _| c.session_id()).expect("session id");
+        rig.store
+            .load_messages(sid)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == gertie_core::Role::Tool)
+            .map(|m| m.content)
+            .collect::<Vec<_>>()
+    };
+    let r_res = tool_results(&mut rig, r);
+    let d_res = tool_results(&mut rig, d);
+    assert_eq!(
+        r_res, d_res,
+        "remote and desktop option give identical tool output: {r_res:?}"
+    );
+    assert!(
+        r_res.iter().any(|t| t.contains("Beta")),
+        "model receives option text Beta: {r_res:?}"
+    );
+    assert!(!rig.read(r, |c, _| c.waiting_on_human_for_test()));
+}
+
+/// Memory proposal cards (both review proposals and auto-apply undo
+/// cards): Keep (`Approve`) / Let go (`Deny`) via `decide_tool`.
+#[test]
+fn remote_memory_review_and_auto_undo_cards_keep_and_let_go() {
+    let mut rig = RemoteRig::new();
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    rig.hold.push(ws);
+    let idx = rig.add_window("mem-chat", None, None, Vec::new(), &ws_path);
+    let mem_dir = tempfile::tempdir().expect("memory dir");
+    let memory = Arc::new(gertie_core::MemoryStore::open(
+        mem_dir.path().join("project"),
+        mem_dir.path().join("global"),
+        rig.store.clone(),
+    ));
+    rig.hold.push(mem_dir);
+    rig.update(idx, |chat, cx| {
+        chat.set_memory_for_test(Some(memory.clone()), cx);
+    });
+
+    let add_op = |text: &str| gertie_core::Op::Add {
+        file: "project.md".into(),
+        text: text.into(),
+        source: None,
+        evidence: Vec::new(),
+    };
+    let has_entry = |memory: &gertie_core::MemoryStore, needle: &str| {
+        memory
+            .search(needle, 10)
+            .unwrap()
+            .iter()
+            .any(|h| h.text.contains(needle))
+    };
+
+    // Review proposal: Keep on the phone applies it.
+    rig.update(idx, |chat, cx| {
+        chat.propose_memory_for_test(vec![add_op("containerbuildrule")], cx);
+    });
+    let detail = rig.detail("mem-chat");
+    let card = remote_card(&detail, "memory_proposal");
+    assert_eq!(
+        card["remote_answerable"], true,
+        "memory review card answerable: {card}"
+    );
+    assert_eq!(card["card_kind"], "memory");
+    assert_eq!(detail["summary"]["needs_you"], true);
+    let kept = rig.answer("mem-chat", card, serde_json::json!({ "action": "approve" }));
+    assert_eq!(kept.status, 200, "memory keep failed: {}", kept.body);
+    assert!(
+        has_entry(&memory, "containerbuildrule"),
+        "Keep saved the memory"
+    );
+
+    // Second review proposal: Let go (`action: deny`) leaves it unwritten.
+    rig.update(idx, |chat, cx| {
+        chat.propose_memory_for_test(vec![add_op("dropthesewords")], cx);
+    });
+    let detail2 = rig.detail("mem-chat");
+    let pending_card = detail2["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|c| c["name"] == "memory_proposal" && c["remote_answerable"] == true)
+        .expect("second pending memory card")
+        .clone();
+    let let_go = rig.answer(
+        "mem-chat",
+        &pending_card,
+        serde_json::json!({ "action": "deny" }),
+    );
+    assert_eq!(let_go.status, 200, "memory let go failed: {}", let_go.body);
+    assert!(
+        !has_entry(&memory, "dropthesewords"),
+        "Let go never wrote the entry"
+    );
+
+    // Auto-apply undo card: Let go on the phone undoes what auto-apply wrote.
+    rig.update(idx, |chat, cx| {
+        chat.offer_memory_for_test(
+            vec![add_op("autowrittenfact")],
+            gertie_core::memory_turn::AutoTier::Adds,
+            cx,
+        );
+    });
+    assert!(
+        has_entry(&memory, "autowrittenfact"),
+        "auto-apply wrote the fact first"
+    );
+    let detail3 = rig.detail("mem-chat");
+    let undo_card = detail3["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|c| c["name"] == "memory_proposal" && c["remote_answerable"] == true)
+        .expect("auto-apply undo card")
+        .clone();
+    let undo = rig.answer(
+        "mem-chat",
+        &undo_card,
+        serde_json::json!({ "action": "deny" }),
+    );
+    assert_eq!(undo.status, 200, "memory undo failed: {}", undo.body);
+    assert!(
+        !has_entry(&memory, "autowrittenfact"),
+        "remote Let go card reverted the auto-applied entry"
+    );
+}
+
+/// Read-only cards (`mode_confirm`, `nostr_post`, `/learn` `propose_skill`):
+/// `remote_answerable: false` in the snapshot JSON, "Answer in Gertie" in
+/// `read_only_reason`, and POSTing an answer returns 409 with no state change.
+#[test]
+fn read_only_cards_are_visible_but_never_answerable_remotely() {
+    let mut rig = RemoteRig::new();
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    rig.hold.push(ws);
+    let dir = tempfile::tempdir().expect("skill store dir");
+    rig.hold.push(dir);
+    let changes = Arc::new(
+        gertie_core::SkillChangeStore::open(
+            &rig.hold.last().unwrap().path().join("changes"),
+            rig.store.clone(),
+        )
+        .expect("skill change store"),
+    );
+    let user_skills_dir = rig.hold[rig.hold.len() - 1].path().join("user-skills");
+    let skill_ws_path = ws_path.clone();
+    let make_skill_tool = move |changes: &Arc<gertie_core::SkillChangeStore>| {
+        Arc::new(gertie_tools::skills::ProposeSkill::new(
+            changes.clone(),
+            &skill_ws_path,
+            &user_skills_dir,
+            gertie_core::SessionScope::new(),
+            "test".into(),
+        ))
+    };
+
+    // 1. `mode_confirm` card: raised by the palette's Full access command.
+    let mode_idx = rig.add_window("mode-chat", None, None, Vec::new(), &ws_path);
+    rig.update(mode_idx, |chat, cx| chat.full_access_confirm(cx));
+    assert_eq!(
+        rig.read(mode_idx, |c, _| c.mode_for_test()),
+        gertie_core::PermissionMode::Supervised
+    );
+
+    // 2. `propose_skill` card from a real `/learn`-shaped scenario (`Outcome::Proposed`).
+    let skill_args = serde_json::json!({
+        "name": "release", "reason": "Test reason",
+        "files": [{"path": "SKILL.md", "content": "---\nname: release\ndescription: Release.\n---\nDo it.\n"}]
+    }).to_string();
+    let (provider, scen) = replay_for(
+        "roskill",
+        &format!(
+            "[[steps]]\ntext = ''\n[[steps.tool_calls]]\nname = \"propose_skill\"\narguments = {skill_args:?}\n\n[[steps]]\ntext = 'Proposed.'\n"
+        ),
+    );
+    rig.hold.push(scen);
+    let skill_tool_for_window = make_skill_tool(&changes);
+    let skill_idx = rig.add_window(
+        "skill-chat",
+        Some(provider),
+        None,
+        vec![skill_tool_for_window],
+        &ws_path,
+    );
+    let skill_entity = rig.entity(skill_idx);
+    rig.cx.update(|cx| {
+        let entity = skill_entity.clone();
+        entity.update(cx, |chat, _| {
+            chat.set_skill_changes(Some(changes.clone()));
+        });
+    });
+    rig.focus_composer(skill_idx);
+    rig.act(skill_idx, |window, cx| {
+        window.input("propose a skill", cx);
+        window.press("enter", cx);
+    });
+    assert!(
+        wait_until(&mut rig, 15, |rig| {
+            rig.read(skill_idx, |c, _| {
+                c.tool_card_states_for_test()
+                    .iter()
+                    .any(|(n, s, _)| n == "propose_skill" && *s == "done")
+            })
+        }),
+        "propose_skill reached Done(Proposed)"
+    );
+    assert!(!ws_path.join(".gertie/skills/release/SKILL.md").exists());
+
+    // 3. Pending `nostr_post` card on the broker (`kind_of_call` = Ask, never remotely answerable).
+    let (post_provider, post_scen) = replay_for(
+        "postonly",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"nostr_post\"\n\
+         arguments = '{\"action\": \"note\", \"text\": \"still waiting\"}'\n\n\
+         [[steps]]\ntext = 'done'\n",
+    );
+    rig.hold.push(post_scen);
+    let posted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let post_idx = rig.add_window(
+        "post-chat",
+        Some(post_provider),
+        None,
+        vec![Arc::new(FakePost(posted.clone()))],
+        &ws_path,
+    );
+    rig.focus_composer(post_idx);
+    rig.act(post_idx, |window, cx| {
+        window.input("post this", cx);
+        window.press("enter", cx);
+    });
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.read(post_idx, |c, _| {
+                c.pending_card_index_for_test("nostr_post").is_some()
+            })
+        }),
+        "nostr_post card pending"
+    );
+
+    // Assert each card's snapshot shape and 409 on POST with zero state change.
+    let d_mode = rig.detail("mode-chat");
+    let mode_card = remote_card(&d_mode, "mode_confirm");
+    assert_eq!(mode_card["remote_answerable"], false);
+    assert_eq!(mode_card["card_kind"], "read_only");
+    assert!(
+        mode_card["read_only_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Answer in Gertie")
+    );
+    let mode_answer = rig.answer(
+        "mode-chat",
+        mode_card,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(
+        mode_answer.status, 409,
+        "mode_confirm POST must be 409: {}",
+        mode_answer.body
+    );
+    assert_eq!(
+        rig.read(mode_idx, |c, _| c.mode_for_test()),
+        gertie_core::PermissionMode::Supervised,
+        "Full access was NOT switched on"
+    );
+    assert!(rig.read(mode_idx, |c, _| {
+        c.pending_card_index_for_test("mode_confirm").is_some()
+    }));
+    // The desktop button on the very same card still works, proving the card is live.
+    let mode_index = rig
+        .read(mode_idx, |c, _| {
+            c.pending_card_index_for_test("mode_confirm")
+        })
+        .unwrap();
+    rig.act(mode_idx, |window, cx| {
+        window.click(
+            gpui_kit::SharedString::from(format!("approve-{mode_index}")),
+            cx,
+        )
+    });
+    assert_eq!(
+        rig.read(mode_idx, |c, _| c.mode_for_test()),
+        gertie_core::PermissionMode::FullAccess,
+        "desktop Approve still switches Full access after the 409"
+    );
+
+    let d_skill = rig.detail("skill-chat");
+    let skill_card = remote_card(&d_skill, "propose_skill");
+    assert_eq!(skill_card["remote_answerable"], false);
+    assert!(
+        skill_card["read_only_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Answer in Gertie")
+    );
+    let skill_answer = rig.answer(
+        "skill-chat",
+        skill_card,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(skill_answer.status, 409);
+    assert!(
+        !ws_path.join(".gertie/skills/release/SKILL.md").exists(),
+        "POST never saves a skill"
+    );
+    let all = changes
+        .changes_in(&gertie_core::SkillRoot::project(&ws_path))
+        .expect("skill changes");
+    assert_eq!(all.len(), 1, "exactly one skill change proposed");
+    assert_eq!(
+        all[0].outcome,
+        gertie_core::Outcome::Proposed,
+        "POST never changes the skill's outcome"
+    );
+
+    let d_post = rig.detail("post-chat");
+    let post_card = remote_card(&d_post, "nostr_post");
+    assert_eq!(post_card["remote_answerable"], false);
+    assert!(
+        post_card["read_only_reason"]
+            .as_str()
+            .unwrap()
+            .contains("Answer in Gertie")
+    );
+    let post_answer = rig.answer(
+        "post-chat",
+        post_card,
+        serde_json::json!({ "action": "approve" }),
+    );
+    assert_eq!(post_answer.status, 409, "nostr_post POST must be 409");
+    assert!(
+        !posted.load(std::sync::atomic::Ordering::SeqCst),
+        "POST never published the note"
+    );
+    assert!(rig.read(post_idx, |c, _| {
+        c.pending_card_index_for_test("nostr_post").is_some()
+    }));
+}
+
+/// Spec line 107: steer while streaming joins the turn; send at rest
+/// starts a turn on an existing session (not a new session).
+#[test]
+fn remote_steer_while_streaming_and_send_at_rest() {
+    let mut rig = RemoteRig::new();
+    // Step 0: 2400 bytes -> 150 chunks x 16ms = ~2.4s of streaming, long
+    // enough to steer into deterministically. Step 1: plain follow-up reply.
+    // Step 2: third message at rest.
+    let long_text = "first reply keeps streaming ".repeat(100);
+    let scen_text = format!(
+        "[[steps]]\ntext = '{long_text}'\n\n[[steps]]\ntext = 'After steering.'\n\n[[steps]]\ntext = 'Third reply.'\n"
+    );
+    let (provider, scen) = replay_for("steer", &scen_text);
+    rig.hold.push(scen);
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    rig.hold.push(ws);
+    let idx = rig.add_window("steer-chat", Some(provider), None, Vec::new(), &ws_path);
+
+    // Spec line 24: a never-sent blank tab has no session row, so a phone
+    // send returns 409 and creates nothing.
+    let blank = rig.post(
+        "/api/chats/steer-chat/steer",
+        serde_json::json!({ "text": "start from phone" }),
+    );
+    assert_eq!(
+        blank.status, 409,
+        "blank tab without session is 409: {}",
+        blank.body
+    );
+    assert!(
+        rig.read(idx, |c, _| c.session_id()).is_none(),
+        "no session created on blank tab"
+    );
+
+    // Start the first turn from the desktop composer; session exists.
+    rig.act(idx, |window, cx| {
+        window.input("start on desktop", cx);
+        window.press("enter", cx);
+    });
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.read(idx, |c, _| c.streaming_state_for_test())
+        }),
+        "turn is streaming after desktop send"
+    );
+    let session = rig
+        .read(idx, |c, _| c.session_id())
+        .expect("session created");
+
+    // Steer mid-stream through the bridge: joins the running turn.
+    let steered = rig.post(
+        "/api/chats/steer-chat/steer",
+        serde_json::json!({ "text": "steer from phone mid-turn" }),
+    );
+    assert_eq!(steered.status, 200, "steer failed: {}", steered.body);
+    assert!(
+        rig.read(idx, |c, _| c.steers_in_flight_for_test())
+            .iter()
+            .any(|t| t == "steer from phone mid-turn"),
+        "steer joined the running turn's in-flight steer list"
+    );
+    assert_eq!(
+        rig.read(idx, |c, _| c.session_id()),
+        Some(session),
+        "still same session"
+    );
+
+    assert!(
+        wait_until(&mut rig, 20, |rig| {
+            !rig.read(idx, |c, _| c.streaming_state_for_test())
+        }),
+        "turn finished after steering"
+    );
+
+    // At rest again: another send reuses the existing session and starts a turn.
+    let again = rig.post(
+        "/api/chats/steer-chat/steer",
+        serde_json::json!({ "text": "another message at rest" }),
+    );
+    assert_eq!(again.status, 200, "send at rest failed: {}", again.body);
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.read(idx, |c, _| {
+                !c.streaming_state_for_test() && c.session_id() == Some(session)
+            }) && rig
+                .store
+                .load_messages(session)
+                .unwrap()
+                .iter()
+                .any(|m| m.content.contains("another message at rest"))
+        }),
+        "second message landed on the existing session"
+    );
+
+    // Slash commands and empty text never reach the model from the phone.
+    let slash = rig.post(
+        "/api/chats/steer-chat/steer",
+        serde_json::json!({ "text": "/learn something" }),
+    );
+    assert_eq!(slash.status, 400, "slash commands are desktop-only");
 }

@@ -30,6 +30,9 @@ use std::sync::Arc;
 
 pub struct WorkspaceView {
     boot: Arc<Bootstrap>,
+    remote_chat_ids: std::collections::HashMap<gpui_kit::EntityId, String>,
+    remote_next_id: u64,
+    remote_housekeeping_started: bool,
     tabs: Vec<TabState>,
     active: usize,
     /// Worktree names are stable across runs (`tab-0`, `tab-1`, …) so
@@ -200,6 +203,9 @@ impl WorkspaceView {
         let mut this = Self {
             boot,
             tabs: Vec::new(),
+            remote_chat_ids: std::collections::HashMap::new(),
+            remote_next_id: 1,
+            remote_housekeeping_started: false,
             active: 0,
             next_worktree: 0,
             shown: None,
@@ -258,6 +264,7 @@ impl WorkspaceView {
             this.set_focused(window.is_window_active());
         })
         .detach();
+        this.start_remote_housekeeping(cx);
         this
     }
 
@@ -399,6 +406,7 @@ impl WorkspaceView {
         // which conversation). An off-screen view's other repaints
         // must not redraw the window.
         cx.observe_in(&view, window, |this, view, window, cx| {
+            this.sync_remote_views(cx);
             let watched = this
                 .tabs
                 .get(this.active)
@@ -493,6 +501,64 @@ impl WorkspaceView {
         cx.defer(move |cx| view.update(cx, |chat, cx| chat.warn(&text, cx)));
     }
 
+    fn start_remote_housekeeping(&mut self, cx: &mut Context<Self>) {
+        if self.remote_housekeeping_started {
+            return;
+        }
+        self.remote_housekeeping_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        this.sync_remote_views(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn sync_remote_views(&mut self, cx: &mut Context<Self>) {
+        let running = crate::remote::global_controller(cx)
+            .is_some_and(|c| c.update(cx, |c, _| c.is_running()));
+        if !running {
+            return;
+        }
+        let live: std::collections::HashSet<gpui_kit::EntityId> =
+            self.tabs.iter().map(|tab| tab.view.entity_id()).collect();
+        self.remote_chat_ids.retain(|id, _| live.contains(id));
+        let next_id = &mut self.remote_next_id;
+        let pairs: Vec<(String, Entity<ChatView>)> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let eid = tab.view.entity_id();
+                let chat_id = self
+                    .remote_chat_ids
+                    .entry(eid)
+                    .or_insert_with(|| {
+                        let id = *next_id;
+                        *next_id += 1;
+                        format!("tab-{id}")
+                    })
+                    .clone();
+                (chat_id, tab.view.clone())
+            })
+            .collect();
+        if let Some(controller) = crate::remote::global_controller(cx) {
+            controller.update(cx, |c, cx| {
+                c.sync_views(pairs, cx);
+            });
+        }
+    }
+
     fn reload_and_apply(&mut self, cx: &mut Context<Self>) {
         let servers_changed = match self.boot.reload() {
             Ok(changed) => changed,
@@ -504,6 +570,23 @@ impl WorkspaceView {
             }
         };
         self.apply_settings_to_chats(cx);
+        {
+            let cfg = self.boot.live_config();
+            let config_path = self.boot.config_path.clone();
+            if let Some(controller) = crate::remote::global_controller(cx) {
+                controller.update(cx, |c, cx| {
+                    c.config_path = config_path;
+                    c.reconcile_config(
+                        cfg.remote.enabled,
+                        cfg.remote.port,
+                        cfg.remote.device_name.as_deref(),
+                        cx,
+                    );
+                });
+            }
+        }
+        self.start_remote_housekeeping(cx);
+        self.sync_remote_views(cx);
         if servers_changed {
             // MCP servers can take tens of seconds to start: they
             // connect off the UI thread, and every chat takes their
@@ -1230,6 +1313,7 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.sync_remote_views(cx);
         // Each view's attention, by the pure state machine; the shown
         // view has nothing unseen.
         let mut attention = Vec::with_capacity(self.tabs.len());
@@ -1377,6 +1461,9 @@ mod tests {
                 ..template
             }),
             tabs: Vec::new(),
+            remote_chat_ids: std::collections::HashMap::new(),
+            remote_next_id: 1,
+            remote_housekeeping_started: false,
             active: 0,
             next_worktree: 0,
             shown: None,

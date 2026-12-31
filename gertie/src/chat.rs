@@ -13,6 +13,7 @@ pub mod memory_panel;
 pub mod panes;
 pub mod pill;
 pub mod plan_view;
+pub mod remote;
 mod retry;
 pub mod sent_view;
 pub mod shape;
@@ -2104,6 +2105,37 @@ impl ChatView {
             .collect()
     }
 
+    /// Every tool card as `(name, status word, result text when done)`.
+    pub fn tool_card_states_for_test(&self) -> Vec<(String, &'static str, Option<String>)> {
+        self.turns
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Tool { call, status, .. } => Some(match status {
+                    ToolStatus::Pending(_) => (call.name.clone(), "pending", None),
+                    ToolStatus::Running => (call.name.clone(), "running", None),
+                    ToolStatus::Done(result) => (call.name.clone(), "done", Some(result.clone())),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Types into a card's reply field the way a person at the keyboard does.
+    pub fn set_approval_reply_for_test(
+        &mut self,
+        index: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(input) = self.approval_replies.get(&index) {
+            let input = input.clone();
+            input.update(cx, |state, cx| {
+                state.set_value(text.to_string(), window, cx)
+            });
+        }
+    }
+
     /// Fills the in-memory history with `pairs` user/assistant pairs
     /// of `chars` characters each, for tests (what /compact selects from).
     pub fn fill_history_for_test(&mut self, pairs: usize, chars: usize) {
@@ -2176,6 +2208,17 @@ impl ChatView {
         self.tool_face_for(index, call)
             .2
             .map(|patch| (patch.adds, patch.removes))
+    }
+
+    /// Attaches a memory store to a window built without one, for tests.
+    pub fn set_memory_for_test(
+        &mut self,
+        store: Option<Arc<gertie_core::MemoryStore>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.memory_store = store.clone();
+        self.memory_enabled = store.is_some();
+        cx.notify();
     }
 
     /// Puts a memory proposal up for review, the settle's own card
@@ -5933,12 +5976,31 @@ impl ChatView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         window.focus(&self.input.read(cx).focus_handle(cx), cx);
 
+        self.dispatch_user_text(text, &typed, Some(window), cx);
+    }
+
+    /// `send`'s non-window message-acceptance block: queues drain into
+    /// the message, the session row exists (or is born), and
+    /// `deliver_message` persists and starts the turn. Shared by `send`
+    /// and `submit_remote_text` so persistence cannot drift (#65).
+    fn dispatch_user_text(
+        &mut self,
+        text: String,
+        typed: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         // Attachments split three ways at send: text files join the
         // message text (record and wire stay identical), binary bytes
         // become storage markers for the DB and data URLs for the wire
         //, the wire text itself stays clean, the model gets files as
         // typed blocks.
-        let (inline, markers, images) = self.take_attachments();
+        let (inline, markers, images) = if window.is_some() {
+            self.take_attachments()
+        } else {
+            // Remote sends never touch desktop composer attachments.
+            (String::new(), String::new(), Vec::new())
+        };
         let text = format!("{text}{inline}");
         let stored = format!("{text}{markers}");
         // A held queue (a stopped turn's, or one a restart found) goes
@@ -5955,13 +6017,17 @@ impl ChatView {
             }
             None => (text, stored, images),
         };
-        if self.session_id.is_none() && self.home.worktree && self.shows_home() {
+        if self.session_id.is_none()
+            && self.home.worktree
+            && self.shows_home()
+            && let Some(window) = window
+        {
             let first = FirstMessage {
                 text,
                 stored,
                 images,
             };
-            return self.leave_home(typed, first, window, cx);
+            return self.leave_home(typed.to_string(), first, window, cx);
         }
         // First message of a chat: the session is born here, titled by
         // what was typed, the invocation, not the expansion.
@@ -5984,6 +6050,54 @@ impl ChatView {
             }
         };
         self.deliver_message(session_id, text, stored, images, cx);
+    }
+
+    /// Sends words from a paired remote device (#65) with no window:
+    /// mid-turn they steer (or queue when the turn can't take them),
+    /// at rest they go straight to the model on the existing session.
+    /// Never touches `self.input` or window focus.
+    pub fn submit_remote_text(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let text = gertie_core::strip_invisible(&text).trim().to_string();
+        if text.is_empty() {
+            return Err("Message is empty.".into());
+        }
+        if text.starts_with('/') {
+            return Err("Slash commands are desktop-only".into());
+        }
+        let Some(session_id) = self.session_id else {
+            return Err("This chat has no session yet. Send its first message in Gertie.".into());
+        };
+        self.recall = None;
+        if self.is_streaming() {
+            if !self.steer(text.clone()) {
+                self.store
+                    .enqueue_followup(session_id, &text)
+                    .map_err(|error| format!("Could not queue the message: {error}"))?;
+                self.sync_queue();
+            }
+            cx.notify();
+            return Ok(());
+        }
+        self.queue_or_send(text, cx)
+    }
+
+    /// At-rest send from a remote device: shares `dispatch_user_text`
+    /// with the composer's `send`, and wakes a settled chat like opening
+    /// it does.
+    pub(crate) fn queue_or_send(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(session_id) = self.session_id {
+            let _ = self.store.set_session_settled(session_id, false);
+        }
+        self.dispatch_user_text(text.clone(), &text, None, cx);
+        Ok(())
     }
 
     /// The common tail of a real send: the row persists, the ledger
@@ -6111,7 +6225,7 @@ impl ChatView {
     /// Hands words to the running turn and tracks them until the loop
     /// confirms they joined (`on_steered`). False when no turn can take
     /// them: the caller queues instead, nothing is dropped.
-    fn steer(&mut self, text: String) -> bool {
+    pub(crate) fn steer(&mut self, text: String) -> bool {
         match &self.steer_tx {
             Some(steer_tx) if steer_tx.send(text.clone()).is_ok() => {
                 self.steers_in_flight.push(text);
@@ -9084,7 +9198,7 @@ fn turn_from_row(row: &gertie_core::Message) -> Option<Turn> {
 
 /// The footer's word for a mode, the enum's snake_case config
 /// spelling, spoken the way the UI speaks.
-fn mode_label(mode: PermissionMode) -> &'static str {
+pub fn mode_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Supervised => "supervised",
         PermissionMode::AcceptEdits => "accept edits",

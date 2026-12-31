@@ -56,6 +56,10 @@ assets = [
 [dependencies]
 # Shell-style splitting for the MCP form's command and env fields (#166).
 shlex = "2"
+# Remote access web page (#65): loopback HTTP server, paired devices only.
+axum = "0.8"
+# OS randomness for pairing codes and session tokens (#65).
+getrandom = "0.3"
 # The nostr pairing link as a QR code a signer app can scan (#108).
 qrcode = { version = "0.14", default-features = false }
 gertie-core = { workspace = true }
@@ -78,7 +82,7 @@ rust-embed = { version = "8.7.2", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "macros"] }
+tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "net", "time", "io-util"] }
 toml = "0.9"
 # The doctor's opt-in update check: same gpui-pre-reqwest fork as the
 # tools (one TLS stack in the binary), blocking because doctor is a
@@ -101,6 +105,11 @@ ttf-parser = "0.25"
 notify-rust = "4"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+# Drive the axum router in-process in remote server tests (#65).
+tower = { version = "0.5", features = ["util"] }
+# Read response bodies in remote server tests (#65).
+http-body-util = "0.1"
 # The headless UI harness: window.input()/press() to drive the real
 # widget tree without a display.
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }

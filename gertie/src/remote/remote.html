@@ -1,0 +1,1098 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Gertie</title>
+<style>
+:root {
+  --rail: #F3F0E8;
+  --paper: #F3F0E8;
+  --raised: #FBFAF6;
+  --line: #E2DDD1;
+  --text: #1D1C1A;
+  --muted: #6B675E;
+  --vermilion: #B5432A;
+  --ink: #1C1B19;
+  --ink-raised: #23221F;
+  --ink-line: #34312C;
+  --ink-text: #EDE9DF;
+  --ink-muted: #A39E92;
+  --serif: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --rail: #0E0F11;
+    --paper: #1A1B1E;
+    --raised: #202226;
+    --line: #26282D;
+    --text: #E7E5E0;
+    --muted: #8B8E94;
+    --vermilion: #E0704F;
+    --ink: #131417;
+    --ink-raised: #17181C;
+    --ink-line: #26282D;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.5;
+  overflow: hidden;
+}
+button, input, textarea { font: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.hidden { display: none !important; }
+.muted { color: var(--muted); }
+
+/* Top bar */
+.topbar {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  padding-top: env(safe-area-inset-top);
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+  flex-shrink: 0;
+}
+.topbar h1 {
+  font-family: var(--serif);
+  font-weight: 500;
+  font-size: 19px;
+  margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+.back-btn {
+  display: none;
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  min-height: 44px;
+  padding: 0 12px;
+}
+.icon-btn {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 8px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+.conn-dot.live { background: #57A06A; }
+
+/* Shell */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr);
+  height: calc(100dvh - 52px);
+}
+.sidebar {
+  background: var(--rail);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  padding: 12px 10px calc(16px + env(safe-area-inset-bottom));
+}
+.ws-group { margin-bottom: 16px; }
+.ws-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.chat-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 10px 10px;
+  margin-bottom: 4px;
+  color: var(--text);
+  min-height: 44px;
+}
+.chat-item.active { background: var(--raised); border-color: var(--line); }
+.chat-item .row1 { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-item .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.chat-item .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin-top: 3px; flex-wrap: wrap; }
+.chat-item .face { font-style: italic; }
+
+.badge-need {
+  display: inline-block;
+  background: var(--vermilion);
+  color: #FBFAF6;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+@media (prefers-color-scheme: dark) { .badge-need { color: #131417; } }
+
+/* Conversation column */
+.conversation {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--paper);
+}
+.chat-head {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.chat-head .mode-pill {
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 1px 9px;
+}
+.chat-head .face-line { font-family: var(--serif); font-style: italic; color: var(--muted); font-size: 14px; }
+.transcript {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 18px 12px;
+}
+.transcript-inner { max-width: 760px; margin: 0 auto; }
+
+.msg { margin: 0 0 18px; }
+.msg.user .bubble {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 11px 14px;
+  max-width: 88%;
+  margin-left: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg.user { display: flex; flex-direction: column; align-items: flex-end; }
+.msg.user .stamp { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; gap: 6px; align-items: center; }
+.msg.assistant .prose {
+  font-family: var(--serif);
+  font-size: 17px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg.assistant .who { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.07em; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
+.checkpoint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  margin: 0 0 6px;
+}
+.checkpoint::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.reasoning {
+  font-family: var(--serif);
+  font-style: italic;
+  color: var(--muted);
+  border-left: 2px solid var(--line);
+  padding: 6px 12px;
+  margin: 0 0 14px;
+}
+
+/* Tool and work cards */
+.card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  margin: 0 0 10px;
+  overflow: hidden;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.card-label { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.card-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.card-body { padding: 0 12px 12px; font-size: 13px; }
+.card-body pre {
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  background: var(--ink);
+  color: var(--ink-text);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cmd-block {
+  background: var(--ink);
+  color: var(--ink-text);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff {
+  font-family: var(--mono);
+  font-size: 12px;
+  background: var(--ink);
+  color: var(--ink-body, #C9CCD1);
+  border-radius: 8px;
+  padding: 8px 0;
+  margin-bottom: 8px;
+  overflow-x: auto;
+}
+.diff-line { padding: 1px 12px; white-space: pre; }
+.diff-line.add { background: rgba(87, 160, 106, 0.18); color: #BCD2EF; }
+.diff-line.remove { background: rgba(229, 84, 75, 0.16); color: #EFC3C0; }
+.diff-summary { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.outcome { font-size: 12.5px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; }
+.ro-note { font-size: 12px; color: var(--muted); margin-top: 6px; font-style: italic; }
+
+.ask-question { font-family: var(--serif); font-size: 17px; margin: 4px 0 10px; }
+.reasoning { font-family: var(--serif); font-style: italic; color: var(--muted); font-size: 14px; margin: 10px 0 14px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.chip {
+  background: var(--paper);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 9px 14px;
+  min-height: 44px;
+  text-align: left;
+}
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.btn {
+  border: 1px solid var(--text);
+  background: var(--text);
+  color: var(--paper);
+  border-radius: 8px;
+  padding: 9px 16px;
+  min-height: 44px;
+  font-weight: 600;
+}
+.btn.secondary { background: transparent; color: var(--text); border-color: var(--line); }
+.deny-row { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.deny-row input, .reply-row input {
+  flex: 1;
+  min-width: 160px;
+  min-height: 44px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--text);
+}
+.steps { margin: 4px 0 8px; padding-left: 0; list-style: none; }
+.steps li { padding: 3px 0; font-size: 13px; }
+.steps li .st { color: var(--muted); font-size: 11px; margin-right: 8px; text-transform: uppercase; }
+.plan-box {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.plan-head { font-family: var(--serif); font-weight: 600; margin-bottom: 4px; }
+
+/* Composer */
+.composer-wrap {
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  flex-shrink: 0;
+}
+.composer { max-width: 760px; margin: 0 auto; }
+.composer textarea {
+  width: 100%;
+  min-height: 48px;
+  max-height: 140px;
+  resize: vertical;
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.composer-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 8px; }
+.composer-hint { font-size: 12px; color: var(--muted); }
+.err-banner {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+.empty {
+  text-align: center;
+  color: var(--muted);
+  padding: 48px 20px;
+}
+.empty h2 { font-family: var(--serif); font-weight: 500; color: var(--text); margin: 0 0 8px; }
+.empty p { margin: 0 0 12px; }
+
+/* Work strip / sheet */
+.work-strip {
+  border-top: 1px solid var(--ink-line);
+  background: var(--ink);
+  color: var(--ink-text);
+  flex-shrink: 0;
+}
+.work-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: transparent;
+  color: var(--ink-text);
+  border: 0;
+  min-height: 44px;
+  padding: 8px 16px;
+  font-size: 13px;
+  text-align: left;
+}
+.work-toggle .left { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-body {
+  max-height: 42dvh;
+  overflow-y: auto;
+  padding: 4px 16px calc(16px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--ink-line);
+}
+.work-body .card { background: var(--ink-raised); border-color: var(--ink-line); color: var(--ink-text); }
+.work-body .card-status, .work-body .outcome, .work-body .ro-note, .work-body .diff-summary { color: var(--ink-muted); }
+.work-body .card-body pre { background: var(--ink); }
+.work-body .chip { background: var(--ink); color: var(--ink-text); border-color: var(--ink-line); }
+.work-body .btn.secondary { color: var(--ink-text); border-color: var(--ink-line); }
+.work-body input { background: var(--ink) !important; color: var(--ink-text) !important; border-color: var(--ink-line) !important; }
+
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  .sidebar { border-right: 0; }
+  body.has-open .sidebar { display: none; }
+  body:not(.has-open) .conversation { display: none; }
+  body.has-open .back-btn { display: inline-block; }
+  .back-btn { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <button id="back-btn" class="back-btn" type="button" aria-label="Back to chats">Chats</button>
+  <h1 id="top-title">Gertie</h1>
+  <span id="conn-dot" class="conn-dot" aria-hidden="true"></span>
+  <span id="conn-label" class="muted" style="font-size:12px">Connecting</span>
+  <button id="notif-btn" class="icon-btn hidden" type="button">Notify</button>
+</header>
+
+<div class="layout">
+  <aside id="sidebar" class="sidebar" aria-label="Open chats">
+    <div id="chat-list"></div>
+  </aside>
+
+  <section id="conversation" class="conversation" aria-label="Conversation">
+    <div id="chat-head" class="chat-head hidden">
+      <strong id="head-title"></strong>
+      <span id="head-mode" class="mode-pill"></span>
+      <span id="head-face" class="face-line"></span>
+    </div>
+    <div id="transcript" class="transcript">
+      <div id="transcript-inner" class="transcript-inner">
+        <div class="empty">
+          <h2 id="empty-title">Chats open in Gertie appear here.</h2>
+          <p id="empty-sub">Start a chat in Gertie on this computer, then tap it in the list.</p>
+        </div>
+      </div>
+    </div>
+
+    <div id="work-strip" class="work-strip hidden">
+      <button id="work-toggle" class="work-toggle" type="button" aria-expanded="false">
+        <span id="work-toggle-label" class="left">Work</span>
+        <span id="work-toggle-arrow" aria-hidden="true">▴</span>
+      </button>
+      <div id="work-body" class="work-body hidden"></div>
+    </div>
+
+    <div id="composer-wrap" class="composer-wrap hidden">
+      <div class="composer">
+        <div id="err-banner" class="err-banner hidden" role="alert"></div>
+        <textarea id="steer-input" rows="1" placeholder="Message this chat" aria-label="Message this chat"></textarea>
+        <div class="composer-bar">
+          <span id="steer-hint" class="composer-hint">Sent to this chat</span>
+          <button id="send-btn" class="btn" type="button">Send</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var state = {
+    chats: [],
+    details: {},
+    openId: null,
+    connected: false,
+    lastSeq: 0,
+    workOpen: false,
+    es: null,
+    seenAsks: {},
+    seenFinished: {},
+    primed: false,
+    detailInFlight: false,
+    listInFlight: false
+  };
+
+  function el(id) { return document.getElementById(id); }
+  function node(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = String(text);
+    return n;
+  }
+
+  function setConn(ok, text) {
+    state.connected = ok;
+    el('conn-dot').className = ok ? 'conn-dot live' : 'conn-dot';
+    el('conn-label').textContent = text || (ok ? 'Live' : 'Reconnecting');
+  }
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.credentials = 'same-origin';
+    if (opts.json !== undefined) {
+      opts.method = opts.method || 'POST';
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = JSON.stringify(opts.json);
+    }
+    return fetch(path, opts).then(function (r) {
+      if (r.status === 401) {
+        location.replace('/pair');
+        return Promise.reject(new Error('Not paired.'));
+      }
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) {
+          var err = new Error(j.error || ('Request failed (' + r.status + ')'));
+          err.status = r.status;
+          throw err;
+        }
+        return j;
+      });
+    });
+  }
+
+  function showError(msg) {
+    var box = el('err-banner');
+    if (!msg) { box.classList.add('hidden'); box.textContent = ''; return; }
+    box.textContent = msg;
+    box.classList.remove('hidden');
+  }
+
+  function upsertDetail(detail) {
+    if (!detail || !detail.summary) return;
+    var id = detail.summary.id;
+    state.details[id] = detail;
+    state.chats = state.chats.filter(function (c) { return c.id !== id; });
+    state.chats.push(detail.summary);
+    sortChats();
+    noticeTransitions(detail);
+  }
+
+  function removeMissing(ids) {
+    var keep = {};
+    ids.forEach(function (id) { keep[id] = true; });
+    Object.keys(state.details).forEach(function (id) {
+      if (!keep[id]) delete state.details[id];
+    });
+  }
+
+  function sortChats() {
+    state.chats.sort(function (a, b) {
+      if (!!b.needs_you !== !!a.needs_you) return b.needs_you ? 1 : -1;
+      return String(a.workspace).localeCompare(String(b.workspace)) || String(a.title).localeCompare(String(b.title));
+    });
+  }
+
+  // Browser notifications: "Gertie needs you" when a new ask arrives,
+  // and when a turn finishes while the page is hidden.
+  function setupNotifications() {
+    if (!('Notification' in window)) return;
+    if (Notification.permission === 'default') {
+      el('notif-btn').classList.remove('hidden');
+    }
+    el('notif-btn').addEventListener('click', function () {
+      Notification.requestPermission().then(function (perm) {
+        if (perm !== 'default') el('notif-btn').classList.add('hidden');
+      }).catch(function () {});
+    });
+  }
+
+  function notify(title, body) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    try {
+      var n = new Notification(title, { body: body || '', tag: 'gertie-' + title });
+      n.onclick = function () { window.focus(); n.close(); };
+    } catch (e) {}
+  }
+
+  function noticeTransitions(detail) {
+    var id = detail.summary.id;
+    var title = detail.summary.title || 'Gertie';
+    var pendingIds = {};
+    detail.cards.forEach(function (c) {
+      if (c.remote_answerable) {
+        pendingIds[id + ':' + c.call_id] = true;
+      }
+    });
+    Object.keys(pendingIds).forEach(function (key) {
+      if (!state.seenAsks[key]) {
+        state.seenAsks[key] = true;
+        if (state.primed) {
+          var label = (detail.summary.needs_you && detail.cards.filter(function (c) { return c.remote_answerable; })[0] || {}).label || '';
+          notify('Gertie needs you', title + (label ? ' · ' + label : ''));
+        }
+      }
+    });
+
+    if (!state.seenFinished[id]) state.seenFinished[id] = { wasStreaming: !!detail.summary.streaming };
+    var rec = state.seenFinished[id];
+    if (rec.wasStreaming && !detail.summary.streaming && !detail.summary.needs_you) {
+      if (state.primed && document.visibilityState === 'hidden') {
+        notify('Gertie finished', title + ' is ready.');
+      }
+    }
+    rec.wasStreaming = !!detail.summary.streaming;
+  }
+
+  function renderSidebar() {
+    var list = el('chat-list');
+    list.textContent = '';
+    if (state.chats.length === 0) {
+      list.appendChild(node('div', 'empty', 'No chats are open in Gertie right now.'));
+      return;
+    }
+    var groups = {};
+    var order = [];
+    state.chats.forEach(function (c) {
+      var ws = c.workspace || 'workspace';
+      if (!groups[ws]) { groups[ws] = []; order.push(ws); }
+      groups[ws].push(c);
+    });
+    order.forEach(function (ws) {
+      var g = node('div', 'ws-group');
+      var head = node('div', 'ws-head');
+      head.appendChild(node('span', '', ws));
+      head.appendChild(node('span', '', String(groups[ws].length)));
+      g.appendChild(head);
+      groups[ws].forEach(function (c) {
+        var btn = node('button', 'chat-item' + (c.id === state.openId ? ' active' : ''));
+        btn.type = 'button';
+        var r1 = node('div', 'row1');
+        r1.appendChild(node('span', 'title', c.title || 'Untitled'));
+        if (c.needs_you) r1.appendChild(node('span', 'badge-need', 'Needs you'));
+        btn.appendChild(r1);
+        var meta = node('div', 'meta');
+        meta.appendChild(node('span', '', c.mode || ''));
+        meta.appendChild(node('span', 'face', c.face || ''));
+        if (c.streaming) meta.appendChild(node('span', '', 'working'));
+        btn.appendChild(meta);
+        btn.addEventListener('click', function () { openChat(c.id); });
+        g.appendChild(btn);
+      });
+      list.appendChild(g);
+    });
+  }
+
+  function makeCard(c, isPending) {
+    var card = node('div', 'card');
+    var head = node('div', 'card-head');
+    head.appendChild(node('span', 'card-label', c.label || c.name));
+    var statusText = c.status === 'pending' ? 'Needs you' : (c.status === 'running' ? 'Running' : (c.outcome || 'Done'));
+    var statusNode = node('span', 'card-status', statusText);
+    if (c.status === 'pending') statusNode.className = 'badge-need';
+    head.appendChild(statusNode);
+    card.appendChild(head);
+
+    var body = node('div', 'card-body');
+    if (c.card_kind === 'ask_user' || c.ask_question) {
+      body.appendChild(node('div', 'ask-question', c.ask_question || c.label));
+    } else if (c.arguments) {
+      body.appendChild(node('div', 'cmd-block', c.arguments));
+    }
+
+    if (c.diff && c.diff.length) {
+      var adds = c.diff_adds || 0;
+      var rems = c.diff_removes || 0;
+      var summary = '+' + adds + ' / -' + rems + (c.diff_omitted ? ' (' + c.diff_omitted + ' more lines not shown)' : '');
+      body.appendChild(node('div', 'diff-summary', summary));
+      var diffBox = node('div', 'diff');
+      c.diff.forEach(function (line) {
+        var prefix = line.kind === 'add' ? '+ ' : (line.kind === 'remove' ? '- ' : '  ');
+        diffBox.appendChild(node('div', 'diff-line ' + (line.kind || 'ctx'), prefix + line.text));
+      });
+      body.appendChild(diffBox);
+    }
+
+    (c.memory_lines || []).forEach(function (line) {
+      body.appendChild(node('div', 'outcome', line));
+    });
+    (c.lines || []).forEach(function (line) {
+      body.appendChild(node('div', 'outcome', line));
+    });
+    if (c.plan_steps && c.plan_steps.length) {
+      var ul = node('ul', 'steps');
+      c.plan_steps.forEach(function (s) {
+        var li = node('li');
+        li.appendChild(node('span', 'st', s.state || 'to do'));
+        li.appendChild(document.createTextNode(s.text || ''));
+        ul.appendChild(li);
+      });
+      body.appendChild(ul);
+    }
+
+    if (c.status === 'done' && c.outcome) {
+      body.appendChild(node('div', 'outcome', c.outcome));
+    }
+
+    if (isPending || c.status === 'pending' || (c.read_only_reason && c.card_kind === 'read_only')) {
+      if (c.remote_answerable) {
+        if (c.card_kind === 'ask_user') {
+          if (c.ask_options && c.ask_options.length) {
+            var chips = node('div', 'chips');
+            c.ask_options.forEach(function (opt) {
+              var chip = node('button', 'chip', opt);
+              chip.type = 'button';
+              chip.addEventListener('click', function () { answerCard(c, { action: 'reply', text: opt }); });
+              chips.appendChild(chip);
+            });
+            body.appendChild(chips);
+          }
+          if (c.ask_allow_custom || !c.ask_options.length) {
+            body.appendChild(makeReplyRow(c));
+          }
+          var dismissRow = node('div', 'btn-row');
+          var dismiss = node('button', 'btn secondary', 'Dismiss');
+          dismiss.type = 'button';
+          dismiss.addEventListener('click', function () { answerCard(c, { action: 'approve' }); });
+          dismissRow.appendChild(dismiss);
+          body.appendChild(dismissRow);
+        } else if (c.card_kind === 'memory') {
+          var mrow = node('div', 'btn-row');
+          var keep = node('button', 'btn', 'Keep');
+          keep.type = 'button';
+          keep.addEventListener('click', function () { answerCard(c, { action: 'approve' }); });
+          mrow.appendChild(keep);
+          var letgo = node('button', 'btn secondary', 'Let go');
+          letgo.type = 'button';
+          letgo.addEventListener('click', function () { answerCard(c, { action: 'deny' }); });
+          mrow.appendChild(letgo);
+          body.appendChild(mrow);
+        } else {
+          var row = node('div', 'btn-row');
+          var approveLabel = c.card_kind === 'plan' ? 'Approve plan' : 'Approve';
+          var approve = node('button', 'btn', approveLabel);
+          approve.type = 'button';
+          approve.addEventListener('click', function () { answerCard(c, { action: 'approve' }); });
+          row.appendChild(approve);
+          var deny = node('button', 'btn secondary', 'Deny');
+          deny.type = 'button';
+          deny.addEventListener('click', function () { answerCard(c, { action: 'deny' }); });
+          row.appendChild(deny);
+          body.appendChild(row);
+
+          var drow = node('div', 'deny-row');
+          var input = document.createElement('input');
+          input.type = 'text';
+          input.placeholder = c.card_kind === 'plan' ? 'What to change' : 'Reason (optional)';
+          input.setAttribute('aria-label', c.card_kind === 'plan' ? 'What to change' : 'Reason');
+          var sendReason = node('button', 'btn secondary', 'Deny with reason');
+          sendReason.type = 'button';
+          sendReason.addEventListener('click', function () {
+            answerCard(c, { action: 'deny', reason: input.value.trim() || null });
+          });
+          drow.appendChild(input);
+          drow.appendChild(sendReason);
+          body.appendChild(drow);
+        }
+      } else {
+        var reasonText = c.read_only_reason && c.read_only_reason.indexOf('Answer in Gertie') !== 0
+          ? 'Answer in Gertie · ' + c.read_only_reason
+          : (c.read_only_reason || 'Answer in Gertie');
+        body.appendChild(node('div', 'ro-note', reasonText));
+      }
+    }
+    card.appendChild(body);
+    return card;
+  }
+
+  function makeReplyRow(c) {
+    var row = node('div', 'reply-row btn-row');
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = 'Type a reply';
+    input.setAttribute('aria-label', 'Reply to question');
+    var btn = node('button', 'btn', 'Reply');
+    btn.type = 'button';
+    btn.addEventListener('click', function () {
+      if (input.value.trim()) answerCard(c, { action: 'reply', text: input.value.trim() });
+    });
+    input.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && input.value.trim()) answerCard(c, { action: 'reply', text: input.value.trim() });
+    });
+    row.appendChild(input);
+    row.appendChild(btn);
+    return row;
+  }
+
+  function answerCard(c, payload) {
+    if (!state.openId) return;
+    showError('');
+    var body = {
+      turn_index: c.turn_index,
+      call_id: c.call_id,
+      action: payload.action
+    };
+    if (payload.reason !== undefined && payload.reason !== null) body.reason = payload.reason;
+    if (payload.text !== undefined) body.text = payload.text;
+    api('/api/chats/' + encodeURIComponent(state.openId) + '/answer', { json: body })
+      .then(function () { return refreshDetail(state.openId); })
+      .catch(function (e) {
+        showError(e.message || 'Could not send that answer.');
+        refreshDetail(state.openId);
+      });
+  }
+
+  function renderDetail() {
+    var detail = state.openId ? state.details[state.openId] : null;
+    var hasOpen = !!state.openId;
+    document.body.className = hasOpen ? 'has-open' : '';
+    el('chat-head').classList.toggle('hidden', !detail);
+    el('composer-wrap').classList.toggle('hidden', !detail);
+    el('work-strip').classList.toggle('hidden', !detail);
+
+    var tInner = el('transcript-inner');
+    tInner.textContent = '';
+
+    if (!detail) {
+      var empty = node('div', 'empty');
+      empty.appendChild(node('h2', '', hasOpen ? 'That chat closed.' : 'Chats open in Gertie appear here.'));
+      empty.appendChild(node('p', '', hasOpen ? 'Pick another chat from the list.' : 'Start a chat in Gertie on this computer, then tap it in the list.'));
+      tInner.appendChild(empty);
+      el('top-title').textContent = 'Gertie';
+      return;
+    }
+
+    var s = detail.summary;
+    el('top-title').textContent = s.title || 'Gertie';
+    el('head-title').textContent = s.title || 'Untitled';
+    el('head-mode').textContent = s.mode || '';
+    el('head-face').textContent = (s.face || '') + (s.face_detail ? ' · ' + s.face_detail : '');
+    el('steer-hint').textContent = s.streaming ? 'Sends mid-turn to this chat' : 'Sends to this chat';
+    el('steer-input').placeholder = s.streaming ? 'Steer this chat' : 'Message this chat';
+
+    // Transcript order: messages in turn order, plus each card near its position.
+    var items = [];
+    detail.messages.forEach(function (m, i) {
+      items.push({ kind: 'msg', turn: typeof m.turn_index === 'number' ? m.turn_index : i, order: i, m: m });
+    });
+    detail.cards.forEach(function (c, i) {
+      items.push({ kind: 'card', turn: typeof c.turn_index === 'number' ? c.turn_index : i, order: i, c: c });
+    });
+    items.sort(function (a, b) {
+      if (a.turn !== b.turn) return a.turn - b.turn;
+      return (a.kind === 'msg' ? 0 : 1) - (b.kind === 'msg' ? 0 : 1) || a.order - b.order;
+    });
+
+    items.forEach(function (it) {
+      if (it.kind === 'msg') {
+        var m = it.m;
+        if (m.checkpoint) tInner.appendChild(node('div', 'checkpoint', 'Checkpoint'));
+        if (m.role === 'user') {
+          var u = node('div', 'msg user');
+          var st = node('div', 'stamp');
+          st.appendChild(node('span', '', 'You'));
+          if (m.mark) st.appendChild(node('span', '', '#' + m.mark));
+          u.appendChild(st);
+          u.appendChild(node('div', 'bubble', m.text));
+          tInner.appendChild(u);
+        } else if (m.role === 'assistant') {
+          var a = node('div', 'msg assistant');
+          var who = node('div', 'who', m.streaming ? 'Writing' : 'Gertie');
+          a.appendChild(who);
+          a.appendChild(node('div', 'prose', m.text));
+          tInner.appendChild(a);
+        }
+      } else {
+        // Pending asks show in the work strip (and inline for reading flow);
+        // cards already settled stay in the transcript as record.
+        if (!it.c.remote_answerable && it.c.status !== 'pending') {
+          tInner.appendChild(makeCard(it.c, false));
+        } else if (!it.c.remote_answerable && it.c.status === 'pending') {
+          tInner.appendChild(makeCard(it.c, true));
+        }
+      }
+    });
+
+    if (detail.thinking_tokens) {
+      tInner.appendChild(node('div', 'reasoning', 'Thinking… ' + detail.thinking_tokens + ' tokens'));
+    }
+    if (detail.queued && detail.queued.length) {
+      detail.queued.forEach(function (q) {
+        var qm = node('div', 'msg user');
+        qm.appendChild(node('div', 'stamp', 'Queued'));
+        qm.appendChild(node('div', 'bubble', q));
+        tInner.appendChild(qm);
+      });
+    }
+
+    // Work strip: pending asks and the live plan.
+    var work = el('work-body');
+    work.textContent = '';
+    var workCount = 0;
+    if (detail.plan && detail.plan.steps && detail.plan.steps.length) {
+      var pb = node('div', 'plan-box');
+      pb.appendChild(node('div', 'plan-head', detail.plan.headline || 'Plan'));
+      var ul = node('ul', 'steps');
+      detail.plan.steps.forEach(function (step) {
+        var li = node('li');
+        li.appendChild(node('span', 'st', step.state));
+        li.appendChild(document.createTextNode(step.text));
+        ul.appendChild(li);
+      });
+      pb.appendChild(ul);
+      work.appendChild(pb);
+      workCount++;
+    }
+    detail.cards.forEach(function (c) {
+      if (c.status === 'pending' && c.remote_answerable) {
+        work.appendChild(makeCard(c, true));
+        workCount++;
+      }
+    });
+    if (workCount === 0) {
+      work.appendChild(node('div', 'outcome', s.face_detail || (s.streaming ? 'Working…' : 'Nothing waiting on you.')));
+    }
+
+    var label = workCount > 0 ? (s.needs_you ? 'Needs you (' + workCount + ')' : 'Work · ' + workCount + ' item' + (workCount === 1 ? '' : 's')) : 'Work';
+    el('work-toggle-label').textContent = label;
+    var toggle = el('work-toggle');
+    toggle.style.color = s.needs_you ? 'var(--vermilion)' : '';
+    work.classList.toggle('hidden', !state.workOpen && !s.needs_you);
+    toggle.setAttribute('aria-expanded', work.classList.contains('hidden') ? 'false' : 'true');
+    el('work-toggle-arrow').textContent = work.classList.contains('hidden') ? '▴' : '▾';
+  }
+
+  function openChat(id) {
+    state.openId = id;
+    showError('');
+    renderSidebar();
+    if (id && state.details[id]) renderDetail(); else renderDetail();
+    if (id) {
+      refreshDetail(id).then(function () {
+        el('transcript').scrollTop = el('transcript').scrollHeight;
+      });
+    }
+  }
+
+  function refreshDetail(id) {
+    return api('/api/chats/' + encodeURIComponent(id)).then(function (detail) {
+      if (!detail || !detail.summary) return;
+      detail.summary.last_event_seq = detail.summary.last_event_seq || 0;
+      upsertDetail(detail);
+      if (id === state.openId) renderDetail();
+      renderSidebar();
+    }).catch(function (e) {
+      if (e.status === 404 && id === state.openId) {
+        state.openId = null;
+        renderDetail();
+        renderSidebar();
+      }
+    });
+  }
+
+  function fetchChats() {
+    if (state.listInFlight) return Promise.resolve();
+    state.listInFlight = true;
+    return api('/api/chats').then(function (ws) {
+      state.listInFlight = false;
+      var list = (ws && ws.chats) || [];
+      state.chats = list;
+      var ids = list.map(function (c) { return c.id; });
+      removeMissing(ids);
+      sortChats();
+      renderSidebar();
+      return Promise.all(list.map(function (c) { return refreshDetail(c.id); })).then(function () {
+        state.primed = true;
+        renderDetail();
+      });
+    }).catch(function (e) {
+      state.listInFlight = false;
+      el('conn-label').textContent = e.message || 'Offline';
+    });
+  }
+
+  function connectSSE() {
+    if (state.es) state.es.close();
+    var es = new EventSource('/api/events');
+    state.es = es;
+
+    es.onopen = function () {
+      setConn(true, 'Live');
+    };
+    es.addEventListener('full', function (ev) {
+      try {
+        var data = JSON.parse(ev.data);
+        state.chats = (data.workspace && data.workspace.chats) || [];
+        state.details = {};
+        (data.details || []).forEach(function (d) { state.details[d.summary.id] = d; });
+        removeMissing(state.chats.map(function (c) { return c.id; }));
+        sortChats();
+        if (ev.lastEventId) state.lastSeq = parseInt(ev.lastEventId, 10) || state.lastSeq;
+        if (state.openId && !state.details[state.openId]) {
+          // Chat closed on desktop; keep selection so the empty state explains it.
+        }
+        renderSidebar();
+        renderDetail();
+        state.primed = true;
+      } catch (e) {}
+    });
+    es.addEventListener('workspace', function (ev) {
+      try {
+        var data = JSON.parse(ev.data);
+        state.chats = (data && data.chats) || [];
+        removeMissing(state.chats.map(function (c) { return c.id; }));
+        sortChats();
+        if (ev.lastEventId) state.lastSeq = parseInt(ev.lastEventId, 10) || state.lastSeq;
+        renderSidebar();
+        renderDetail();
+      } catch (e) {}
+    });
+    es.addEventListener('chat', function (ev) {
+      try {
+        var detail = JSON.parse(ev.data);
+        upsertDetail(detail);
+        if (ev.lastEventId) state.lastSeq = parseInt(ev.lastEventId, 10) || state.lastSeq;
+        renderSidebar();
+        renderDetail();
+      } catch (e) {}
+    });
+    es.addEventListener('revoked', function () {
+      es.close();
+      location.replace('/pair');
+    });
+    es.onerror = function () {
+      setConn(false, 'Reconnecting…');
+      es.close();
+      // EventSource handles Last-Event-ID on native retry only when kept open;
+      // on manual close, reconnect explicitly with Last-Event-ID header unsupported
+      // by URL, so fetch snapshot again once live.
+      setTimeout(function () {
+        fetchChats().then(function () { connectSSE(); });
+      }, 2000);
+    };
+  }
+
+  el('back-btn').addEventListener('click', function () {
+    state.openId = null;
+    renderSidebar();
+    renderDetail();
+  });
+  el('work-toggle').addEventListener('click', function () {
+    var body = el('work-body');
+    state.workOpen = body.classList.contains('hidden');
+    body.classList.toggle('hidden', !state.workOpen);
+    el('work-toggle').setAttribute('aria-expanded', state.workOpen ? 'true' : 'false');
+    el('work-toggle-arrow').textContent = state.workOpen ? '▾' : '▴';
+  });
+
+  function sendMessage() {
+    var input = el('steer-input');
+    var text = input.value;
+    if (!text.trim() || !state.openId) return;
+    if (text.trimStart().charAt(0) === '/') {
+      showError('Slash commands only run in Gertie on this computer.');
+      return;
+    }
+    el('send-btn').disabled = true;
+    showError('');
+    api('/api/chats/' + encodeURIComponent(state.openId) + '/steer', { json: { text: text } })
+      .then(function () {
+        input.value = '';
+        el('send-btn').disabled = false;
+        return refreshDetail(state.openId);
+      })
+      .catch(function (e) {
+        el('send-btn').disabled = false;
+        showError(e.message || 'Could not send that message.');
+      });
+  }
+  el('send-btn').addEventListener('click', sendMessage);
+  el('steer-input').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      sendMessage();
+    }
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && state.connected) fetchChats();
+  });
+
+  setupNotifications();
+  renderDetail();
+  fetchChats().then(function () { connectSSE(); });
+})();
+</script>
+</body>
+</html>
