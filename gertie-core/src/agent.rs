@@ -560,7 +560,6 @@ pub struct AgentTool {
     /// route back to the chat that spawned it (and no other chat).
     /// None (a plain `run`, headless resume, tests) leaves the worker's
     /// asks unscoped, the token-absent fallback.
-    turn_scope: Arc<std::sync::Mutex<Option<crate::TurnToken>>>,
     /// Whether bash runs inside the Landlock sandbox, mirrored into
     /// the worker's turn, whose Auto mode keys off the same fact.
     sandbox_bash: bool,
@@ -629,7 +628,6 @@ impl AgentTool {
             store,
             scope,
             mode_scope,
-            turn_scope: Arc::new(std::sync::Mutex::new(None)),
             sandbox_bash,
             scout: None,
             memory: None,
@@ -670,13 +668,6 @@ impl AgentTool {
             .any(|name| self.worker_tools.contains_key(*name));
         self.verify = command.filter(|_| edits && self.worker_tools.contains_key("bash"));
         self
-    }
-
-    /// The live turn's routing token, set at turn start. The loop
-    /// calls this through [`Tool::run_with_call`], the only dispatch
-    /// path that knows the call's turn.
-    fn set_turn_scope(&self, token: crate::TurnToken) {
-        *self.turn_scope.lock().expect("turn scope") = Some(token);
     }
 
     /// Reads the brief under the workspace root, the same escape rule
@@ -764,7 +755,7 @@ impl Tool for AgentTool {
         &'a self,
         arguments: &'a str,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
-        self.execute(arguments, None, WorkerProgress::default())
+        self.execute(arguments, None, WorkerProgress::default(), None)
     }
 
     fn run_with_call<'a>(
@@ -774,13 +765,15 @@ impl Tool for AgentTool {
         turn_token: Option<crate::TurnToken>,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         // Route this dispatch's worker asks back to the turn that
-        // spawned it. The handle is the same one every dispatch of
-        // this tool shares, the loop set the turn's token on it just
-        // before the await.
-        if let Some(token) = turn_token {
-            self.set_turn_scope(token);
-        }
-        self.execute(&call.arguments, Some(call.id.clone()), progress.clone())
+        // spawned it: passed straight into this dispatch's own spec,
+        // never parked on shared tool state two concurrent chats could
+        // overwrite under each other.
+        self.execute(
+            &call.arguments,
+            Some(call.id.clone()),
+            progress.clone(),
+            turn_token,
+        )
     }
 }
 
@@ -789,12 +782,14 @@ impl AgentTool {
     /// the loop dispatched through [`Tool::run_with_call`]: the worker's
     /// steps are reported into `progress` under it, so the leader's
     /// status line can say what its worker is doing mid-run. A None id
-    /// (a plain [`Tool::run`], tests) skips the reporting.
+    /// (a plain [`Tool::run`], tests) skips the reporting. `turn_token`
+    /// is the leader turn's routing token for this dispatch only.
     fn execute<'a>(
         &'a self,
         arguments: &'a str,
         call_id: Option<String>,
         progress: WorkerProgress,
+        turn_token: Option<crate::TurnToken>,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(async move {
             let args: DispatchArgs = serde_json::from_str(arguments)
@@ -940,7 +935,7 @@ impl AgentTool {
                 // spec carried and this tool received on
                 // `run_with_call`. None (no token reached the tool)
                 // leaves the asks unscoped, the token-absent fallback.
-                turn_token: *self.turn_scope.lock().expect("turn scope"),
+                turn_token,
                 // Instructions reach the worker through its brief
                 // envelope, not the spec: the brief is the whole world.
                 // No frozen memory index (up to 600 tokens per worker):

@@ -67,7 +67,7 @@ fronts, nothing shared over the network.
   The composer holds the permission level, the room left to think and the model; it stays one slim line until your
   prompt wraps, then gives the text the full width.
 - **Memory that looks after itself**: Gertie keeps the facts worth keeping as plain markdown in your repo, each traced to the session it came from and the files that support it. It suggests new ones between turns, links related ones on its own (each link can be undone), and once a week looks over overlapping, outdated and unused entries and suggests what to merge or retire. You keep or let go every suggestion. `gertie doctor` shows the store's health.
-- **A voice you set once**: a `voice.md` beside your config (seeded on first run, yours to edit) tells the writing skill how you like to be written to, so the docs, READMEs and commit messages it drafts come out sounding like you, not the model. A project overrides it with `.gertie/voice.md`. Point it at a sample of your own writing and it matches your sentences, not a house style.
+- **A voice you set once**: a `voice.md` beside your config (seeded on first run, yours to edit) goes into every chat's system prompt, and reaches a running session on its next turn when you edit it, so replies and the docs, READMEs and commit messages it drafts come out sounding like you, not the model. A project overrides it on style with `.gertie/voice.md`. Point it at a sample of your own writing and it matches your sentences, not a house style.
 - **Any endpoint**: speaks the OpenAI-compatible wire (ppq.ai, OpenRouter, Ollama,
   vLLM, Gemini's compat endpoint) plus a native Anthropic adapter. Fallback chains: when
   an endpoint dies before producing content, the next one takes over invisibly. Each endpoint can set how long its model thinks (`reasoning_effort`), and a rate-limited request waits as the server asks and tries again instead of failing the turn.
@@ -162,11 +162,11 @@ version of this whole list.
 - Remote access (Settings → Remote access) is off by default and serves only `127.0.0.1` for paired
   devices. Other local user accounts and processes on this computer can still reach that loopback
   port, so pairing codes and device sessions guard it; turning Remote access off closes the port.
-  Switching to Full access, nostr posts, and skill proposals
-  always stay in the desktop window and cannot be approved from the phone.
+  Switching to Full access, nostr posts, skill proposals, and MCP or other
+  third-party tool calls always stay in the desktop window and cannot be approved from the phone.
 - MCP tools are third-party code: descriptions are sanitized untrusted input and every
   call prompts: the user is the capability system.
-- Long-term memory is advisory and auditable: plain markdown files you can read and edit, every entry traced to its source session. By default the only change that applies without asking is a link between two memories you already have, shown on a card that undoes it; every new fact and every change to an entry waits for you (`auto_apply` in `[memory]` sets this). A memory file a cloned repo ships is untrusted: the files it cites are read only inside the workspace. See [docs/memory.md](docs/memory.md).
+- Long-term memory is advisory and auditable: plain markdown files you can read and edit, every entry traced to its source session. By default the only change that applies without asking is a link between two memories you already have, shown on a card that undoes it. Automatic memory writes in Settings, Memory (`auto_apply` in `[memory]`) can also let new facts apply automatically; changes to an existing memory always wait for you. A memory file a cloned repo ships is untrusted: the files it cites are read only inside the workspace. See [docs/memory.md](docs/memory.md).
 - Nostr is off until you log in, and Gertie never holds your key: it pairs with your NIP-46 signer app, which signs each post. Logged in, Gertie talks to your configured relays and the signer's. Every post, reply, reaction and repost shows its exact text and waits for your click, in every permission mode, and only the leader can post (workers can't). Notes read from relays are fenced as untrusted text, and a note is taken only from a relay answer that matches its id.
 
 ## Status

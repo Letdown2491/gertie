@@ -53,19 +53,16 @@ impl ChatView {
     /// Where an entry came from, in words.
     fn memory_origin(&self, entry: &gertie_core::MemoryEntry) -> String {
         let when = entry.added_at.as_deref().map(short_date);
-        let from = match entry.source_session.as_deref() {
-            Some(gertie_core::memory::CORRECTION_SOURCE) => {
-                Some("a correction you gave".to_string())
-            }
-            Some(source) => Some(
-                source
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|id| self.sessions.iter().find(|session| session.id.0 == id))
+        let from = if entry.origin() == gertie_core::memory::Origin::Correction {
+            Some("a correction you gave".to_string())
+        } else {
+            gertie_core::memory::numeric_session_id(entry.source_session.as_deref()).map(|id| {
+                self.sessions
+                    .iter()
+                    .find(|session| session.id.0 == id)
                     .map(|session| format!("learned in \u{201c}{}\u{201d}", session.title))
-                    .unwrap_or_else(|| "learned in an earlier chat".to_string()),
-            ),
-            None => None,
+                    .unwrap_or_else(|| "learned in an earlier chat".to_string())
+            })
         };
         match (from, when) {
             (Some(from), Some(when)) => format!("{from}, {when}"),

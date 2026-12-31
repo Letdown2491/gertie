@@ -177,7 +177,8 @@ pub fn split_tiers(
             } => {
                 tier == AutoTier::Adds
                     && !paired
-                    && source.as_deref() != Some(crate::memory::CORRECTION_SOURCE)
+                    && crate::memory::Origin::of(source.as_deref())
+                        != crate::memory::Origin::Correction
                     && crate::memory_reconcile::check_shape(text).is_none()
                     && crate::memory_reconcile::similar(entries, "p", text, evidence).is_empty()
                     && workspace

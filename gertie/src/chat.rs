@@ -72,6 +72,7 @@ const STALE_PROPOSAL_HOURS: i64 = 24;
 
 /// Where the transcript is in a tool call's life: waiting on the human,
 /// executing, or finished (with the result the model will also see).
+#[derive(Clone)]
 pub(crate) enum ToolStatus {
     /// Waiting on the human; `broker.respond(id, …)` settles it.
     Pending(u64),
@@ -809,6 +810,9 @@ pub struct ChatView {
     /// Shared approval registry: leader and worker asks, one answer path.
     broker: Arc<PermissionBroker>,
     next_card_ask_id: std::cell::Cell<u64>,
+    /// Worker broker ask id -> turn token that owns it on this view.
+    /// Unscoped asks are owned by the live turn that surfaced them.
+    worker_ask_owners: std::collections::HashMap<u64, gertie_core::TurnToken>,
     /// The front's current session, read by subagent dispatch to link
     /// worker runs to the chat that dispatched them.
     session_scope: gertie_core::SessionScope,
@@ -1563,6 +1567,7 @@ impl ChatView {
             context_window,
             broker: broker.clone(),
             next_card_ask_id: std::cell::Cell::new(0x8000_0000_0000_0000),
+            worker_ask_owners: std::collections::HashMap::new(),
             session_scope,
             mode_scope,
             sandbox_bash,
@@ -4112,6 +4117,7 @@ impl ChatView {
         let last_mark = self.extract_marks.get(&session_id.0).copied();
         let session_store = self.store.clone();
         let store = store.clone();
+        let denied_feedback_ids = self.broker.denied_feedback_call_ids();
         Some(cx.spawn(async move |this, cx| {
             // The whole session read, the digest and the gate check run
             // off the UI thread: a long session is tens of milliseconds.
@@ -4153,10 +4159,15 @@ impl ChatView {
                         &messages,
                         gertie_core::memory_extract::DIGEST_MAX_CHARS,
                     );
-                    Some((digest, touched, digest_hash, flagged, material))
+                    let user_quotes = gertie_core::memory_extract::user_quotes_for(
+                        &messages,
+                        &denied_feedback_ids,
+                    );
+                    Some((digest, touched, digest_hash, flagged, material, user_quotes))
                 })
                 .await;
-            let Some((digest, touched, digest_hash, flagged, material)) = prepared else {
+            let Some((digest, touched, digest_hash, flagged, material, user_quotes)) = prepared
+            else {
                 let _ = this.update(cx, |this, _cx| {
                     if !turn {
                         this.last_memory_extract.remove(&session_id.0);
@@ -4174,8 +4185,11 @@ impl ChatView {
                     Ok(proposed) => {
                         // A claim must quote the session it came from
                         // (#48); the rest are dropped before the card.
-                        let (mut ops, unsupported) =
-                            gertie_core::memory_extract::check_support(proposed, &digest);
+                        let (mut ops, unsupported) = gertie_core::memory_extract::check_support(
+                            proposed,
+                            &digest,
+                            Some(&user_quotes),
+                        );
                         // Only files the session touched count as evidence.
                         gertie_core::memory_extract::restrict_evidence(&mut ops, &touched);
                         // Reconciled against what memory already holds
@@ -4778,7 +4792,8 @@ impl ChatView {
                 } => {
                     // Corrections say so: the user's own words, turned
                     // into a rule, deserve the closer read.
-                    let kind = if source.as_deref() == Some(gertie_core::memory::CORRECTION_SOURCE)
+                    let kind = if gertie_core::memory::Origin::of(source.as_deref())
+                        == gertie_core::memory::Origin::Correction
                     {
                         "add correction"
                     } else {
@@ -6496,13 +6511,83 @@ impl ChatView {
 
     /// A decided memory proposal's row says which way it went: the
     /// seal and the work header read it (#54).
-    fn worker_outcome_words(decision: &PermissionDecision) -> String {
+    fn worker_outcome_words(decision: &PermissionDecision, is_ask_user: bool) -> String {
+        if is_ask_user {
+            return match decision {
+                PermissionDecision::Approve => {
+                    "the user dismissed the question without answering".to_string()
+                }
+                PermissionDecision::Deny {
+                    feedback: Some(text),
+                } if !text.trim().is_empty() => text.clone(),
+                PermissionDecision::Deny { .. } => "the user did not answer".to_string(),
+            };
+        }
         match decision {
             PermissionDecision::Approve => "approved".to_string(),
             PermissionDecision::Deny {
                 feedback: Some(text),
-            } => format!("denied: {text}"),
-            PermissionDecision::Deny { feedback: None } => "denied by user".to_string(),
+            } if !text.trim().is_empty() => format!("denied by user, their reply: {text}"),
+            PermissionDecision::Deny { .. } => "denied by user".to_string(),
+        }
+    }
+
+    /// True for UI-only cards that are not model tool calls: never write
+    /// a tool result row for these or close them because a turn ended.
+    pub(crate) fn is_ui_only_card(call: &ToolCall) -> bool {
+        call.name == "mode_confirm" || call.name == "memory_proposal"
+    }
+
+    /// Closes a leader model tool card at turn end without leaving the
+    /// SQLite record or `self.history` half-written. A card whose
+    /// `db_id` is already set has its result row in SQLite, so only the
+    /// card's label updates; an unwritten card goes through
+    /// `on_tool_result` so SQLite and `history` get the result row.
+    pub(crate) fn close_model_card_at_turn_end(
+        &mut self,
+        index: usize,
+        words: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Turn::Tool {
+            call,
+            status,
+            db_id,
+            worker,
+            ..
+        }) = self.turns.get(index)
+        else {
+            return;
+        };
+        if *worker || Self::is_ui_only_card(call) || matches!(status, ToolStatus::Done(_)) {
+            return;
+        }
+        let call = call.clone();
+        let has_row = db_id.is_some();
+        if has_row {
+            self.settle_proposal_row(index, words);
+            self.approval_replies.remove(&index);
+            self.tool_starts.remove(&call.id);
+        } else {
+            self.on_tool_result(&call.id, &call.name, &call.arguments, words, &[], cx);
+        }
+        self.record_history_tool_result(&call, words);
+        cx.notify();
+    }
+
+    /// Appends a tool result to `self.history` when its call is there
+    /// and has no answer yet (`agent_loop` pushes normal results itself,
+    /// so never double-push one it already recorded).
+    pub(crate) fn record_history_tool_result(&mut self, call: &ToolCall, words: &str) {
+        let mut history = self.history.blocking_lock();
+        let called = history
+            .iter()
+            .any(|message| message.tool_calls.iter().any(|known| known.id == call.id));
+        let answered = history
+            .iter()
+            .any(|message| message.tool_call_id.as_deref() == Some(call.id.as_str()));
+        if called && !answered {
+            history.push(gertie_core::WireMessage::tool_result(call, words));
         }
     }
 
@@ -6762,34 +6847,69 @@ impl ChatView {
         decision: PermissionDecision,
         cx: &mut Context<Self>,
     ) -> bool {
+        // First answer wins on the broker: if another surface already
+        // resolved this ask, its resolution owns the card.
+        if !self.broker.respond(ask_id, decision.clone()) {
+            let actual = self.broker.recent_resolution(ask_id);
+            if let Some(actual) = actual {
+                self.settle_worker_card_for_decision(ask_id, &actual, cx);
+            }
+            return false;
+        }
+        self.settle_worker_card_for_decision(ask_id, &decision, cx);
+        true
+    }
+
+    fn settle_worker_card_for_decision(
+        &mut self,
+        ask_id: u64,
+        decision: &PermissionDecision,
+        cx: &mut Context<Self>,
+    ) {
+        self.worker_ask_owners.remove(&ask_id);
         let Some(index) = self.turns.iter().position(|turn| {
             matches!(
                 turn,
                 Turn::Tool { worker: true, status: ToolStatus::Pending(id), .. } if *id == ask_id
             )
         }) else {
-            return false;
+            return;
         };
-        let outcome = Self::worker_outcome_words(&decision);
-        let activity = match (&decision, self.turns.get(index)) {
-            (PermissionDecision::Approve, Some(Turn::Tool { call, .. })) => {
+        self.settle_worker_ask_row(index, decision, cx);
+        self.sync_list(cx);
+        cx.notify();
+    }
+
+    fn settle_worker_ask_row(
+        &mut self,
+        index: usize,
+        decision: &PermissionDecision,
+        cx: &mut Context<Self>,
+    ) {
+        let is_ask_user = matches!(
+            self.turns.get(index),
+            Some(Turn::Tool { call, .. }) if call.name == "ask_user"
+        );
+        let outcome = Self::worker_outcome_words(decision, is_ask_user);
+        let activity = match (decision, self.turns.get(index)) {
+            (PermissionDecision::Approve, Some(Turn::Tool { call, .. })) if !is_ask_user => {
                 crate::tools_ui::action_label(&call.name, &call.arguments, true)
             }
-            (PermissionDecision::Deny { .. }, _) => "Worker denied".to_string(),
+            (PermissionDecision::Deny { .. }, _) if !is_ask_user => "Worker denied".to_string(),
             _ => "Working".to_string(),
         };
-        let _ = self.broker.respond(ask_id, decision);
         self.approval_replies.remove(&index);
-        if let Some(Turn::Tool { call, .. }) = self.turns.get(index) {
+        if let Some(Turn::Tool { call, status, .. }) = self.turns.get(index) {
             let call_id = call.id.clone();
             self.tool_starts.remove(&call_id);
+            if let ToolStatus::Pending(id) = status {
+                self.worker_ask_owners.remove(id);
+            }
         }
         self.set_activity(activity);
         self.activity_echoes_card = true;
         self.settle_proposal_row(index, &outcome);
         self.sync_list(cx);
-        cx.notify();
-        true
     }
 
     /// One long-lived listener per view: whenever any ask on this shared
@@ -6849,11 +6969,12 @@ impl ChatView {
                 } if *id == ask_id => Some((i, *worker)),
                 _ => None,
             });
+        self.worker_ask_owners.remove(&ask_id);
         let Some((index, worker)) = found else {
             return;
         };
         if worker {
-            self.answer_worker_ask(ask_id, decision, cx);
+            self.settle_worker_ask_row(index, &decision, cx);
             return;
         }
         // Leader loop ask answered on another surface (not through this
@@ -6882,101 +7003,170 @@ impl ChatView {
     /// whose broker id is no longer pending and isn't a local card id.
     pub(crate) fn reconcile_broker_asks(
         &mut self,
-        pending: &[gertie_core::PendingAsk],
+        _pending: &[gertie_core::PendingAsk],
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
-        for turn in &mut self.turns {
-            if let Turn::Tool { status, worker, .. } = turn
-                && let ToolStatus::Pending(id) = status
-                && *id < 0x8000_0000_0000_0000
-                && !pending.iter().any(|ask| ask.id == *id)
-            {
-                *status = if *worker {
-                    ToolStatus::Done("denied by user".into())
-                } else {
-                    ToolStatus::Running
-                };
-                changed = true;
-            }
-        }
-        if changed {
-            self.sync_list(cx);
-            cx.notify();
-        }
-    }
-
-    /// Sweeps leftover worker and dead broker Pending cards when a turn
-    /// ends or stops. Leader Running cards are left for on_tool_result.
-    pub(crate) fn sweep_turn_end_cards(
-        &mut self,
-        turn_token: gertie_core::TurnToken,
-        stopped: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.broker.cancel_turn(turn_token);
+        // Re-read live broker state right here, never trusting a snapshot
+        // taken before another surface answered an ask in the interim.
         let pending_ids: std::collections::HashSet<u64> = self
             .broker
             .pending_asks()
             .into_iter()
             .map(|ask| ask.id)
             .collect();
-        let mut changed = false;
-        let mut broker_denials = Vec::new();
-        for turn in &mut self.turns {
-            if let Turn::Tool { status, worker, .. } = turn {
-                match status {
-                    ToolStatus::Pending(id) if *id >= 0x8000_0000_0000_0000 => {}
-                    ToolStatus::Pending(id) if *worker => {
-                        let id = *id;
-                        broker_denials.push(id);
-                        *status = ToolStatus::Done(if stopped {
-                            "denied by user".into()
-                        } else {
-                            "worker ask closed with the turn".into()
-                        });
-                        changed = true;
-                    }
-                    ToolStatus::Pending(id) if !pending_ids.contains(id) => {
-                        *status = ToolStatus::Done("denied by user".into());
-                        changed = true;
-                    }
-                    ToolStatus::Running if *worker => {
-                        *status = ToolStatus::Done(
-                            if stopped {
-                                "denied by user"
-                            } else {
-                                "worker finished"
-                            }
-                            .into(),
-                        );
-                        changed = true;
-                    }
-                    _ => {}
+        let mut worker_settled: Vec<(usize, PermissionDecision)> = Vec::new();
+        let mut leader_running = Vec::new();
+        for (index, turn) in self.turns.iter().enumerate() {
+            if let Turn::Tool {
+                status,
+                worker,
+                call,
+                ..
+            } = turn
+                && let ToolStatus::Pending(id) = status
+                && *id < 0x8000_0000_0000_0000
+                && !pending_ids.contains(id)
+            {
+                if *worker {
+                    let decision = self
+                        .broker
+                        .recent_resolution(*id)
+                        .unwrap_or(PermissionDecision::Deny { feedback: None });
+                    self.worker_ask_owners.remove(id);
+                    worker_settled.push((index, decision));
+                } else if call.name != "mode_confirm" {
+                    // The leader loop owns the result row: leave it
+                    // Running for on_tool_result (or on_stopped).
+                    leader_running.push((index, call.id.clone()));
                 }
             }
         }
-        for id in broker_denials {
-            let _ = self
-                .broker
-                .respond(id, PermissionDecision::Deny { feedback: None });
+        if worker_settled.is_empty() && leader_running.is_empty() {
+            return;
         }
-        if changed {
-            self.approval_replies.retain(|index, _| {
-                !matches!(
-                    self.turns.get(*index),
-                    Some(Turn::Tool {
-                        status: ToolStatus::Done(_),
-                        ..
-                    })
-                )
-            });
-            self.sync_list(cx);
-            cx.notify();
+        for (index, decision) in worker_settled {
+            self.settle_worker_ask_row(index, &decision, cx);
         }
+        for (index, call_id) in leader_running {
+            self.approval_replies.remove(&index);
+            if let Some(Turn::Tool { status, .. }) = self.turns.get_mut(index) {
+                *status = ToolStatus::Running;
+            }
+            self.tool_starts.entry(call_id).or_insert_with(Instant::now);
+        }
+        self.sync_list(cx);
+        cx.notify();
     }
 
-    /// "Reply" on a pending card: deny with the typed text as feedback.
+    pub(crate) fn sweep_turn_end_cards(
+        &mut self,
+        turn_token: gertie_core::TurnToken,
+        _stopped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Runs after `drop(stream)` at turn end: no further `ToolResult`
+        // can arrive from this turn's loop. Worker cards that stay on
+        // the broker stay Pending (and answerable); `settle_resolved_ask`
+        // (fed by the broker's `resolved` broadcast) closes them when
+        // they are answered. `cancel_turn` removes this turn's own asks
+        // from the broker, so a deferred worker ask (unscoped, or owned
+        // by another turn) is never swept out from under its worker.
+        self.broker.cancel_turn(turn_token);
+        let live_pending = self.broker.pending_asks();
+        let pending_by_id: std::collections::HashMap<u64, bool> =
+            live_pending.iter().map(|ask| (ask.id, true)).collect();
+
+        let mut worker_settled: Vec<(usize, PermissionDecision)> = Vec::new();
+        let mut worker_local_done: Vec<(usize, u64)> = Vec::new();
+        let mut leader_close: Vec<(usize, String)> = Vec::new();
+
+        for (index, turn) in self.turns.iter().enumerate() {
+            let Turn::Tool {
+                call,
+                status,
+                worker,
+                ..
+            } = turn
+            else {
+                continue;
+            };
+            if Self::is_ui_only_card(call) || (*worker && matches!(status, ToolStatus::Done(_))) {
+                continue;
+            }
+            if *worker {
+                let ToolStatus::Pending(id) = status else {
+                    continue;
+                };
+                let owned_by_other = self
+                    .worker_ask_owners
+                    .get(id)
+                    .is_some_and(|owner| *owner != turn_token);
+                if owned_by_other {
+                    continue;
+                }
+                if *id >= 0x8000_0000_0000_0000 {
+                    worker_local_done.push((index, *id));
+                    continue;
+                }
+                if !pending_by_id.contains_key(id) {
+                    let decision = self
+                        .broker
+                        .recent_resolution(*id)
+                        .unwrap_or(PermissionDecision::Deny { feedback: None });
+                    worker_settled.push((index, decision));
+                }
+                // Otherwise still on the broker (e.g. an unscoped ask
+                // owned by another turn or a fallback): leave Pending.
+                continue;
+            }
+            if !matches!(status, ToolStatus::Pending(_) | ToolStatus::Running) {
+                continue;
+            }
+            // Leader model card: on a stop `on_stopped` already closed
+            // it; on any other exit, close it and reconcile SQLite and
+            // `history`.
+            let words = match status {
+                ToolStatus::Pending(id) if pending_by_id.contains_key(id) => continue,
+                ToolStatus::Pending(id) => self
+                    .broker
+                    .recent_resolution(*id)
+                    .map(|d| Self::worker_outcome_words(&d, call.name == "ask_user"))
+                    .unwrap_or_else(|| {
+                        if call.name == "ask_user" {
+                            "the user did not answer".to_string()
+                        } else {
+                            "the turn ended before this tool finished".to_string()
+                        }
+                    }),
+                _ => {
+                    if call.name == "ask_user" {
+                        "the user did not answer".to_string()
+                    } else {
+                        "the turn ended before this tool finished".to_string()
+                    }
+                }
+            };
+            leader_close.push((index, words));
+        }
+
+        for (index, decision) in worker_settled {
+            self.settle_worker_ask_row(index, &decision, cx);
+        }
+        for (index, id) in worker_local_done {
+            self.worker_ask_owners.remove(&id);
+            let outcome = Self::worker_outcome_words(
+                &PermissionDecision::Deny {
+                    feedback: Some("not answered: the turn ended".to_string()),
+                },
+                false,
+            );
+            self.settle_proposal_row(index, &outcome);
+        }
+        for (index, words) in leader_close {
+            self.close_model_card_at_turn_end(index, &words, cx);
+        }
+        self.sync_list(cx);
+    }
     /// An empty reply is a bare deny. The model sees the text in the
     /// tool result and can act on it in the next round.
     fn reply_tool(&mut self, index: usize, cx: &mut Context<Self>) {

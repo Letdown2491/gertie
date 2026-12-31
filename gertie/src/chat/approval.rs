@@ -491,7 +491,7 @@ impl ChatView {
 }
 
 /// What saying yes does, in one line.
-fn what_it_does(call: &ToolCall) -> &'static str {
+pub(super) fn what_it_does(call: &ToolCall) -> &'static str {
     match call.name.as_str() {
         "bash" if super::shape::in_background(&call.arguments) => {
             "This runs a shell command in the background with no time limit, your OK first."

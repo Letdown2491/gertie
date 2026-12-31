@@ -878,3 +878,105 @@ fn answer_request_accepts_flat_action_bodies_and_rejects_unknown_actions() {
         "a nested body wrapper is not the wire contract"
     );
 }
+
+#[test]
+fn hub_replace_all_does_not_rebroadcast_unchanged_details() {
+    let hub = RemoteSnapshotHub::new();
+    let summary = RemoteChatSummary {
+        id: "1".into(),
+        title: "Quiet chat".into(),
+        workspace: "ws".into(),
+        mode: "Supervised".into(),
+        mode_key: "supervised".into(),
+        face: "Idle".into(),
+        face_detail: String::new(),
+        streaming: false,
+        waiting_on_you: false,
+        limited: false,
+        needs_you: false,
+        pending_asks: 0,
+        last_event_seq: 0,
+    };
+    let detail = RemoteChatDetail {
+        summary,
+        messages: Vec::new(),
+        cards: Vec::new(),
+        thinking_tokens: None,
+        queued: Vec::new(),
+        plan: None,
+    };
+    hub.replace_all(vec![("1".into(), detail.clone())], true);
+    let mut rx = hub.subscribe();
+    while rx.try_recv().is_ok() {}
+    let seq_before = hub.latest_seq();
+
+    for _ in 0..5 {
+        hub.replace_all(vec![("1".into(), detail.clone())], false);
+    }
+    assert_eq!(
+        hub.latest_seq(),
+        seq_before,
+        "quiet ticks never advance sequence"
+    );
+    assert!(rx.try_recv().is_err(), "quiet ticks never push SSE events");
+
+    let cached_seq = hub.chat("1").unwrap().summary.last_event_seq;
+    for _ in 0..5 {
+        hub.replace_all(vec![("1".into(), detail.clone())], false);
+    }
+    assert_eq!(hub.chat("1").unwrap().summary.last_event_seq, cached_seq);
+}
+
+#[tokio::test]
+async fn sse_revocation_wins_over_already_queued_events() {
+    use futures_util::StreamExt as _;
+    let rig = test_rig();
+    let (cookie, _) = pair_device(&rig, "127.0.0.1:41901", "Phone").await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::COOKIE,
+        axum::http::HeaderValue::from_str(&cookie).unwrap(),
+    );
+    let hash = rig
+        .shared
+        .authenticate(&headers, false)
+        .expect("valid cookie");
+
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/events")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(TokenHashExt(hash.clone()));
+
+    // Revoke before the stream subscribes to `revocations`: only the live DB
+    // check (not a queued broadcast message) can catch this, and it must run
+    // before any queued snapshot or replay frame is sent.
+    rig.shared
+        .store
+        .remove_remote_device_hashes(std::slice::from_ref(&hash))
+        .unwrap();
+    rig.shared.hub.replace_all(vec![], false);
+
+    let resp = events_sse(axum::extract::State(rig.shared.clone()), req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    let mut saw_revoked = false;
+    for _ in 0..4 {
+        let bytes = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("frame arrives promptly")
+            .expect("stream stays open for revoked frame")
+            .expect("frame ok");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("event: full") || saw_revoked,
+            "never send full snapshot after revocation: {text}"
+        );
+        if text.contains("event: revoked") {
+            saw_revoked = true;
+            break;
+        }
+    }
+    assert!(saw_revoked, "stream emits revoked");
+}

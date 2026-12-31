@@ -365,7 +365,12 @@ impl ChatView {
                     ask = worker_asks.recv() => {
                         if let Some(ask) = ask {
                             let _ = this.update(cx, |this, cx| {
-                                this.on_worker_ask(ask.id, ask.call, cx)
+                                this.on_worker_ask_for_turn(
+                                    ask.id,
+                                    ask.call,
+                                    ask.turn,
+                                    cx,
+                                )
                             });
                         }
                     }
@@ -376,6 +381,8 @@ impl ChatView {
             }
             drop(stream);
             let _ = this.update(cx, |this, cx| {
+                // A stop closes model cards first; then the sweep
+                // settles broker asks and any leftover model cards.
                 if stopped {
                     this.on_stopped(cx);
                 }
@@ -697,7 +704,31 @@ impl ChatView {
 
     /// A subagent's ask, arriving via the broker subscription, same
     /// card, labeled.
-    pub(crate) fn on_worker_ask(&mut self, id: u64, call: ToolCall, cx: &mut Context<Self>) {
+    /// Same as `on_worker_ask`, tagging which turn token owns the ask so
+    /// turn-end cleanup never touches another chat's or another turn's ask.
+    pub(crate) fn on_worker_ask_for_turn(
+        &mut self,
+        id: u64,
+        call: ToolCall,
+        owner_turn: Option<gertie_core::TurnToken>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(owner_turn) = owner_turn {
+            self.worker_ask_owners.insert(id, owner_turn);
+        }
+        // Dedupe: an id already shown as a Pending card never gets a twin.
+        if self.turns.iter().any(|t| {
+            matches!(
+                t,
+                Turn::Tool {
+                    worker: true,
+                    status: ToolStatus::Pending(existing),
+                    ..
+                } if *existing == id
+            )
+        }) {
+            return;
+        }
         let label = crate::tools_ui::action_label(&call.name, &call.arguments, true);
         self.set_activity(format!("A worker needs you: {label}"));
         if call.name == "write_file"
@@ -987,21 +1018,26 @@ impl ChatView {
     pub(crate) fn on_stopped(&mut self, cx: &mut Context<Self>) {
         const STOPPED: &str = "error: stopped by the user";
         self.flush_stream(cx);
-        let open: Vec<(String, String, String)> = self
+        let open: Vec<usize> = self
             .turns
             .iter()
-            .filter_map(|turn| match turn {
+            .enumerate()
+            .filter_map(|(index, turn)| match turn {
                 Turn::Tool {
                     call,
                     status: ToolStatus::Pending(_) | ToolStatus::Running,
+                    worker: false,
                     ..
-                } => Some((call.id.clone(), call.name.clone(), call.arguments.clone())),
+                } if !Self::is_ui_only_card(call) => Some(index),
                 _ => None,
             })
             .collect();
-        for (id, name, arguments) in open {
-            self.on_tool_result(&id, &name, &arguments, STOPPED, &[], cx);
+        for index in open {
+            self.close_model_card_at_turn_end(index, STOPPED, cx);
         }
+        // Worker cards are settled by `sweep_turn_end_cards` (real broker
+        // outcomes, never fabricated tool rows). UI-only cards such as
+        // `mode_confirm` and `memory_proposal` stay Pending and clickable.
         gertie_core::close_unanswered_calls(&mut self.history.blocking_lock(), STOPPED);
         self.approval_replies.clear();
         self.active_worker_call = None;

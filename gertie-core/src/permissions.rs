@@ -71,6 +71,9 @@ pub struct PermissionBroker {
     /// whatever surface answered it (a card, another tab, a remote
     /// page). Surfaces use it to settle cards they did not click.
     resolved_tx: tokio::sync::broadcast::Sender<(u64, PermissionDecision)>,
+    /// Bounded record of recently resolved asks so a surface that missed
+    /// the broadcast (or is reconciling) can read the real decision.
+    recent_resolutions: Mutex<std::collections::VecDeque<(u64, String, PermissionDecision)>>,
 }
 
 struct PendingEntry {
@@ -98,6 +101,7 @@ impl PermissionBroker {
             })),
             subscribers: Mutex::new(Vec::new()),
             resolved_tx: tokio::sync::broadcast::channel(256).0,
+            recent_resolutions: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -163,17 +167,62 @@ impl PermissionBroker {
     /// entry is gone, and every resolution emits `(id, decision)` on
     /// [`Self::subscribe_resolved`] so other surfaces settle their cards.
     pub fn respond(&self, id: u64, decision: PermissionDecision) -> bool {
-        let sender = {
+        let (sender, call_id) = {
             let mut state = self.state.lock().unwrap();
             let index = state.pending.iter().position(|entry| entry.ask.id == id);
             match index {
-                Some(index) => state.pending.remove(index).sender,
+                Some(index) => {
+                    let entry = state.pending.remove(index);
+                    (entry.sender, entry.ask.call.id)
+                }
                 None => return false,
             }
         };
         let _ = sender.send(decision.clone());
+        self.record_resolution(id, &call_id, &decision);
         let _ = self.resolved_tx.send((id, decision));
         true
+    }
+
+    fn record_resolution(&self, id: u64, call_id: &str, decision: &PermissionDecision) {
+        let mut recent = self
+            .recent_resolutions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent.retain(|(seen, _, _)| *seen != id);
+        recent.push_back((id, call_id.to_string(), decision.clone()));
+        while recent.len() > 256 {
+            recent.pop_front();
+        }
+    }
+
+    /// Every `call_id` this broker resolved with a denial that carried
+    /// the user's typed reply. Out-of-band provenance for extraction:
+    /// a tool's own `Err` text can imitate the denial prefix in a tool
+    /// row, but it can never create an entry here.
+    pub fn denied_feedback_call_ids(&self) -> std::collections::HashSet<String> {
+        self.recent_resolutions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, _, decision)| {
+                matches!(
+                    decision,
+                    PermissionDecision::Deny { feedback: Some(text) } if !text.trim().is_empty()
+                )
+            })
+            .map(|(_, call_id, _)| call_id.clone())
+            .collect()
+    }
+
+    /// The decision that resolved `id`, when this broker saw it recently.
+    pub fn recent_resolution(&self, id: u64) -> Option<PermissionDecision> {
+        self.recent_resolutions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(seen, _, _)| *seen == id)
+            .map(|(_, _, decision)| decision.clone())
     }
 
     /// Every broker ask still waiting on an answer, in registration order.
@@ -218,6 +267,7 @@ impl PermissionBroker {
         for entry in removed {
             let decision = PermissionDecision::Deny { feedback: None };
             let _ = entry.sender.send(decision.clone());
+            self.record_resolution(entry.ask.id, &entry.ask.call.id, &decision);
             let _ = self.resolved_tx.send((entry.ask.id, decision));
         }
     }
@@ -591,5 +641,28 @@ mod tests {
         assert_ne!(off, on);
         let supervised = permission_mode_prompt(PermissionMode::Supervised, true);
         assert!(supervised.contains("approval card and the turn waits"));
+    }
+    #[test]
+    fn denied_feedback_call_ids_tracks_only_real_denials_with_feedback() {
+        let broker = PermissionBroker::new();
+        let call = |id: &str| crate::ToolCall {
+            id: id.to_string(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        };
+        let (id_a, _rx_a) = broker.request(call("call_real"), PromptSource::Leader, None);
+        let (id_b, _rx_b) = broker.request(call("call_bare"), PromptSource::Leader, None);
+        let (id_c, _rx_c) = broker.request(call("call_ok"), PromptSource::Leader, None);
+        assert!(broker.respond(
+            id_a,
+            PermissionDecision::Deny {
+                feedback: Some("use tabs here".into())
+            }
+        ));
+        assert!(broker.respond(id_b, PermissionDecision::Deny { feedback: None }));
+        assert!(broker.respond(id_c, PermissionDecision::Approve));
+        let ids = broker.denied_feedback_call_ids();
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains("call_real"));
     }
 }

@@ -83,6 +83,7 @@ struct HubData {
     chat_order: Vec<String>,
     ring: VecDeque<RemoteEvent>,
     next_seq: u64,
+    full_seq: u64,
 }
 
 pub struct RemoteSnapshotHub {
@@ -122,7 +123,7 @@ impl RemoteSnapshotHub {
         RemoteWorkspace { chats }
     }
 
-    fn full_snapshot(&self) -> FullSnapshot {
+    fn full_snapshot(&self) -> (u64, FullSnapshot) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut chats = Vec::new();
         let mut details = Vec::new();
@@ -132,10 +133,13 @@ impl RemoteSnapshotHub {
                 details.push(d.clone());
             }
         }
-        FullSnapshot {
-            workspace: RemoteWorkspace { chats },
-            details,
-        }
+        (
+            inner.full_seq,
+            FullSnapshot {
+                workspace: RemoteWorkspace { chats },
+                details,
+            },
+        )
     }
 
     pub fn chat(&self, chat_id: &str) -> Option<RemoteChatDetail> {
@@ -237,12 +241,22 @@ impl RemoteSnapshotHub {
             let mut next_map = HashMap::with_capacity(chats.len());
             let mut summaries = Vec::with_capacity(chats.len());
             let mut chat_events = Vec::new();
-            let mut any_change = force || inner.chat_order != order;
+            let mut summary_changed = inner.chat_order != order;
 
             for (id, mut detail) in chats {
-                let prev = inner.chats.get(&id);
-                if force || prev.is_none_or(|p| p != &detail) {
-                    any_change = true;
+                // The stored detail carries the seq of its last change; incoming
+                // snapshots carry 0. Compare with that field aligned so a quiet
+                // tick never looks like a change.
+                let stored_seq = inner.chats.get(&id).map_or(0, |p| p.summary.last_event_seq);
+                let mut aligned = detail.clone();
+                aligned.summary.last_event_seq = stored_seq;
+                let prev_summary_matches = inner
+                    .chats
+                    .get(&id)
+                    .is_some_and(|p| p.summary == aligned.summary);
+                let changed =
+                    force || !prev_summary_matches || inner.chats.get(&id) != Some(&aligned);
+                if changed {
                     let seq = inner.next_seq;
                     inner.next_seq += 1;
                     detail.summary.last_event_seq = seq;
@@ -253,13 +267,16 @@ impl RemoteSnapshotHub {
                         kind: RemoteEventKind::Chat(Box::new(detail.clone())),
                     });
                 }
+                if !summary_changed && !prev_summary_matches {
+                    summary_changed = true;
+                }
                 summaries.push(detail.summary.clone());
                 next_map.insert(id, detail);
             }
 
             inner.chats = next_map;
             inner.chat_order = order;
-            if any_change {
+            if summary_changed {
                 let seq = inner.next_seq;
                 inner.next_seq += 1;
                 let ws = RemoteWorkspace { chats: summaries };
@@ -270,6 +287,7 @@ impl RemoteSnapshotHub {
                     kind: RemoteEventKind::Workspace(ws),
                 });
             }
+            inner.full_seq = inner.next_seq.saturating_sub(1);
             for event in &chat_events {
                 inner.ring.push_back(event.clone());
             }
@@ -291,6 +309,7 @@ impl RemoteSnapshotHub {
             inner.chat_order.clear();
             let seq = inner.next_seq;
             inner.next_seq += 1;
+            inner.full_seq = seq;
             let ev = RemoteEvent {
                 id: seq,
                 event: "workspace".into(),
@@ -991,6 +1010,10 @@ async fn steer_chat(
     }
 }
 
+fn initial_or_defer(st: &mut SseState, ev: RemoteEvent) {
+    st.initial.push_back(format_sse(&ev));
+}
+
 struct SseState {
     hub: Arc<RemoteSnapshotHub>,
     rx: broadcast::Receiver<RemoteEvent>,
@@ -998,17 +1021,16 @@ struct SseState {
     token_hash: String,
     last_sent_id: u64,
     initial: VecDeque<axum::response::sse::Event>,
+    revoked_pending: bool,
     stop_rx: watch::Receiver<bool>,
     revoked_rx: broadcast::Receiver<String>,
 }
 
-fn full_event(hub: &RemoteSnapshotHub) -> axum::response::sse::Event {
-    let snap = hub.full_snapshot();
-    let seq = hub.latest_seq();
+fn full_event_from(seq: u64, snap: &FullSnapshot) -> axum::response::sse::Event {
     axum::response::sse::Event::default()
         .id(seq.to_string())
         .event("full")
-        .data(serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
+        .data(serde_json::to_string(snap).unwrap_or_else(|_| "{}".into()))
 }
 
 fn format_sse(ev: &RemoteEvent) -> axum::response::sse::Event {
@@ -1050,25 +1072,38 @@ async fn events_sse(State(shared): State<Arc<RemoteShared>>, req: Request) -> Re
         });
 
     let hub = Arc::clone(&shared.hub);
+    // Subscribe before reading the ring/snapshot so nothing published in
+    // between can be lost; queued rx messages at or below last_sent_id are skipped.
     let rx = hub.subscribe();
-    let last_sent_id = last_event_id.unwrap_or(0);
 
     let mut initial = VecDeque::new();
-    match last_event_id {
+    let last_sent_id = match last_event_id {
         Some(last_id) if last_id > 0 => match hub.since(last_id) {
             Some(missed) => {
+                let mut newest = last_id;
                 for ev in missed {
+                    newest = newest.max(ev.id);
                     initial.push_back(format_sse(&ev));
                 }
+                newest
             }
-            None => initial.push_back(full_event(&hub)),
+            None => {
+                let (seq, snap) = hub.full_snapshot();
+                initial.push_back(full_event_from(seq, &snap));
+                seq
+            }
         },
-        _ => initial.push_back(full_event(&hub)),
-    }
+        _ => {
+            let (seq, snap) = hub.full_snapshot();
+            initial.push_back(full_event_from(seq, &snap));
+            seq
+        }
+    };
 
     let st = SseState {
         hub,
         rx,
+        revoked_pending: false,
         stop_rx: shared.stop_rx.clone(),
         revoked_rx: shared.revocations.subscribe(),
         shared,
@@ -1086,18 +1121,55 @@ async fn events_sse(State(shared): State<Arc<RemoteShared>>, req: Request) -> Re
         (st, heartbeat, check_timer),
         |(mut st, mut hb, mut chk)| async move {
             loop {
-                if *st.stop_rx.borrow()
-                    || !st.shared.store.remote_device_hash_exists(&st.token_hash)
-                {
+                if st.revoked_pending {
                     return None;
+                }
+                if *st.stop_rx.borrow() {
+                    return None;
+                }
+                if !st.shared.store.remote_device_hash_exists(&st.token_hash) {
+                    return Some((
+                        Ok(revoked_event()),
+                        (
+                            {
+                                st.revoked_pending = true;
+                                st
+                            },
+                            hb,
+                            chk,
+                        ),
+                    ));
+                }
+                // Check pending revocation signals before sending any queued
+                // replay or snapshot frames: a forgotten device never receives
+                // chat content queued before its revocation.
+                loop {
+                    match st.revoked_rx.try_recv() {
+                        Ok(hash) if hash == st.token_hash => {
+                            st.revoked_pending = true;
+                            return Some((Ok(revoked_event()), (st, hb, chk)));
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                            if !st.shared.store.remote_device_hash_exists(&st.token_hash) {
+                                st.revoked_pending = true;
+                                return Some((Ok(revoked_event()), (st, hb, chk)));
+                            }
+                            break;
+                        }
+                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Closed) => return None,
+                    }
                 }
                 if let Some(ev) = st.initial.pop_front() {
                     return Some((Ok::<_, std::convert::Infallible>(ev), (st, hb, chk)));
                 }
                 tokio::select! {
+                    biased;
                     _ = &mut chk => {
                         chk.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
-                        if *st.stop_rx.borrow() || !st.shared.store.remote_device_hash_exists(&st.token_hash) {
+                        if !st.shared.store.remote_device_hash_exists(&st.token_hash) {
+                            st.revoked_pending = true;
                             return Some((Ok(revoked_event()), (st, hb, chk)));
                         }
                     }
@@ -1109,10 +1181,12 @@ async fn events_sse(State(shared): State<Arc<RemoteShared>>, req: Request) -> Re
                     res = st.revoked_rx.recv() => {
                         match res {
                             Ok(hash) if hash == st.token_hash => {
+                                st.revoked_pending = true;
                                 return Some((Ok(revoked_event()), (st, hb, chk)));
                             }
                             Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                                 if !st.shared.store.remote_device_hash_exists(&st.token_hash) {
+                                    st.revoked_pending = true;
                                     return Some((Ok(revoked_event()), (st, hb, chk)));
                                 }
                             }
@@ -1135,8 +1209,17 @@ async fn events_sse(State(shared): State<Arc<RemoteShared>>, req: Request) -> Re
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                st.last_sent_id = st.hub.latest_seq();
-                                return Some((Ok(full_event(&st.hub)), (st, hb, chk)));
+                                let (seq, snap) = st.hub.full_snapshot();
+                                st.last_sent_id = seq;
+                                // Drain anything already queued in rx so stale
+                                // pre-snapshot events never follow the full state.
+                                while let Ok(queued) = st.rx.try_recv() {
+                                    if queued.id > st.last_sent_id {
+                                        st.last_sent_id = queued.id;
+                                        initial_or_defer(&mut st, queued);
+                                    }
+                                }
+                                return Some((Ok(full_event_from(seq, &snap)), (st, hb, chk)));
                             }
                             Err(broadcast::error::RecvError::Closed) => {
                                 return None;
@@ -1179,13 +1262,15 @@ pub struct RemoteController {
     hub: Arc<RemoteSnapshotHub>,
     shared: Option<Arc<RemoteShared>>,
     running: Option<RunningServer>,
-    cmd_rx: Option<futures_channel::mpsc::UnboundedReceiver<PendingCommand>>,
+    bridge_generation: u64,
     bridge_running: bool,
+    pending_cmd_rx: Option<futures_channel::mpsc::UnboundedReceiver<PendingCommand>>,
     clock: Arc<dyn RemoteClock>,
     pub last_error: Option<String>,
     pub noscat_status: Option<(String, bool)>,
     pub noscat_exposed_url: Option<String>,
     pub views: HashMap<String, gpui_kit::WeakEntity<crate::chat::ChatView>>,
+    view_order: Vec<String>,
     dirty: bool,
     dirty_since: Option<Instant>,
     timer_running: bool,
@@ -1203,13 +1288,15 @@ impl RemoteController {
             hub: Arc::new(RemoteSnapshotHub::new()),
             shared: None,
             running: None,
-            cmd_rx: None,
+            bridge_generation: 0,
             bridge_running: false,
+            pending_cmd_rx: None,
             clock,
             last_error: None,
             noscat_status: None,
             noscat_exposed_url: None,
             views: HashMap::new(),
+            view_order: Vec::new(),
             dirty: false,
             dirty_since: None,
             timer_running: false,
@@ -1234,8 +1321,9 @@ impl RemoteController {
             server.stop();
         }
         self.shared = None;
-        self.cmd_rx = None;
+        self.bridge_generation = self.bridge_generation.wrapping_add(1);
         self.bridge_running = false;
+        self.pending_cmd_rx = None;
         self.hub.clear();
     }
 
@@ -1351,7 +1439,7 @@ impl RemoteController {
 
         self.last_error = None;
         self.shared = Some(shared);
-        self.cmd_rx = Some(cmd_rx);
+        self.pending_cmd_rx = Some(cmd_rx);
         self.running = Some(RunningServer {
             port: bound_port,
             device_name: device_name.map(str::to_string),
@@ -1423,15 +1511,18 @@ impl RemoteController {
         cx: &mut gpui_kit::App,
     ) {
         let mut map = HashMap::with_capacity(chats.len());
+        let mut order = Vec::with_capacity(chats.len());
         let mut snapshots = Vec::with_capacity(chats.len());
         let mut any_streaming = false;
         for (chat_id, entity) in &chats {
             map.insert(chat_id.clone(), entity.downgrade());
+            order.push(chat_id.clone());
             let detail = entity.read(cx).remote_detail(chat_id.clone());
             any_streaming |= detail.summary.streaming;
             snapshots.push((chat_id.clone(), detail));
         }
         self.views = map;
+        self.view_order = order;
         let structural = self.hub.structural_difference(&snapshots);
         if structural || !any_streaming {
             self.hub.replace_all(snapshots, false);
@@ -1459,10 +1550,27 @@ impl RemoteController {
     fn flush_dirty_now(&mut self, cx: &mut gpui_kit::App) {
         self.dirty = false;
         self.dirty_since = None;
-        let mut snapshots = Vec::new();
         self.views.retain(|_, w| w.upgrade().is_some());
-        for (chat_id, weak) in &self.views {
-            if let Some(entity) = weak.upgrade() {
+        self.view_order.retain(|id| self.views.contains_key(id));
+        let mut known: std::collections::HashSet<String> =
+            self.view_order.iter().cloned().collect();
+        // Any views not yet seen by sync_views follow in sorted order so
+        // HashMap iteration order never scrambles chat_order.
+        let mut extras: Vec<String> = self
+            .views
+            .keys()
+            .filter(|id| !known.contains(*id))
+            .cloned()
+            .collect();
+        extras.sort();
+        for id in extras {
+            if known.insert(id.clone()) {
+                self.view_order.push(id);
+            }
+        }
+        let mut snapshots = Vec::with_capacity(self.view_order.len());
+        for chat_id in &self.view_order {
+            if let Some(entity) = self.views.get(chat_id).and_then(|w| w.upgrade()) {
                 snapshots.push((
                     chat_id.clone(),
                     entity.read(cx).remote_detail(chat_id.clone()),
@@ -1521,12 +1629,27 @@ impl RemoteController {
     }
 
     fn pump_bridge(&mut self, cx: &mut gpui_kit::Context<Self>) {
-        let Some(mut cmd_rx) = self.cmd_rx.take() else {
+        let Some(mut cmd_rx) = self.pending_cmd_rx.take() else {
+            self.bridge_running = false;
             return;
         };
+        self.bridge_generation = self.bridge_generation.wrapping_add(1);
+        let generation = self.bridge_generation;
         self.bridge_running = true;
         cx.spawn(async move |this, cx| {
             while let Some(pending) = cmd_rx.next().await {
+                // A newer bridge generation owns newer commands now: drop
+                // this stale receiver's item without executing it.
+                let current = this
+                    .update(cx, |this, _| this.bridge_generation == generation)
+                    .unwrap_or(false);
+                if !current {
+                    let _ = pending.reply.send(Err(RemoteCommandError::new(
+                        503,
+                        "Remote access restarted. Try again.",
+                    )));
+                    continue;
+                }
                 let result = this
                     .update(cx, |this, cx| this.run_bridge_command(&pending.command, cx))
                     .unwrap_or_else(|_| {
@@ -1535,7 +1658,9 @@ impl RemoteController {
                 let _ = pending.reply.send(result);
             }
             let _ = this.update(cx, |this, _| {
-                this.bridge_running = false;
+                if this.bridge_generation == generation {
+                    this.bridge_running = false;
+                }
             });
         })
         .detach();

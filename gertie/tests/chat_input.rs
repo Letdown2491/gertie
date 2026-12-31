@@ -13097,3 +13097,117 @@ fn remote_steer_while_streaming_and_send_at_rest() {
     );
     assert_eq!(slash.status, 400, "slash commands are desktop-only");
 }
+
+#[test]
+fn remote_bridge_restart_after_disable_reenable_still_answers_commands() {
+    let mut rig = RemoteRig::new();
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    rig.hold.push(ws);
+    rig.add_window("restart-chat", None, None, Vec::new(), &ws_path);
+    let first_port = rig.port();
+    assert!(first_port > 0, "first listener bound");
+
+    let controller = rig.controller.clone();
+    rig.cx.update(|cx| {
+        controller.update(cx, |c, cx| c.reconcile_config(false, 0, None, cx));
+    });
+    rig.pump(3);
+    let stopped_port = rig.cx.update(|cx| controller.read(cx).running_port());
+    assert_eq!(stopped_port, None, "listener stopped on disable");
+
+    rig.cx.update(|cx| {
+        controller.update(cx, |c, cx| c.reconcile_config(true, 0, Some("testbox"), cx));
+    });
+    rig.pump(5);
+    let new_port = rig.port();
+    assert!(new_port > 0, "listener restarted after re-enable");
+
+    // POST /steer goes through run_command -> bridge -> ChatView. A chat with
+    // no session yet returns 409 from the bridge (not 15s timeout / 503).
+    // `rig.request` targets the current `rig.port()`, so this hits new_port.
+    let res = rig.post(
+        "/api/chats/restart-chat/steer",
+        serde_json::json!({"text": "hello after restart"}),
+    );
+    assert_eq!(
+        res.status, 409,
+        "bridge answered SubmitText after restart with 409 (no session), not timeout: {} {}",
+        res.status, res.body
+    );
+}
+#[test]
+fn remote_refuses_third_party_and_unregistered_write_cards() {
+    struct McpLikeWriteTool;
+    impl gertie_core::Tool for McpLikeWriteTool {
+        fn name(&self) -> &'static str {
+            "mcp_custom_deploy"
+        }
+        fn description(&self) -> String {
+            "MCP-like write tool".into()
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn mutates(&self) -> bool {
+            true
+        }
+        fn third_party(&self) -> bool {
+            true
+        }
+        fn run<'a>(
+            &'a self,
+            _args: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gertie_core::ToolResult> + Send + 'a>>
+        {
+            Box::pin(async { Ok("ran".into()) })
+        }
+    }
+
+    let (provider, scen) = replay_for(
+        "deploy",
+        "[[steps]]\ntext = ''\n\
+         [[steps.tool_calls]]\nname = \"mcp_custom_deploy\"\narguments = '{}'\n\
+         [[steps]]\ntext = 'deployed'\n",
+    );
+    let ws = tempfile::tempdir().expect("workspace");
+    let ws_path = ws.path().to_path_buf();
+    let mut rig = RemoteRig::new();
+    rig.hold.push(scen);
+    rig.hold.push(ws);
+    let idx = rig.add_window(
+        "deploy",
+        Some(provider),
+        None,
+        vec![std::sync::Arc::new(McpLikeWriteTool)],
+        &ws_path,
+    );
+    rig.focus_composer(idx);
+    rig.act(idx, |w, cx| {
+        w.input("go", cx);
+        w.press("enter", cx);
+    });
+    assert!(
+        wait_until(&mut rig, 10, |rig| {
+            rig.detail("deploy")["cards"].as_array().is_some_and(|cs| {
+                cs.iter()
+                    .any(|c| c["name"] == "mcp_custom_deploy" && c["status"] == "pending")
+            })
+        }),
+        "mcp_custom_deploy pending card appears"
+    );
+    let detail = rig.detail("deploy");
+    let card = detail["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "mcp_custom_deploy")
+        .unwrap();
+    assert_eq!(card["remote_answerable"], false);
+    assert!(
+        card["read_only_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("Answer in Gertie")),
+        "read_only_reason explains why: {card}"
+    );
+}

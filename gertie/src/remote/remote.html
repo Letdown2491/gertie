@@ -490,6 +490,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
     seenAsks: {},
     seenFinished: {},
     primed: false,
+    replyDrafts: {},
     detailInFlight: false,
     listInFlight: false
   };
@@ -539,9 +540,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
     box.classList.remove('hidden');
   }
 
-  function upsertDetail(detail) {
+  function upsertDetail(detail, force) {
     if (!detail || !detail.summary) return;
     var id = detail.summary.id;
+    var prev = state.details[id];
+    if (!force && prev && prev.summary) {
+      var prevSeq = prev.summary.last_event_seq || 0;
+      var nextSeq = detail.summary.last_event_seq || 0;
+      if (nextSeq < prevSeq) return;
+    }
     state.details[id] = detail;
     state.chats = state.chats.filter(function (c) { return c.id !== id; });
     state.chats.push(detail.summary);
@@ -665,6 +672,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
     card.appendChild(head);
 
     var body = node('div', 'card-body');
+    if (c.risk) {
+      body.appendChild(node('div', 'outcome', c.risk));
+    }
     if (c.card_kind === 'ask_user' || c.ask_question) {
       body.appendChild(node('div', 'ask-question', c.ask_question || c.label));
     } else if (c.arguments) {
@@ -743,11 +753,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
           var approveLabel = c.card_kind === 'plan' ? 'Approve plan' : 'Approve';
           var approve = node('button', 'btn', approveLabel);
           approve.type = 'button';
-          approve.addEventListener('click', function () { answerCard(c, { action: 'approve' }); });
+          approve.addEventListener('click', function () { answerCard(c, { action: 'approve' }, reasonKey); });
           row.appendChild(approve);
           var deny = node('button', 'btn secondary', 'Deny');
           deny.type = 'button';
-          deny.addEventListener('click', function () { answerCard(c, { action: 'deny' }); });
+          deny.addEventListener('click', function () { answerCard(c, { action: 'deny' }, reasonKey); });
           row.appendChild(deny);
           body.appendChild(row);
 
@@ -756,10 +766,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
           input.type = 'text';
           input.placeholder = c.card_kind === 'plan' ? 'What to change' : 'Reason (optional)';
           input.setAttribute('aria-label', c.card_kind === 'plan' ? 'What to change' : 'Reason');
+          var reasonKey = (c.card_kind === 'plan' ? 'plan-reason:' : 'reason:') + (c.call_id || String(c.turn_index));
+          input.setAttribute('data-reply-key', reasonKey);
+          input.value = state.replyDrafts[reasonKey] || '';
+          input.addEventListener('input', function () {
+            state.replyDrafts[reasonKey] = input.value;
+          });
           var sendReason = node('button', 'btn secondary', 'Deny with reason');
           sendReason.type = 'button';
           sendReason.addEventListener('click', function () {
-            answerCard(c, { action: 'deny', reason: input.value.trim() || null });
+            answerCard(c, { action: 'deny', reason: input.value.trim() || null }, reasonKey);
           });
           drow.appendChild(input);
           drow.appendChild(sendReason);
@@ -778,24 +794,33 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 
   function makeReplyRow(c) {
     var row = node('div', 'reply-row btn-row');
+    var key = 'reply:' + (c.call_id || String(c.turn_index));
     var input = document.createElement('input');
     input.type = 'text';
     input.placeholder = 'Type a reply';
     input.setAttribute('aria-label', 'Reply to question');
+    input.setAttribute('data-reply-key', key);
+    input.value = state.replyDrafts[key] || '';
+    input.addEventListener('input', function () {
+      state.replyDrafts[key] = input.value;
+    });
+    var sendReply = function () {
+      var text = input.value.trim();
+      if (!text) return;
+      answerCard(c, { action: 'reply', text: text }, key);
+    };
     var btn = node('button', 'btn', 'Reply');
     btn.type = 'button';
-    btn.addEventListener('click', function () {
-      if (input.value.trim()) answerCard(c, { action: 'reply', text: input.value.trim() });
-    });
+    btn.addEventListener('click', sendReply);
     input.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Enter' && input.value.trim()) answerCard(c, { action: 'reply', text: input.value.trim() });
+      if (ev.key === 'Enter') sendReply();
     });
     row.appendChild(input);
     row.appendChild(btn);
     return row;
   }
 
-  function answerCard(c, payload) {
+  function answerCard(c, payload, draftKey) {
     if (!state.openId) return;
     showError('');
     var body = {
@@ -805,11 +830,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
     };
     if (payload.reason !== undefined && payload.reason !== null) body.reason = payload.reason;
     if (payload.text !== undefined) body.text = payload.text;
-    api('/api/chats/' + encodeURIComponent(state.openId) + '/answer', { json: body })
-      .then(function () { return refreshDetail(state.openId); })
+    var chatId = state.openId;
+    api('/api/chats/' + encodeURIComponent(chatId) + '/answer', { json: body })
+      .then(function () {
+        if (draftKey) delete state.replyDrafts[draftKey];
+        if (state.openId === chatId) return refreshDetail(chatId);
+      })
       .catch(function (e) {
-        showError(e.message || 'Could not send that answer.');
-        refreshDetail(state.openId);
+        if (state.openId === chatId) {
+          showError(e.message || 'Could not send that answer.');
+          refreshDetail(chatId);
+        }
       });
   }
 
@@ -820,6 +851,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
     el('chat-head').classList.toggle('hidden', !detail);
     el('composer-wrap').classList.toggle('hidden', !detail);
     el('work-strip').classList.toggle('hidden', !detail);
+
+    var transcriptEl = el('transcript');
+    var prevScrollTop = transcriptEl.scrollTop;
+    var stickBottom = prevScrollTop + transcriptEl.clientHeight >= transcriptEl.scrollHeight - 60;
+    var active = document.activeElement;
+    var focusedKey = null;
+    if (active && active.getAttribute && active.getAttribute('data-reply-key')) {
+      focusedKey = active.getAttribute('data-reply-key');
+    }
 
     var tInner = el('transcript-inner');
     tInner.textContent = '';
@@ -924,6 +964,29 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
       work.appendChild(node('div', 'outcome', s.face_detail || (s.streaming ? 'Working…' : 'Nothing waiting on you.')));
     }
 
+    [tInner, work].forEach(function (rootEl) {
+      var byKey = {};
+      work.querySelectorAll('[data-reply-key]').forEach(function (n) { byKey[n.getAttribute('data-reply-key')] = n; });
+      tInner.querySelectorAll('[data-reply-key]').forEach(function (n) { if (!byKey[n.getAttribute('data-reply-key')]) byKey[n.getAttribute('data-reply-key')] = n; });
+      Object.keys(state.replyDrafts).forEach(function (key) {
+        var target = byKey[key];
+        if (target) target.value = state.replyDrafts[key];
+      });
+      if (focusedKey && byKey[focusedKey]) {
+        var focusEl = byKey[focusedKey];
+        focusEl.focus();
+        if (focusEl.setSelectionRange) {
+          var pos = state.replyDrafts[focusedKey] !== undefined ? state.replyDrafts[focusedKey].length : focusEl.value.length;
+          try { focusEl.setSelectionRange(pos, pos); } catch (e) {}
+        }
+      }
+    }
+    if (stickBottom) {
+      transcriptEl.scrollTop = transcriptEl.scrollHeight;
+    } else {
+      transcriptEl.scrollTop = prevScrollTop;
+    }
+
     var label = workCount > 0 ? (s.needs_you ? 'Needs you (' + workCount + ')' : 'Work · ' + workCount + ' item' + (workCount === 1 ? '' : 's')) : 'Work';
     el('work-toggle-label').textContent = label;
     var toggle = el('work-toggle');
@@ -949,12 +1012,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
     return api('/api/chats/' + encodeURIComponent(id)).then(function (detail) {
       if (!detail || !detail.summary) return;
       detail.summary.last_event_seq = detail.summary.last_event_seq || 0;
-      upsertDetail(detail);
+      upsertDetail(detail, true);
       if (id === state.openId) renderDetail();
       renderSidebar();
     }).catch(function (e) {
-      if (e.status === 404 && id === state.openId) {
-        state.openId = null;
+      if (e.status === 404) {
+        state.chats = state.chats.filter(function (c) { return c.id !== id; });
+        delete state.details[id];
+        if (id === state.openId) state.openId = null;
         renderDetail();
         renderSidebar();
       }
@@ -984,7 +1049,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
 
   function connectSSE() {
     if (state.es) state.es.close();
-    var es = new EventSource('/api/events');
+    var url = '/api/events';
+    if (state.lastSeq > 0) url += '?lastEventId=' + encodeURIComponent(String(state.lastSeq));
+    var es = new EventSource(url);
     state.es = es;
 
     es.onopen = function () {
@@ -1032,13 +1099,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus
       location.replace('/pair');
     });
     es.onerror = function () {
+      if (state.es !== es) return;
       setConn(false, 'Reconnecting…');
       es.close();
-      // EventSource handles Last-Event-ID on native retry only when kept open;
-      // on manual close, reconnect explicitly with Last-Event-ID header unsupported
-      // by URL, so fetch snapshot again once live.
+      // Reconnect with Last-Event-ID on the query string: the server replays
+      // missed events from the ring (or sends one fresh full snapshot).
       setTimeout(function () {
-        fetchChats().then(function () { connectSSE(); });
+        if (state.es === es) connectSSE();
       }, 2000);
     };
   }

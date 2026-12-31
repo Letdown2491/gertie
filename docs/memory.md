@@ -13,16 +13,16 @@ you open a new chat.
   keeping from it: **Keep these words**, **Revise** (keeps them and opens the panel to change them), or **Let it go**. Either way it never asks about that session again. Short
   sessions and hello-world chats don't produce one.
 - The same seal **between turns**: when the chat has been quiet for a little while after a few turns, Gertie looks for facts worth keeping without waiting for ✓. Sending a message stops it. A seal you leave unanswered for a day comes back once, in your next session in the project.
-- A seal marked **applied automatically** for the few changes too safe to ask about: by default, links between memories you already have. **Let it go** undoes them. Set `auto_apply = "adds"` under `[memory]` to also save brand-new facts this way, or `"off"` to review everything.
+- A seal marked **applied automatically** for the few changes too safe to ask about: by default, links between memories you already have. **Let it go** undoes them. Pick **Adds** under **Automatic memory writes** in Settings, Memory to also save brand-new facts this way, or **Off** to review everything.
 - A **seal note** when the work relied on a memory, naming it; when a file it cites has
   changed, the note asks **still true** or **revise**.
 - A **weekly cleanup**: once a week, in a quiet moment after a turn, Gertie looks over small groups of memories that overlap, cite the same file, are flagged, or have never been used, and suggests merges, replacements and retirements on one seal. It also suggests corrections you keep making, or that two sessions have relied on, as rules for AGENTS.md, with the line to copy. Only new links between memories apply without asking; everything else waits for your answer. Each cleanup writes a changelog to `dreams/` beside your memories, and since memory is plain markdown tracked by git, a bad cleanup is one `git checkout` away from undone.
 
-That's the whole interaction. Beyond the links on an **applied automatically** seal, nothing changes a memory you already have without your approval, and turning it off is one switch in Settings.
+That's the whole interaction. Beyond what **Automatic memory writes** allows, nothing changes a memory without your approval. Changes to an existing memory always ask, whatever tier you pick. An automatic add promotes to full trust only after several clean uses and replacements or undos within a week stay low; undos after a week don't count against it.
 
 ## The two knobs
 
-Settings has a Memory section: a switch for memory itself and a switch for the weekly cleanup. Like every setting there, a switch saves the moment you flip it. Two things stay in `config.toml` on purpose: `extract_endpoint` (which model makes the proposals) and `auto_apply` (what may apply without asking: `"links"` by default, `"adds"` for new facts too, `"off"` for nothing). Everything else applies only through your answer on the seal. Documented in `config.example.toml`.
+Settings has a Memory section: a switch for memory itself, a switch for the weekly cleanup, and **Automatic memory writes** (**Off**, **Links** by default, or **Adds** for new facts too). Like every setting there, they save the moment you change them. `extract_endpoint` (which model makes the proposals) stays in `config.toml`; `auto_apply` is written there too when you change the picker. Documented in `config.example.toml`.
 
 ## If something's remembered wrong
 

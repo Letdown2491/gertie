@@ -42,6 +42,9 @@ pub struct RemoteCard {
     pub turn_index: usize,
     pub call_id: String,
     pub name: String,
+    /// What a yes actually does (or a public-post warning), matching desktop.
+    #[serde(default)]
+    pub risk: String,
     pub label: String,
     pub kind: String,
     pub status: String,
@@ -207,14 +210,14 @@ impl ChatView {
         let seam = self.seam_state();
         let mut pending_asks = 0usize;
         let mut needs_you = false;
-        for (index, turn) in self.turns.iter().enumerate() {
-            if let Turn::Tool {
-                call,
-                status: status @ ToolStatus::Pending(_),
-                ..
-            } = turn
-            {
-                let _ = self.remote_card_gate(index, call, status, true);
+        for turn in &self.turns {
+            if matches!(
+                turn,
+                Turn::Tool {
+                    status: ToolStatus::Pending(_),
+                    ..
+                }
+            ) {
                 pending_asks += 1;
                 needs_you = true;
             }
@@ -249,6 +252,13 @@ impl ChatView {
         let mut messages = Vec::new();
         let mut cards = Vec::new();
         let live_plan = self.plan.get();
+        // One broker read per snapshot pass, not one per card.
+        let broker_pending: std::collections::HashSet<u64> = self
+            .broker
+            .pending_asks()
+            .into_iter()
+            .map(|ask| ask.id)
+            .collect();
         for (index, turn) in self.turns.iter().enumerate() {
             match turn {
                 Turn::Message {
@@ -276,7 +286,7 @@ impl ChatView {
                     });
                 }
                 Turn::Tool { call, status, .. } => {
-                    cards.push(self.remote_card(index, call, status));
+                    cards.push(self.remote_card(index, call, status, &broker_pending));
                 }
                 Turn::LoadEarlier => {}
             }
@@ -306,7 +316,13 @@ impl ChatView {
         }
     }
 
-    fn remote_card(&self, index: usize, call: &ToolCall, status: &ToolStatus) -> RemoteCard {
+    fn remote_card(
+        &self,
+        index: usize,
+        call: &ToolCall,
+        status: &ToolStatus,
+        broker_pending: &std::collections::HashSet<u64>,
+    ) -> RemoteCard {
         let kind = self.kind_of_call(call);
         let kind_name = format!("{kind:?}").to_lowercase();
         let (label_running, label_done, patch) = self.tool_face_for(index, call);
@@ -404,7 +420,6 @@ impl ChatView {
         // surface the proposal summary and outcome on the phone too.
         let mut lines = Vec::new();
         let mut skill_outcome = outcome.clone();
-        let mut skill_extra_read_only = None;
         if call.name == gertie_tools::skills::PROPOSE_SKILL {
             if let Some(change_id) = self.skill_change_at(index)
                 && let Some(store) = &self.skill_changes
@@ -418,9 +433,7 @@ impl ChatView {
                 }
                 match change.outcome {
                     Outcome::Proposed => {
-                        lines.push("Not answered yet. Answer in Gertie.".into());
                         skill_outcome = None;
-                        skill_extra_read_only = Some("Answer in Gertie (Save or No).".to_string());
                     }
                     Outcome::Approved => {
                         skill_outcome = Some("approved".into());
@@ -437,7 +450,6 @@ impl ChatView {
                 }
             } else if matches!(status, ToolStatus::Done(_)) {
                 skill_outcome = Some("proposed (answer in Gertie)".into());
-                skill_extra_read_only = Some("Answer in Gertie (Save or No).".into());
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.arguments) {
                     for key in ["name", "reason"] {
                         if let Some(text) = value.get(key).and_then(|v| v.as_str()) {
@@ -448,19 +460,32 @@ impl ChatView {
             }
         }
 
-        let (answerable, gate_reason, card_kind) =
-            self.remote_card_gate(index, call, status, skill_extra_read_only.is_none());
+        let (answerable, read_only_reason, card_kind) =
+            self.remote_card_gate(index, call, status, broker_pending);
 
-        let read_only_reason = if matches!(status, ToolStatus::Pending(_)) {
-            Some(gate_reason.unwrap_or_else(|| "Answer in Gertie".to_string()))
-        } else {
-            skill_extra_read_only
+        let risk = match call.name.as_str() {
+            "nostr_post" => super::transcript::NOSTR_WARNING.to_string(),
+            _ if matches!(
+                call.name.as_str(),
+                "memory_proposal" | "propose_skill" | "ask_user" | "mode_confirm"
+            ) || call.name == gertie_core::PLAN_TOOL =>
+            {
+                String::new()
+            }
+            _ if self
+                .tools
+                .get(call.name.as_str())
+                .is_some_and(|t| t.mutates() || t.asks()) =>
+            {
+                super::approval::what_it_does(call).to_string()
+            }
+            _ => String::new(),
         };
-
         RemoteCard {
             turn_index: index,
             call_id: call.id.clone(),
             name: call.name.clone(),
+            risk,
             label,
             kind: kind_name,
             status: status_name.into(),
@@ -491,10 +516,14 @@ impl ChatView {
         _index: usize,
         call: &ToolCall,
         status: &ToolStatus,
-        skill_ok: bool,
+        broker_pending: &std::collections::HashSet<u64>,
     ) -> (bool, Option<String>, String) {
-        if call.name == "propose_skill" || !skill_ok {
-            return (false, Some("Answer in Gertie".into()), "read_only".into());
+        if call.name == gertie_tools::skills::PROPOSE_SKILL {
+            return (
+                false,
+                Some("Answer in Gertie (Save or No).".into()),
+                "read_only".into(),
+            );
         }
         let ToolStatus::Pending(id) = status else {
             return (false, None, "read_only".into());
@@ -502,12 +531,7 @@ impl ChatView {
         // Restored rows never reach ToolStatus::Pending, but also verify
         // any broker id against the live broker pending list so an ask
         // resolved elsewhere (or before a reconnect) is never stale.
-        let broker_ids: std::collections::HashSet<u64> = self
-            .broker
-            .pending_asks()
-            .into_iter()
-            .map(|ask| ask.id)
-            .collect();
+        let broker_ids = broker_pending;
         match call.name.as_str() {
             "mode_confirm" => (
                 false,
@@ -516,11 +540,11 @@ impl ChatView {
             ),
             "nostr_post" => (
                 false,
-                Some("Answer in Gertie (a post in your name).".into()),
+                Some("Answer in Gertie (Nostr posts stay on this computer).".into()),
                 "read_only".into(),
             ),
             "ask_user" => {
-                if broker_ids.contains(id) {
+                if *id < 0x8000_0000_0000_0000 && broker_ids.contains(id) {
                     (true, None, "ask_user".into())
                 } else {
                     (
@@ -544,14 +568,38 @@ impl ChatView {
                 }
             }
             gertie_core::PLAN_TOOL => {
-                if broker_ids.contains(id) {
+                if *id < 0x8000_0000_0000_0000 && broker_ids.contains(id) {
                     (true, None, "plan".into())
                 } else {
                     (false, Some("Answer in Gertie".into()), "read_only".into())
                 }
             }
             _ => {
-                if *id < 0x8000_0000_0000_0000 && broker_ids.contains(id) {
+                if *id >= 0x8000_0000_0000_0000 {
+                    return (
+                        false,
+                        Some("Answer in Gertie (local-only card).".into()),
+                        "read_only".into(),
+                    );
+                }
+                let Some(tool) = self.tools.get(&call.name) else {
+                    return (
+                        false,
+                        Some("Answer in Gertie (this tool's effects are not known here).".into()),
+                        "read_only".into(),
+                    );
+                };
+                if tool.third_party() {
+                    return (
+                        false,
+                        Some(
+                            "Answer in Gertie (MCP and third-party tools stay on this computer)."
+                                .into(),
+                        ),
+                        "read_only".into(),
+                    );
+                }
+                if broker_ids.contains(id) {
                     (true, None, "permission".into())
                 } else {
                     (
@@ -614,8 +662,16 @@ impl ChatView {
                 }
                 let id = *id;
                 let worker = *worker;
+                let broker_pending: std::collections::HashSet<u64> = self
+                    .broker
+                    .pending_asks()
+                    .into_iter()
+                    .map(|ask| ask.id)
+                    .collect();
                 let (answerable, reason, expected_kind) =
-                    self.remote_card_gate(turn_index, call, status, true);
+                    self.remote_card_gate(turn_index, call, status, &broker_pending);
+                // `reason` on an answerable card is the read-only display
+                // fallback ("Answer in Gertie"), never a refusal text.
                 if !answerable || (!card_kind.is_empty() && card_kind != expected_kind) {
                     return Err(RemoteCommandError::new(
                         409,
@@ -684,26 +740,24 @@ impl ChatView {
 }
 
 fn remote_card_arguments(call: &ToolCall) -> String {
-    if let Some(command) = crate::chat::shape::command_of(&call.arguments) {
-        return command;
-    }
     if call.name == "memory_proposal" {
         return String::new();
     }
-    if call.name == gertie_core::PLAN_TOOL || call.name == "ask_user" {
-        return String::new();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
+        return gertie_core::agent::sanitize_untrusted(&call.arguments, 16_000);
+    };
+    if let Some(obj) = value.as_object() {
+        if obj.len() == 1 {
+            if let Some(command) = obj.get("command").and_then(|v| v.as_str()) {
+                return gertie_core::agent::sanitize_untrusted(command, 16_000);
+            }
+            if let Some(path) = obj.get("path").and_then(|v| v.as_str()) {
+                return gertie_core::agent::sanitize_untrusted(path, 4_000);
+            }
+        }
+        // Multi-field call: show every field so nothing rides along hidden behind `path` or `command`.
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        return gertie_core::agent::sanitize_untrusted(&pretty, 16_000);
     }
-    if let Some(path) = crate::chat::shape::path_of(&call.arguments) {
-        return path;
-    }
-    let trimmed = call.arguments.trim();
-    if trimmed.is_empty() || trimmed == "{}" {
-        return String::new();
-    }
-    let text: String = trimmed.chars().take(4000).collect();
-    if trimmed.chars().count() > 4000 {
-        format!("{text}\n… (truncated, full text in Gertie)")
-    } else {
-        text
-    }
+    gertie_core::agent::sanitize_untrusted(&call.arguments, 16_000)
 }

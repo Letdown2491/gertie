@@ -186,6 +186,10 @@ pub const WEB_SOURCE: &str = "web";
 /// harness observed, the files a turn edited and the check that passed.
 pub const VERIFIED_SOURCE: &str = "verified";
 
+/// The source mark of an inferred session fact (#184): never `Direct`,
+/// never `Correction`.
+pub const EXTRACTED_SOURCE: &str = "extracted";
+
 /// Where an entry came from (#45), read from its `[source: ...]` mark.
 /// A label informs; it never changes ranking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1751,15 +1755,20 @@ impl MemoryStore {
                 })?
                 .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
             let mut ustmt = connection.prepare(
-                "SELECT DISTINCT entry_id FROM memory_autoapplied \
+                "SELECT entry_id, substr(applied_at, 1, 10), substr(undone_at, 1, 10) \
+                 FROM memory_autoapplied \
                  WHERE kind = 'add' AND root IN (?1, ?2) AND undone_at IS NOT NULL \
                  AND applied_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ?3, '-90 days')",
             )?;
-            let undone: std::collections::HashSet<String> = ustmt
+            let undone: Vec<(String, String, String)> = ustmt
                 .query_map(rusqlite::params![project, global, now], |row| {
-                    row.get::<_, String>(0)
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?
-                .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, rusqlite::Error>((reviewed as usize, approved as usize, adds, undone))
         })?;
         let entries = self.scan();
@@ -1767,9 +1776,26 @@ impl MemoryStore {
         let mut bad_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for (id, applied_on) in &adds {
             ids.insert(id.as_str());
-            if undone_ids.contains(id) {
-                bad_ids.insert(id.as_str());
-                continue;
+            let undone_within_week = undone_ids.iter().any(|(uid, uapplied, uundone)| {
+                uid == id
+                    && uapplied == applied_on
+                    && days_between(uapplied, uundone).is_some_and(|days| (0..=7).contains(&days))
+            });
+            if undone_within_week {
+                // Match the live entry's added_at to this application so an
+                // older undo on a recycled id never taints a newer add.
+                let id_present = entries.iter().any(|entry| entry.id == *id);
+                let matches_this_add = entries.iter().any(|entry| {
+                    entry.id == *id
+                        && entry
+                            .added_at
+                            .as_deref()
+                            .is_some_and(|added| added >= applied_on.as_str())
+                });
+                if !id_present || matches_this_add {
+                    bad_ids.insert(id.as_str());
+                    continue;
+                }
             }
             if let Some(entry) = entries.iter().find(|entry| {
                 entry.id == *id
@@ -2553,7 +2579,7 @@ impl MemoryStore {
         let date = self.today()?;
         // A correction (#44) is the user stating the rule directly:
         // it starts one vote up, ahead of facts the model inferred.
-        let helpful = u32::from(source.as_deref() == Some(CORRECTION_SOURCE));
+        let helpful = u32::from(Origin::of(source.as_deref()) == Origin::Correction);
         let line = render_line(&MemoryEntry {
             id: id.clone(),
             file: file.clone(),
@@ -2678,81 +2704,106 @@ impl MemoryStore {
     /// flagged ids, in file order.
     /// One-time cleanup (#183): drops `recheck` flags that were minted from
     /// shared origin labels like `"session"` or `"web"`, keeping only flags
-    /// justified by a `builds_on`/`solves` link or a shared numeric
-    /// session id with a target that was corrected (not archived). Runs outside any DB lock while writing
-    /// markdown, then records the migration and lets `sync` re-index.
+    /// justified by a `builds_on`/`solves` link to a non-archived target or a
+    /// shared numeric session id with a non-archived target. Scoped per project root so one root's cleanup never skips
+    /// another's, writes markdown without holding a DB lock, then lets `sync`
+    /// re-index.
     fn clean_false_rechecks(&self) -> rusqlite::Result<usize> {
-        const NAME: &str = "recheck_false_sources";
-        let done: i64 = self
-            .store
-            .with_connection(|connection| -> rusqlite::Result<i64> {
-                connection.query_row(
-                    "SELECT count(*) FROM memory_migrations WHERE name = ?1",
-                    rusqlite::params![NAME],
-                    |row| row.get(0),
-                )
-            })?;
-        if done > 0 {
-            return Ok(0);
-        }
-
-        let entries = self.scan();
-        let live =
-            |entry: &MemoryEntry| entry.superseded_by.is_none() && entry.valid_until.is_none();
-        let by_id: std::collections::HashMap<&str, &MemoryEntry> =
-            entries.iter().map(|e| (e.id.as_str(), e)).collect();
-        let mut cleaned = 0;
-        for entry in &entries {
-            if !live(entry) || entry.recheck.is_empty() {
+        let mut total = 0;
+        for tier in [Tier::Project, Tier::Global] {
+            let root_path = self.root(tier);
+            if !root_path.exists() {
+                // Nothing on disk for this tier yet; do not burn the marker
+                // before its files are ever written.
                 continue;
             }
-            let session = numeric_session_id(entry.source_session.as_deref());
-            let justified: Vec<String> = entry
-                .recheck
-                .iter()
-                .filter(|target_id| {
-                    let Some(target) = by_id.get(target_id.as_str()) else {
-                        return false;
-                    };
-                    // A corrected (superseded) target is what a recheck flag is
-                    // FOR; only an archived or missing target is dead.
-                    let archived = target.valid_until.is_some() && target.superseded_by.is_none();
-                    if archived {
-                        return false;
+            let name = format!("recheck_false_sources:{}", self.root_key(tier));
+            let done: i64 = self
+                .store
+                .with_connection(|connection| -> rusqlite::Result<i64> {
+                    connection.query_row(
+                        "SELECT count(*) FROM memory_migrations WHERE name = ?1",
+                        rusqlite::params![name],
+                        |row| row.get(0),
+                    )
+                })?;
+            if done > 0 {
+                continue;
+            }
+
+            static CLEAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _clean_guard = CLEAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let cleaned = (|| -> rusqlite::Result<usize> {
+                let entries: Vec<MemoryEntry> = self
+                    .scan()
+                    .into_iter()
+                    .filter(|e| tier_of(&e.id) == tier)
+                    .collect();
+                let all_entries = self.scan();
+                let by_id: std::collections::HashMap<&str, &MemoryEntry> =
+                    all_entries.iter().map(|e| (e.id.as_str(), e)).collect();
+                let mut cleaned = 0;
+                for entry in &entries {
+                    if entry.superseded_by.is_some()
+                        || entry.valid_until.is_some()
+                        || entry.recheck.is_empty()
+                    {
+                        continue;
                     }
-                    let linked = entry.links.iter().any(|link| {
-                        &link.to == *target_id
-                            && (link.relation == "builds_on" || link.relation == "solves")
+                    let session = numeric_session_id(entry.source_session.as_deref());
+                    let justified: Vec<String> = entry
+                        .recheck
+                        .iter()
+                        .filter(|target_id| {
+                            let Some(target) = by_id.get(target_id.as_str()) else {
+                                return false;
+                            };
+                            // A corrected (superseded) target is what a recheck
+                            // flag is FOR; only an archived target is dead.
+                            let archived =
+                                target.valid_until.is_some() && target.superseded_by.is_none();
+                            if archived {
+                                return false;
+                            }
+                            let linked = entry.links.iter().any(|link| {
+                                &link.to == *target_id
+                                    && (link.relation == "builds_on" || link.relation == "solves")
+                            });
+                            let same_session = session.is_some()
+                                && numeric_session_id(target.source_session.as_deref()) == session;
+                            linked || same_session
+                        })
+                        .cloned()
+                        .collect();
+                    if justified == entry.recheck {
+                        continue;
+                    }
+                    let line = render_line(&MemoryEntry {
+                        recheck: justified,
+                        ..entry.clone()
                     });
-                    let same_session = session.is_some()
-                        && numeric_session_id(target.source_session.as_deref()) == session;
-                    linked || same_session
-                })
-                .cloned()
-                .collect();
-            if justified == entry.recheck {
-                continue;
-            }
-            let line = render_line(&MemoryEntry {
-                recheck: justified,
-                ..entry.clone()
-            });
-            rewrite_line(
-                self.root(tier_of(&entry.id)).join(&entry.file),
-                &entry.id,
-                |_| Ok(line),
-            )?;
-            cleaned += 1;
-        }
+                    match rewrite_line(root_path.join(&entry.file), &entry.id, |_| Ok(line)) {
+                        Ok(()) => cleaned += 1,
+                        // The line moved or vanished between scan and write
+                        // (another window rewrote it): leave it for the next
+                        // pass rather than failing `sync` on every turn.
+                        Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(cleaned)
+            })()?;
 
-        self.store.with_connection(|connection| {
-            connection.execute(
-                "INSERT OR IGNORE INTO memory_migrations (name) VALUES (?1)",
-                rusqlite::params![NAME],
-            )?;
-            Ok::<(), rusqlite::Error>(())
-        })?;
-        Ok(cleaned)
+            self.store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT OR IGNORE INTO memory_migrations (name) VALUES (?1)",
+                    rusqlite::params![name],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })?;
+            total += cleaned;
+        }
+        Ok(total)
     }
 
     fn flag_dependents(&self, id: &str, by: Option<&str>) -> rusqlite::Result<Vec<String>> {
@@ -4094,8 +4145,13 @@ where
     let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end_matches('\n');
-        if trimmed.starts_with(&needle) && !changed {
-            let new_line = (edit.take().unwrap())(trimmed).map_err(io_error)?;
+        // Match leading-indented bullets too: `sync` indexes `line.trim()`,
+        // so an indented `- [pN]` entry must be editable by its id as well.
+        let indent_len = trimmed.len() - trimmed.trim_start().len();
+        let (indent, body) = trimmed.split_at(indent_len);
+        if body.starts_with(&needle) && !changed {
+            let new_line = (edit.take().unwrap())(body).map_err(io_error)?;
+            out.push_str(indent);
             out.push_str(&new_line);
             out.push('\n');
             changed = true;
@@ -4881,6 +4937,30 @@ mod tests {
             },
             "undo keeps the row, marked; the superseded entry stays history"
         );
+    }
+
+    #[test]
+    fn rewrite_line_matches_indented_bullets_and_preserves_indent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("gotchas.md");
+        std::fs::write(
+            &path,
+            "  - [p1] helpful=0 harmful=0 indented\n- [p2] helpful=0 harmful=0 plain\n",
+        )
+        .unwrap();
+        rewrite_line(path.clone(), "p1", |line| {
+            Ok(render_line(&MemoryEntry {
+                helpful: 3,
+                ..parse_entry(line, Tier::Project, "gotchas.md").unwrap()
+            }))
+        })
+        .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.starts_with("  - [p1] helpful=3 harmful=0 indented\n"),
+            "{after}"
+        );
+        assert!(after.contains("- [p2] helpful=0 harmful=0 plain"));
     }
 
     /// #124: a waiting proposal survives a restart, surfaces once from
@@ -6047,8 +6127,11 @@ mod tests {
         sessions
             .with_connection(|c| {
                 c.execute(
-                    "INSERT OR IGNORE INTO memory_migrations (name) VALUES ('recheck_false_sources')",
-                    [],
+                    "INSERT OR IGNORE INTO memory_migrations (name) VALUES (?1)",
+                    rusqlite::params![format!(
+                        "recheck_false_sources:{}",
+                        store.root_key(Tier::Project)
+                    )],
                 )?;
                 Ok::<(), rusqlite::Error>(())
             })
@@ -6057,7 +6140,7 @@ mod tests {
         sessions
             .with_connection(|c| {
                 c.execute(
-                    "DELETE FROM memory_migrations WHERE name = 'recheck_false_sources'",
+                    "DELETE FROM memory_migrations WHERE name LIKE 'recheck_false_sources%'",
                     [],
                 )?;
                 Ok::<(), rusqlite::Error>(())
@@ -7254,5 +7337,103 @@ mod tests {
         assert!(theirs.scan()[0].evidence.iter().all(|cited| {
             theirs.changed_evidence(&theirs.scan()[0]).is_empty() && cited.path == "src/x.rs"
         }));
+    }
+
+    #[test]
+    fn correction_origin_survives_stamp_session_with_helpful_vote_and_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _session) = store_with_roots(&tmp);
+        let mut ops = vec![Op::Add {
+            file: "preferences.md".into(),
+            text: "Prefer short answers".into(),
+            source: Some(CORRECTION_SOURCE.into()),
+            evidence: Vec::new(),
+        }];
+        stamp_session(&mut ops, 34);
+        let report = store.apply(&ops, 1024).expect("apply correction");
+        assert_eq!(
+            report.added.len(),
+            1,
+            "apply wrote the correction: {report:?}"
+        );
+        let entries = store.scan();
+        let entry = entries
+            .iter()
+            .find(|e| e.id == report.added[0])
+            .expect("entry present");
+        assert_eq!(entry.origin(), Origin::Correction);
+        assert_eq!(
+            entry.helpful, 1,
+            "correction starts one vote up after stamping"
+        );
+    }
+
+    #[test]
+    fn clean_false_rechecks_runs_per_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tempfile::tempdir().unwrap();
+        let shared_sessions =
+            Arc::new(crate::SessionStore::open(&db_dir.path().join("sessions.db")).unwrap());
+        let global = tmp.path().join("global");
+        std::fs::create_dir_all(&global).unwrap();
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir_all(tmp.path().join(name)).unwrap();
+            std::fs::write(
+                tmp.path().join(name).join("gotchas.md"),
+                concat!(
+                    "- [p1] helpful=0 harmful=0 corrected fact [source: 9] [superseded by: p9]\n",
+                    "- [p2] helpful=0 harmful=0 other fact [source: 9]\n",
+                    "- [p3] helpful=0 harmful=0 false recheck [recheck: p2] [source: 34, web]\n",
+                    "- [p4] helpful=0 harmful=0 link recheck [links: builds_on p1] [recheck: p1] [source: session]\n",
+                    "- [p5] helpful=0 harmful=0 sibling recheck [recheck: p2] [source: 9, web]\n",
+                ),
+            )
+            .unwrap();
+        }
+        let store_a = MemoryStore::open(
+            tmp.path().join("alpha"),
+            global.clone(),
+            shared_sessions.clone(),
+        );
+        store_a.sync().unwrap();
+        // Second store on a different project root sharing sessions.db must
+        // still run its own cleanup (per-root migration marker).
+        let store_b = MemoryStore::open(tmp.path().join("beta"), global, shared_sessions);
+        store_b.sync().unwrap();
+
+        for store in [&store_a, &store_b] {
+            let entries = store.scan();
+            let get = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+            assert!(get("p3").recheck.is_empty(), "unrelated false flag dropped");
+            assert_eq!(get("p4").recheck, vec!["p1"], "link recheck kept");
+            assert_eq!(
+                get("p5").recheck,
+                vec!["p2"],
+                "live same-session recheck kept"
+            );
+        }
+    }
+
+    #[test]
+    fn promotion_undo_window_counts_only_seven_day_undo_on_that_application() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _session) = store_with_roots(&tmp);
+        let root = store.root(Tier::Project).to_string_lossy().into_owned();
+        store.store.with_connection(|c| {
+            for (eid, applied, undone) in [
+                ("p201", "2027-01-10T09:00:00.000Z", Some("2027-01-20T09:00:00.000Z")),
+                ("p202", "2027-01-10T09:00:00.000Z", Some("2027-01-15T09:00:00.000Z")),
+            ] {
+                c.execute(
+                    "INSERT INTO memory_autoapplied (session_id, root, kind, entry_id, applied_at, undone_at, detail, op) \
+                     VALUES (1, ?1, 'add', ?2, ?3, ?4, '', '{}')",
+                    rusqlite::params![root, eid, applied, undone],
+                )?;
+            }
+            Ok::<(), rusqlite::Error>(())
+        }).unwrap();
+        let got = store.promotion_inputs_at("2027-01-30").unwrap();
+        assert_eq!(got.2, 2, "two distinct trials: {got:?}");
+        assert_eq!(got.3, 1, "only the within-week undo counts as bad: {got:?}");
     }
 }
