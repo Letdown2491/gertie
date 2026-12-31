@@ -376,6 +376,7 @@ impl ChatView {
                 if stopped {
                     this.on_stopped(cx);
                 }
+                this.sweep_turn_end_cards(turn_token, stopped, cx);
                 this.flush_stream(cx);
                 this.streaming = false;
                 this.writing.clear();

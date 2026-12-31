@@ -4471,6 +4471,315 @@ fn pump_until_done(fixture: &mut Fixture) {
     pump(fixture, 5);
 }
 
+/// A worker's inner tool call has its own call id, distinct from the
+/// leader's outer `agent_*` call id (unlike `WorkerAskTool`, which
+/// reuses the outer id).
+struct RealWorkerAskTool {
+    broker: Arc<gertie_core::PermissionBroker>,
+}
+
+impl gertie_core::Tool for RealWorkerAskTool {
+    fn name(&self) -> &'static str {
+        "real_worker_ask"
+    }
+
+    fn description(&self) -> String {
+        "test double: registers a worker ask with an inner call id".into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    fn run<'a>(
+        &'a self,
+        _arguments: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gertie_core::ToolResult> + Send + 'a>>
+    {
+        Box::pin(async move { Ok("outer done".into()) })
+    }
+
+    fn run_with_call<'a>(
+        &'a self,
+        _call: &'a gertie_core::ToolCall,
+        _progress: &'a gertie_core::WorkerProgress,
+        turn_token: Option<gertie_core::TurnToken>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = gertie_core::ToolResult> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let (_id, answer) = self.broker.request(
+                gertie_core::ToolCall {
+                    id: "inner-worker-call-1".into(),
+                    name: "bash".into(),
+                    arguments: "{\"command\":\"echo hi\"}".into(),
+                },
+                gertie_core::PromptSource::Worker,
+                turn_token,
+            );
+            match answer.await {
+                Ok(gertie_core::PermissionDecision::Approve) => Ok("outer done".into()),
+                Ok(gertie_core::PermissionDecision::Deny { .. }) => Ok("outer denied".into()),
+                Err(_) => Ok("outer dropped".into()),
+            }
+        })
+    }
+}
+
+#[test]
+fn a_worker_ask_card_settles_to_done_after_approve_and_turn_end() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("worker.toml"),
+        "[[steps]]\ntext = ''\n\
+         [[steps.tool_calls]]\nname = 'real_worker_ask'\narguments = '{}'\n\
+         [[steps]]\ntext = 'finished'\n",
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "worker".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let broker = Arc::new(gertie_core::PermissionBroker::new());
+    let store = Arc::new(memory_store());
+    let mut fixture = fixture_built(
+        store,
+        None,
+        None,
+        None,
+        Some(provider),
+        Some(broker.clone()),
+        vec![Arc::new(RealWorkerAskTool {
+            broker: broker.clone(),
+        })],
+        None,
+        None,
+    );
+
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+    pump_until_asked(&mut fixture);
+    let index = view_state(&mut fixture, |view| {
+        view.pending_card_index_for_test("bash")
+            .expect("worker bash card")
+    });
+    fixture.act(|window, cx| {
+        window.click(format!("approve-{index}"), cx);
+    });
+    pump_until_done(&mut fixture);
+
+    let leftover = view_state(&mut fixture, ChatView::non_done_tool_cards_for_test);
+    assert!(
+        leftover.is_empty(),
+        "worker ask card must not stay Pending/Running after approval and turn end: {leftover:?}"
+    );
+    assert!(
+        broker
+            .subscribe(gertie_core::AskFilter::EveryWorkerAsk)
+            .try_recv()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_broker_respond_elsewhere_settles_the_worker_card_and_the_worker() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("worker.toml"),
+        "[[steps]]\ntext = ''\n\
+         [[steps.tool_calls]]\nname = 'real_worker_ask'\narguments = '{}'\n\
+         [[steps]]\ntext = 'finished'\n",
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "worker".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let broker = Arc::new(gertie_core::PermissionBroker::new());
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        None,
+        None,
+        Some(provider),
+        Some(broker.clone()),
+        vec![Arc::new(RealWorkerAskTool {
+            broker: broker.clone(),
+        })],
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios];
+
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+    pump_until_asked(&mut fixture);
+    let asks = broker.pending_asks();
+    assert_eq!(asks.len(), 1, "one worker ask registered");
+    assert_eq!(asks[0].call.id, "inner-worker-call-1");
+
+    // Answer directly on the broker, as a phone or another tab would.
+    assert!(broker.respond(asks[0].id, gertie_core::PermissionDecision::Approve));
+    assert!(!broker.respond(asks[0].id, gertie_core::PermissionDecision::Approve));
+    pump_until_done(&mut fixture);
+
+    let leftover = view_state(&mut fixture, ChatView::non_done_tool_cards_for_test);
+    assert!(
+        leftover.is_empty(),
+        "broker.respond outside the view must settle its card: {leftover:?}"
+    );
+    assert!(broker.pending_asks().is_empty());
+}
+
+#[test]
+fn mode_confirm_cards_leave_pending_on_approve_and_deny() {
+    let mut approve_fixture = fixture();
+    let view = approve_fixture.view.clone();
+    approve_fixture.cx.update(|cx| {
+        view.upgrade()
+            .expect("view alive")
+            .update(cx, |view, cx| view.full_access_confirm(cx));
+    });
+    approve_fixture.act(|window, cx| {
+        let index = view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .pending_card_index_for_test("mode_confirm")
+            .expect("confirm card");
+        window.click(format!("approve-{index}"), cx);
+    });
+    assert!(
+        view_state(&mut approve_fixture, |view| {
+            view.pending_card_index_for_test("mode_confirm").is_none()
+        }),
+        "approved mode_confirm must not stay Pending"
+    );
+    assert_eq!(
+        view_state(&mut approve_fixture, |view| view.live_mode_for_test()),
+        gertie_core::PermissionMode::FullAccess,
+        "approve switches mode"
+    );
+
+    let mut deny_fixture = fixture();
+    let deny_view = deny_fixture.view.clone();
+    deny_fixture.cx.update(|cx| {
+        deny_view
+            .upgrade()
+            .expect("view alive")
+            .update(cx, |view, cx| view.full_access_confirm(cx));
+    });
+    deny_fixture.act(|window, cx| {
+        let index = deny_view
+            .upgrade()
+            .expect("view alive")
+            .read(cx)
+            .pending_card_index_for_test("mode_confirm")
+            .expect("confirm card");
+        window.click(format!("deny-{index}"), cx);
+    });
+    assert!(
+        view_state(&mut deny_fixture, |view| {
+            view.pending_card_index_for_test("mode_confirm").is_none()
+        }),
+        "denied mode_confirm must not stay Pending"
+    );
+    assert_ne!(
+        view_state(&mut deny_fixture, |view| view.live_mode_for_test()),
+        gertie_core::PermissionMode::FullAccess
+    );
+}
+
+#[test]
+fn stopping_a_turn_with_a_parked_worker_ask_clears_broker_and_cards() {
+    let scenarios = tempfile::tempdir().expect("scenario dir");
+    std::fs::write(
+        scenarios.path().join("worker.toml"),
+        "[[steps]]\ntext = ''\n\
+         [[steps.tool_calls]]\nname = 'real_worker_ask'\narguments = '{}'\n\
+         [[steps]]\ntext = 'finished'\n",
+    )
+    .expect("scenario file");
+    let endpoint = gertie_providers::Endpoint {
+        stall_timeout: None,
+        reasoning_effort: None,
+        name: "replay".into(),
+        base_url: scenarios.path().to_string_lossy().into_owned(),
+        model: "worker".into(),
+        api_key: None,
+        context_window: None,
+        wire: gertie_providers::Wire::Replay,
+        vision: true,
+    };
+    let provider = Arc::new(
+        gertie_providers::AnyProvider::with_endpoints(vec![endpoint]).expect("replay provider"),
+    );
+    let broker = Arc::new(gertie_core::PermissionBroker::new());
+    let mut fixture = fixture_built(
+        Arc::new(memory_store()),
+        None,
+        None,
+        None,
+        Some(provider),
+        Some(broker.clone()),
+        vec![Arc::new(RealWorkerAskTool {
+            broker: broker.clone(),
+        })],
+        None,
+        None,
+    );
+    fixture.hold = vec![scenarios];
+    fixture.act(|window, cx| {
+        window.input("go", cx);
+        window.press("enter", cx);
+    });
+    pump_until_asked(&mut fixture);
+    assert_eq!(broker.pending_asks().len(), 1);
+
+    let view = fixture.view.clone();
+    fixture.cx.update(|cx| {
+        view.upgrade()
+            .expect("view alive")
+            .update(cx, |view, cx| view.stop_turn(cx));
+    });
+    pump_until_done(&mut fixture);
+    assert!(
+        broker.pending_asks().is_empty(),
+        "cancel_turn must clear this turn's broker asks"
+    );
+    let pending: Vec<_> = view_state(&mut fixture, ChatView::non_done_tool_cards_for_test)
+        .into_iter()
+        .filter(|(_, status, _)| *status == "pending")
+        .collect();
+    assert!(
+        pending.is_empty(),
+        "no Pending cards survive a stop: {pending:?}"
+    );
+}
+
 #[test]
 fn a_worker_ask_bubbles_into_the_transcript_and_the_answer_reaches_the_worker() {
     // The scripted leader turn: one call to the test's worker-ask tool,

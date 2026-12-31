@@ -67,11 +67,20 @@ pub struct PermissionBroker {
     /// surface (multiple tabs, a panel, a headless monitor), each with
     /// its filter.
     subscribers: Mutex<Vec<(AskFilter, tokio::sync::mpsc::UnboundedSender<PendingAsk>)>>,
+    /// Every resolved broker ask id and the decision that settled it,
+    /// whatever surface answered it (a card, another tab, a remote
+    /// page). Surfaces use it to settle cards they did not click.
+    resolved_tx: tokio::sync::broadcast::Sender<(u64, PermissionDecision)>,
+}
+
+struct PendingEntry {
+    ask: PendingAsk,
+    sender: oneshot::Sender<PermissionDecision>,
 }
 
 struct BrokerState {
     next_id: u64,
-    pending: Vec<(u64, oneshot::Sender<PermissionDecision>)>,
+    pending: Vec<PendingEntry>,
 }
 
 impl Default for PermissionBroker {
@@ -88,6 +97,7 @@ impl PermissionBroker {
                 pending: Vec::new(),
             })),
             subscribers: Mutex::new(Vec::new()),
+            resolved_tx: tokio::sync::broadcast::channel(256).0,
         }
     }
 
@@ -102,23 +112,28 @@ impl PermissionBroker {
         turn: Option<TurnToken>,
     ) -> (u64, oneshot::Receiver<PermissionDecision>) {
         let (respond, answer) = oneshot::channel();
+        let ask = PendingAsk {
+            id: 0,
+            call: call.clone(),
+            source,
+            turn,
+        };
+        let mut ask = ask;
         let id = {
             let mut state = self.state.lock().unwrap();
             // Asks whose asker is gone (a stopped turn, a closed view)
             // can never be answered: their entries would only pile up.
-            state.pending.retain(|(_, sender)| !sender.is_closed());
+            state.pending.retain(|entry| !entry.sender.is_closed());
             let id = state.next_id;
             state.next_id += 1;
-            state.pending.push((id, respond));
+            ask.id = id;
+            state.pending.push(PendingEntry {
+                ask: ask.clone(),
+                sender: respond,
+            });
             id
         };
         if source == PromptSource::Worker {
-            let ask = PendingAsk {
-                id,
-                call: call.clone(),
-                source,
-                turn,
-            };
             let mut subscribers = self.subscribers.lock().unwrap();
             // Retain only live subscribers; a surface that went away
             // takes its ask cards with it.
@@ -141,18 +156,70 @@ impl PermissionBroker {
         (id, answer)
     }
 
-    /// The UI answers by id. Returns false if the id is unknown or
-    /// already answered (double click), harmless either way.
+    /// Resolves a pending broker ask. Returns `true` iff this call
+    /// removed a live ask from `pending_asks()` (won the race to answer
+    /// it), `false` if the id is unknown or already resolved. A dropped
+    /// receiver (cancelled loop) still counts as resolved because the
+    /// entry is gone, and every resolution emits `(id, decision)` on
+    /// [`Self::subscribe_resolved`] so other surfaces settle their cards.
     pub fn respond(&self, id: u64, decision: PermissionDecision) -> bool {
         let sender = {
             let mut state = self.state.lock().unwrap();
-            let index = state.pending.iter().position(|(pending, _)| *pending == id);
+            let index = state.pending.iter().position(|entry| entry.ask.id == id);
             match index {
-                Some(index) => state.pending.remove(index).1,
+                Some(index) => state.pending.remove(index).sender,
                 None => return false,
             }
         };
-        sender.send(decision).is_ok()
+        let _ = sender.send(decision.clone());
+        let _ = self.resolved_tx.send((id, decision));
+        true
+    }
+
+    /// Every broker ask still waiting on an answer, in registration order.
+    pub fn pending_asks(&self) -> Vec<PendingAsk> {
+        let mut state = self.state.lock().unwrap();
+        state.pending.retain(|entry| !entry.sender.is_closed());
+        state
+            .pending
+            .iter()
+            .map(|entry| entry.ask.clone())
+            .collect()
+    }
+
+    /// Fires `(ask_id, decision)` whenever any ask is resolved (by
+    /// `respond` or `cancel_turn`), whoever answered it. Lagged
+    /// receivers can reconcile against [`Self::pending_asks`].
+    pub fn subscribe_resolved(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(u64, PermissionDecision)> {
+        self.resolved_tx.subscribe()
+    }
+
+    /// Denies and removes every still-pending ask stamped with `turn`
+    /// (both leader and worker asks of that turn; an ended or stopped
+    /// turn can never answer them). Emits each resolution so cards
+    /// listening on `subscribe_resolved` close too.
+    pub fn cancel_turn(&self, turn: TurnToken) {
+        let removed: Vec<PendingEntry> = {
+            let mut state = self.state.lock().unwrap();
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(state.pending.len());
+            for entry in std::mem::take(&mut state.pending) {
+                if entry.ask.turn == Some(turn) {
+                    removed.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            state.pending = kept;
+            removed
+        };
+        for entry in removed {
+            let decision = PermissionDecision::Deny { feedback: None };
+            let _ = entry.sender.send(decision.clone());
+            let _ = self.resolved_tx.send((entry.ask.id, decision));
+        }
     }
 
     /// A stream of worker asks. Any number of surfaces subscribe; a
@@ -242,7 +309,7 @@ impl PermissionMode {
 /// flags `agent_loop` gates on, so a FullAccess chat never reads "shows
 /// the user a card and waits" while running unasked (and the reverse).
 pub fn permission_mode_prompt(mode: PermissionMode, sandbox_bash: bool) -> String {
-    let base = match mode {
+    match mode {
         PermissionMode::Supervised => {
             "Permission mode (supervised): read-only tools run without asking; anything that changes the world shows the user an approval card and the turn waits for their answer. Never treat prose permission (\"go ahead\") as approval: the loop only proceeds when the tool's card is answered, so call the tool instead of asking \"shall I?\" in text."
                 .to_string()
@@ -271,8 +338,7 @@ pub fn permission_mode_prompt(mode: PermissionMode, sandbox_bash: bool) -> Strin
                 "Permission mode (full access): file edits and bash run immediately with no approval card shown and no wait on the user. Do not stop to ask \"shall I proceed?\" in prose or announce that you are waiting on a card for routine work you were asked to do: make the tool call. Still required by policy regardless of mode: `nostr_post` always asks the user before posting in their name, `start_cards` always asks, writes to files that run later (like `.git/` hooks, `.gertie/` config, `AGENTS.md`, `.envrc`, `.cargo/`) still prompt unless the loop pre-approved them, and any explicit rule in the user's instructions or AGENTS.md (such as discuss-first or confirm-before-posting) still binds you.{sandbox_note}"
             )
         }
-    };
-    base
+    }
 }
 
 /// Whether `path` (a write's resolved target) is one whose content runs
