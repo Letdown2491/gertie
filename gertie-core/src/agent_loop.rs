@@ -933,11 +933,16 @@ pub fn run_turn(spec: TurnSpec) -> BoxStream<'static, LoopEvent> {
                             .map(WireMessage::clone)
                             .collect::<Vec<_>>();
                         // System prompt is framing, not record: prepended to the
-                        // request, absent from history and the DB.
+                        // request, absent from history and the DB. The permission
+                        // line is appended fresh every round from the same live
+                        // mode and sandbox flags the gate below uses, so the model
+                        // never acts on a stale card rule after a mode switch.
                         if let Some(prompt) = &system_prompt {
+                            let mode_line =
+                                crate::permission_mode_prompt(permission_mode, sandbox_bash);
                             request
                                 .messages
-                                .insert(0, WireMessage { role: Role::System, content: Some(prompt.clone()), ..WireMessage::default() });
+                                .insert(0, WireMessage { role: Role::System, content: Some(format!("{prompt}\n\n{mode_line}")), ..WireMessage::default() });
                         }
                         // Session instructions are framing too: one user-role
                         // message after the prompt, before history, on every
@@ -7012,6 +7017,75 @@ mod tests {
 
         // The model sees the denial, no silent no-op.
         assert!(tool_result(&events, "write_file").contains("no permission channel"));
+    }
+
+    #[test]
+    fn live_permission_mode_reaches_every_rounds_system_prompt() {
+        let mode = crate::ModeScope::new();
+        mode.set(PermissionMode::FullAccess);
+        let provider = Arc::new(ScriptedProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+            scripts: std::sync::Mutex::new(vec![
+                vec![
+                    Event::ToolCall {
+                        id: "c1".into(),
+                        name: "noop".into(),
+                        arguments: "{}".into(),
+                    },
+                    Event::Done,
+                ],
+                vec![Event::Done],
+            ]),
+        });
+        let history: SharedHistory = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        struct Noop(crate::ModeScope);
+        impl crate::Tool for Noop {
+            fn name(&self) -> &'static str {
+                "noop"
+            }
+            fn description(&self) -> String {
+                "noop".into()
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn run<'a>(
+                &'a self,
+                _arguments: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::ToolResult> + Send + 'a>>
+            {
+                self.0.set(PermissionMode::Supervised);
+                Box::pin(async { Ok("ok".to_string()) })
+            }
+        }
+        let tools = registry(&[Arc::new(Noop(mode.clone()))]);
+        let (mut spec, broker) = turn(provider.clone(), tools, history.clone(), "go");
+        spec.system_prompt = Some("You are gertie.".into());
+        spec.permission_mode = PermissionMode::FullAccess;
+        spec.mode_live = Some(mode.clone());
+        let _ = drain(run_turn(spec), &broker, |_| PermissionDecision::Approve);
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let first_sys = seen[0]
+            .messages
+            .first()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap();
+        assert!(first_sys.starts_with("You are gertie."));
+        assert!(first_sys.contains("Permission mode (full access)"));
+        assert!(first_sys.contains("no approval card shown"));
+        let second_sys = seen[1]
+            .messages
+            .first()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap();
+        assert!(second_sys.contains("Permission mode (supervised)"));
+        assert!(!second_sys.contains("no approval card shown"));
     }
 
     #[test]

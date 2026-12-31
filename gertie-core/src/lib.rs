@@ -50,6 +50,7 @@ pub use memory::{
 };
 pub use permissions::{
     AskFilter, ModeScope, PendingAsk, PermissionBroker, PermissionMode, PromptSource, TurnToken,
+    permission_mode_prompt,
 };
 pub use plan::{Edit as PlanEdit, PLAN_TOOL, Plan, PlanHandle, Step as PlanStep, StepState};
 pub use projects::{Project, project_of};

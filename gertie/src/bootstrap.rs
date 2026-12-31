@@ -1680,11 +1680,11 @@ const VOICE_SECTION: &str = "## Voice\n\n\
 /// must know, the voice block, the skill index. Terse by the two-loads
 /// rule, every line is context paid on every turn.
 fn system_prompt_for(root: &Path, skill_index: &str, instructions: Option<&str>) -> Option<String> {
+    // The permission-mode sentence is appended per round by `agent_loop`
+    // from the live mode (`permission_mode_prompt`), never hardcoded here.
     let mut prompt = format!(
         "You are Gertie, a coding agent working in {}.\n\
-         Read-only tools run without asking; anything that changes the \
-         world shows the user a card and waits. Write code, run the \
-         tests, report plainly.",
+         Write code, run the tests, report plainly.",
         root.display()
     );
     prompt.push_str("\n\n");

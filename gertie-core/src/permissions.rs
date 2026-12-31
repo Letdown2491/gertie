@@ -237,6 +237,44 @@ impl PermissionMode {
     }
 }
 
+/// What the model is told about how its tool calls are approved right
+/// now. Built from the same live `PermissionMode` and `sandbox_bash`
+/// flags `agent_loop` gates on, so a FullAccess chat never reads "shows
+/// the user a card and waits" while running unasked (and the reverse).
+pub fn permission_mode_prompt(mode: PermissionMode, sandbox_bash: bool) -> String {
+    let base = match mode {
+        PermissionMode::Supervised => {
+            "Permission mode (supervised): read-only tools run without asking; anything that changes the world shows the user an approval card and the turn waits for their answer. Never treat prose permission (\"go ahead\") as approval: the loop only proceeds when the tool's card is answered, so call the tool instead of asking \"shall I?\" in text."
+                .to_string()
+        }
+        PermissionMode::AcceptEdits => {
+            "Permission mode (accept_edits): file edits inside the workspace run without asking (and are snapshotted so they can be rolled back). Bash and other mutating or third-party calls show the user an approval card and wait for their answer unless pre-approved; call the tool directly rather than asking \"shall I?\" in prose."
+                .to_string()
+        }
+        PermissionMode::Auto => {
+            let bash = if sandbox_bash {
+                "bash inside the sandbox"
+            } else {
+                "contained local calls (bash asks because the sandbox is off)"
+            };
+            format!(
+                "Permission mode (auto): file edits inside the workspace, {bash}, and contained read-style calls run without asking. Anything outside that (writes to config that runs later, third-party MCP tools, actions outside the sandbox) still shows the user an approval card and waits for their answer; call the tool directly rather than asking \"shall I?\" in prose."
+            )
+        }
+        PermissionMode::FullAccess => {
+            let sandbox_note = if sandbox_bash {
+                " Bash runs inside the Landlock sandbox where configured."
+            } else {
+                ""
+            };
+            format!(
+                "Permission mode (full access): file edits and bash run immediately with no approval card shown and no wait on the user. Do not stop to ask \"shall I proceed?\" in prose or announce that you are waiting on a card for routine work you were asked to do: make the tool call. Still required by policy regardless of mode: `nostr_post` always asks the user before posting in their name, `start_cards` always asks, writes to files that run later (like `.git/` hooks, `.gertie/` config, `AGENTS.md`, `.envrc`, `.cargo/`) still prompt unless the loop pre-approved them, and any explicit rule in the user's instructions or AGENTS.md (such as discuss-first or confirm-before-posting) still binds you.{sandbox_note}"
+            )
+        }
+    };
+    base
+}
+
 /// Whether `path` (a write's resolved target) is one whose content runs
 /// later, outside any sandbox (#146, from #4 by mptfire): `.git/`
 /// (hooks and config fire on the next git command), `.gertie/` (the
@@ -470,5 +508,22 @@ mod tests {
         );
         // Nothing was published: the UI saw the ask via the event.
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_access_prompt_says_no_cards_wait_and_keeps_real_exceptions() {
+        for sandbox in [false, true] {
+            let text = permission_mode_prompt(PermissionMode::FullAccess, sandbox);
+            assert!(text.contains("no approval card shown"));
+            assert!(!text.contains("shows the user a card and waits"));
+            assert!(text.contains("nostr_post"));
+        }
+        let off = permission_mode_prompt(PermissionMode::Auto, false);
+        assert!(off.contains("sandbox is off"));
+        let on = permission_mode_prompt(PermissionMode::Auto, true);
+        assert!(on.contains("bash inside the sandbox"));
+        assert_ne!(off, on);
+        let supervised = permission_mode_prompt(PermissionMode::Supervised, true);
+        assert!(supervised.contains("approval card and the turn waits"));
     }
 }
