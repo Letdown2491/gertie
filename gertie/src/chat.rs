@@ -4055,7 +4055,10 @@ impl ChatView {
                     } else if user_turns < 4 && !corrected {
                         return None;
                     }
-                    let digest = gertie_core::memory_extract::digest_from(&messages, 12_000);
+                    let digest = gertie_core::memory_extract::digest_from(
+                        &messages,
+                        gertie_core::memory_extract::DIGEST_MAX_CHARS,
+                    );
                     let touched = gertie_core::memory_extract::touched_files(&messages);
                     let digest_hash = format!("{:x}", sha2::Sha256::digest(digest.as_bytes()));
                     // The once-per-digest gate: the same record never
@@ -4064,7 +4067,10 @@ impl ChatView {
                     if !matches!(gate_store.extracted(&digest_hash), Ok(false)) {
                         return None;
                     }
-                    let flagged = gertie_core::memory_extract::read_untrusted(&messages);
+                    let flagged = gertie_core::memory_extract::read_untrusted(
+                        &messages,
+                        gertie_core::memory_extract::DIGEST_MAX_CHARS,
+                    );
                     Some((digest, touched, digest_hash, flagged, material))
                 })
                 .await;

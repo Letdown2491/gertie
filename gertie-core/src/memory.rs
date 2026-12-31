@@ -204,8 +204,13 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// From a source mark: any `web` wins (a merge keeps the worst),
-    /// then `correction`, then any session ref.
+    /// From a source mark: a user's `correction` and a harness `verified`
+    /// check outrank `web` (their provenance is stronger than web text
+    /// read in the same session); `web` then wins over a plain session
+    /// ref. Legacy `"correction, web"` marks read as `Correction`.
+    ///
+    /// Display and review accounting only: whether a proposal may
+    /// auto-apply is gated separately on `proposal.flagged`.
     pub fn of(source: Option<&str>) -> Self {
         let parts: Vec<&str> = source
             .unwrap_or("")
@@ -213,12 +218,12 @@ impl Origin {
             .map(str::trim)
             .filter(|part| !part.is_empty())
             .collect();
-        if parts.contains(&WEB_SOURCE) {
-            Origin::Web
-        } else if parts.contains(&CORRECTION_SOURCE) {
+        if parts.contains(&CORRECTION_SOURCE) {
             Origin::Correction
         } else if parts.contains(&VERIFIED_SOURCE) {
             Origin::Verified
+        } else if parts.contains(&WEB_SOURCE) {
+            Origin::Web
         } else if parts.iter().any(|part| *part != "hand") {
             Origin::Extracted
         } else {
@@ -448,13 +453,14 @@ fn review_kind(op: &Op, flagged: bool) -> (&'static str, &'static str) {
         Op::Link { .. } => "link",
     };
     let origin = match op {
-        _ if flagged => "web",
         Op::Add { source, .. } => match Origin::of(source.as_deref()) {
             Origin::Correction => "correction",
             Origin::Verified => "verified",
             Origin::Web => "web",
+            _ if flagged => "web",
             _ => "extracted",
         },
+        _ if flagged => "web",
         _ => "extracted",
     };
     (kind, origin)
@@ -541,7 +547,10 @@ pub fn stamp_session(ops: &mut [Op], session_id: u64) {
 pub fn mark_web(ops: &mut [Op]) {
     for op in ops {
         if let Op::Add { source, .. } = op
-            && Origin::of(source.as_deref()) != Origin::Web
+            && !matches!(
+                Origin::of(source.as_deref()),
+                Origin::Web | Origin::Correction | Origin::Verified
+            )
         {
             *source = Some(match source.take() {
                 Some(existing) => format!("{existing}, {WEB_SOURCE}"),
@@ -6591,7 +6600,7 @@ mod tests {
         assert!(!tmp.path().join("escape.md").exists());
     }
 
-    /// #45: the origin reads from the source mark; any web wins.
+    /// #45: the origin reads from the source mark; correction and verified beat web.
     #[test]
     fn an_entry_says_where_it_came_from() {
         assert_eq!(Origin::of(None), Origin::Direct);
@@ -6599,8 +6608,8 @@ mod tests {
         assert_eq!(Origin::of(Some("388")), Origin::Extracted);
         assert_eq!(Origin::of(Some("correction")), Origin::Correction);
         assert_eq!(Origin::of(Some("41, web")), Origin::Web);
-        assert_eq!(Origin::of(Some("correction, web")), Origin::Web);
-        // A merge keeps both sources, and the worst origin.
+        assert_eq!(Origin::of(Some("correction, web")), Origin::Correction);
+        // A plain session ref plus web is still web.
         assert_eq!(Origin::of(Some("12, 41, web")), Origin::Web);
         let mut ops = vec![
             Op::Add {
@@ -6639,6 +6648,87 @@ mod tests {
                 Some("41, web".into())
             ]
         );
+    }
+
+    #[test]
+    fn correction_and_verified_keep_their_origin_under_web_flags() {
+        assert_eq!(
+            Origin::of(Some("correction, web")).index_mark(),
+            " [from: correction]"
+        );
+        assert_eq!(
+            Origin::of(Some("session, web")).index_mark(),
+            " [from: web, verify]"
+        );
+
+        let mut ops = vec![
+            Op::Add {
+                file: "f.md".into(),
+                text: "rule".into(),
+                source: Some("correction".into()),
+                evidence: vec![],
+            },
+            Op::Add {
+                file: "f.md".into(),
+                text: "check".into(),
+                source: Some("verified".into()),
+                evidence: vec![],
+            },
+            Op::Add {
+                file: "f.md".into(),
+                text: "fact".into(),
+                source: Some("34, extracted".into()),
+                evidence: vec![],
+            },
+        ];
+        mark_web(&mut ops);
+        let src = |i: usize| match &ops[i] {
+            Op::Add { source, .. } => source.as_deref(),
+            _ => None,
+        };
+        assert_eq!(src(0), Some("correction"));
+        assert_eq!(src(1), Some("verified"));
+        assert_eq!(src(2), Some("34, extracted, web"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _sessions) = store_with_roots(&tmp);
+        store
+            .record_review(
+                "test-model",
+                &[
+                    Op::Add {
+                        file: "f.md".into(),
+                        text: "rule".into(),
+                        source: Some("correction".into()),
+                        evidence: vec![],
+                    },
+                    Op::Add {
+                        file: "f.md".into(),
+                        text: "fact".into(),
+                        source: None,
+                        evidence: vec![],
+                    },
+                    Op::Link {
+                        from: "p1".into(),
+                        to: "p2".into(),
+                        relation: "relates_to".into(),
+                    },
+                ],
+                true,
+                Verdict::Approved,
+            )
+            .unwrap();
+        store
+            .store
+            .with_connection(|c| -> rusqlite::Result<()> {
+                let mut stmt = c.prepare("SELECT origin FROM memory_reviews ORDER BY id")?;
+                let rows: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(rows, vec!["correction", "web", "web"]);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// #45: an approved web-flagged add writes the mark on its line, the
@@ -6739,7 +6829,7 @@ mod tests {
             "after edits to README.md, src/a.rs, the project check `make check` passed"
         );
         assert_eq!(Origin::of(Some(VERIFIED_SOURCE)), Origin::Verified);
-        assert_eq!(Origin::of(Some("verified, web")), Origin::Web);
+        assert_eq!(Origin::of(Some("verified, web")), Origin::Verified);
     }
 
     /// #49: every reviewed op is a row against its proposer; the stats

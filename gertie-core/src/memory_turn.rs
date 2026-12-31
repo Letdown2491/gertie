@@ -402,4 +402,30 @@ mod tests {
         assert_eq!(promotion_case(40, 38, 20, 2), None, "10% replaced");
         assert!(promotion_case(40, 38, 20, 1).is_some());
     }
+
+    #[test]
+    fn flagged_sessions_never_auto_apply_even_corrections_or_links() {
+        let ops = vec![
+            crate::Op::Add {
+                file: "rules.md".into(),
+                text: "prefer rg over grep".into(),
+                source: Some("correction".into()),
+                evidence: vec![],
+            },
+            crate::Op::Add {
+                file: "gotchas.md".into(),
+                text: "builds run in podman".into(),
+                source: None,
+                evidence: vec![],
+            },
+            crate::Op::Link {
+                from: "p1".into(),
+                to: "p2".into(),
+                relation: "relates_to".into(),
+            },
+        ];
+        let (auto, review) = split_tiers(ops, &[], true, AutoTier::Adds, None);
+        assert!(auto.is_empty(), "flagged pass must auto-apply nothing");
+        assert_eq!(review.len(), 3, "every op goes to the review card");
+    }
 }

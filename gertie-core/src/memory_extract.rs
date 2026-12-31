@@ -22,61 +22,157 @@ use std::sync::Arc;
 /// (a GitHub issue you started a chat from).
 pub const UNTRUSTED_MARK: &str = "[untrusted content:";
 
-/// Whether the session read words that aren't yours or the project's:
-/// a web page, a search, a note, an issue, an MCP server's answer, or
-/// the report of a worker that may read the web. What it learned is
-/// then looked at more closely, and never applied by itself.
-pub fn read_untrusted(messages: &[crate::Message]) -> bool {
-    messages.iter().any(|message| match message.role {
-        crate::Role::Tool => message.tool_name.as_deref().is_some_and(|name| {
-            matches!(
-                name,
-                "web_fetch" | "web_search" | "agent_research" | "agent_explore"
-            ) || name.starts_with("nostr")
-                || name.starts_with("mcp_")
-        }),
-        crate::Role::User => message.content.contains(UNTRUSTED_MARK),
-        _ => false,
+/// How long the extraction digest is allowed to be.
+pub const DIGEST_MAX_CHARS: usize = 12_000;
+
+/// Whether untrusted material sits inside the digest window the
+/// extractor actually reads: a web page, search, nostr note read, MCP
+/// answer, the report of a research or explore worker (explore holds
+/// `web_fetch` in `builtin_agent_types`, so an explore report can carry
+/// fetched pages), or a user message carrying `UNTRUSTED_MARK`.
+///
+/// `nostr_post` is deliberately absent: it publishes the user's own
+/// words, it does not read other people's. `mcp_` stays listed on
+/// purpose in 2.9.0 because an MCP server can fetch web pages; per-server
+/// trust rules are out of scope here.
+pub fn read_untrusted(messages: &[crate::Message], max_chars: usize) -> bool {
+    let (_, selected) = digest_window(messages, max_chars);
+    selected.into_iter().any(|index| {
+        let Some(message) = messages.get(index) else {
+            return false;
+        };
+        match message.role {
+            crate::Role::Tool => message.tool_name.as_deref().is_some_and(|name| {
+                matches!(
+                    name,
+                    "web_fetch" | "web_search" | "agent_research" | "agent_explore" | "nostr_read"
+                ) || name.starts_with("mcp_")
+            }),
+            crate::Role::User => message.content.contains(UNTRUSTED_MARK),
+            _ => false,
+        }
     })
+}
+
+/// A session's digest line for one message, when it contributes a line.
+fn digest_line(message: &crate::Message) -> Option<String> {
+    match message.role {
+        crate::Role::User => {
+            let text = message.content.trim();
+            (!text.is_empty()).then(|| format!("user: {text}"))
+        }
+        crate::Role::Assistant => {
+            let text = message.content.trim();
+            (!text.is_empty()).then(|| format!("assistant: {text}"))
+        }
+        // Tool rows are noise for extraction, except a denial with
+        // a reason (#44): the user correcting the agent, in place.
+        crate::Role::Tool => correction_in(message).map(|correction| {
+            format!(
+                "user (rejected {} `{}`): {}",
+                correction.tool, correction.target, correction.reply
+            )
+        }),
+        _ => None,
+    }
+}
+
+/// Builds the digest text and returns it beside the indices of the
+/// original messages that fall inside the selected head or tail spans.
+/// Tool rows never contribute a digest line on their own, yet a tool
+/// read between two selected turns can still inform the text the model
+/// summarizes, so the returned index set spans each contiguous head or
+/// tail range across all message indices.
+pub fn digest_window(
+    messages: &[crate::Message],
+    max_chars: usize,
+) -> (String, std::collections::BTreeSet<usize>) {
+    let contributing: Vec<(usize, String)> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| digest_line(m).map(|line| (i, line)))
+        .collect();
+    let joined = contributing
+        .iter()
+        .map(|(_, line)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    if joined.chars().count() <= max_chars {
+        let all = (0..messages.len()).collect();
+        return (sanitize_untrusted(&joined, max_chars), all);
+    }
+
+    // Keep the head (the request) and the tail (the outcome); the
+    // middle is omitted, by whole lines.
+    let budget = max_chars / 2;
+    let mut head: Vec<(usize, &str)> = Vec::new();
+    let mut used = 0usize;
+    for (idx, line) in &contributing {
+        let len = line.chars().count();
+        let next = used + len + if head.is_empty() { 0 } else { 2 };
+        if next > budget && !head.is_empty() {
+            break;
+        }
+        used = next;
+        head.push((*idx, line.as_str()));
+        if used >= budget {
+            break;
+        }
+    }
+    let mut tail: Vec<(usize, &str)> = Vec::new();
+    let mut tused = 0usize;
+    for (idx, line) in contributing.iter().rev() {
+        if head.iter().any(|(h, _)| h == idx) {
+            break;
+        }
+        let len = line.chars().count();
+        let next = tused + len + if tail.is_empty() { 0 } else { 2 };
+        if next > budget && !tail.is_empty() {
+            break;
+        }
+        tused = next;
+        tail.push((*idx, line.as_str()));
+        if used + tused >= max_chars {
+            break;
+        }
+    }
+    tail.reverse();
+
+    let head_joined = head
+        .iter()
+        .map(|(_, l)| *l)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let tail_joined = tail
+        .iter()
+        .map(|(_, l)| *l)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let formatted = if tail_joined.is_empty() {
+        head_joined
+    } else if head_joined.is_empty() {
+        format!("[middle omitted]\n\n{tail_joined}")
+    } else {
+        format!("{head_joined}\n\n[middle omitted]\n\n{tail_joined}")
+    };
+    let cap = formatted.chars().count();
+    let digest = sanitize_untrusted(&formatted, cap);
+
+    let mut selected = std::collections::BTreeSet::new();
+    if let (Some((first, _)), Some((last, _))) = (head.first(), head.last()) {
+        selected.extend(*first.min(last)..=*first.max(last));
+    }
+    if let (Some((first, _)), Some((last, _))) = (tail.first(), tail.last()) {
+        selected.extend(*first.min(last)..=*first.max(last));
+    }
+    (digest, selected)
 }
 
 /// A session's digest: the text the extraction call sees. Built from
 /// the session's persisted messages (the record, not the framing).
 pub fn digest_from(messages: &[crate::Message], max_chars: usize) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for message in messages {
-        let role = match message.role {
-            crate::Role::User => "user",
-            crate::Role::Assistant => "assistant",
-            // Tool rows are noise for extraction, except a denial with
-            // a reason (#44): the user correcting the agent, in place.
-            crate::Role::Tool => {
-                if let Some(correction) = correction_in(message) {
-                    lines.push(format!(
-                        "user (rejected {} `{}`): {}",
-                        correction.tool, correction.target, correction.reply
-                    ));
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        let text = message.content.trim();
-        if text.is_empty() {
-            continue;
-        }
-        lines.push(format!("{}: {}", role, text));
-    }
-    let joined = lines.join("\n\n");
-    if joined.chars().count() <= max_chars {
-        return sanitize_untrusted(&joined, max_chars);
-    }
-    // Keep the head (the request) and the tail (the outcome); the
-    // middle is what a digest already summarizes.
-    let head = joined.chars().take(max_chars / 2).collect::<String>();
-    let tail_start = joined.chars().count() - max_chars / 2;
-    let tail = joined.chars().skip(tail_start).collect::<String>();
-    format!("{head}\n\n[middle omitted]\n\n{tail}")
+    digest_window(messages, max_chars).0
 }
 
 /// A user correction (#44): a tool call the user denied, and why.
@@ -880,6 +976,8 @@ mod tests {
             (row(Tool, Some("mcp_browser_open"), "a page"), true),
             (row(Tool, Some("agent_research"), "a report"), true),
             (row(Tool, Some("agent_implement"), "a report"), false),
+            (row(Tool, Some("agent_explore"), "a report"), true),
+            (row(Tool, Some("nostr_post"), "posted"), false),
             (
                 row(User, None, "Do it\n[untrusted content: a GitHub issue]"),
                 true,
@@ -888,10 +986,87 @@ mod tests {
             (row(User, None, "use web_fetch"), false),
         ] {
             assert_eq!(
-                read_untrusted(std::slice::from_ref(&message)),
+                read_untrusted(std::slice::from_ref(&message), DIGEST_MAX_CHARS),
                 marked,
                 "{message:?}"
             );
         }
+    }
+
+    #[test]
+    fn read_untrusted_follows_the_digest_window_not_omitted_middle() {
+        fn row(
+            role: crate::Role,
+            tool: Option<&str>,
+            content: impl Into<String>,
+        ) -> crate::Message {
+            crate::Message {
+                id: crate::MessageId(1),
+                parent_id: None,
+                role,
+                content: content.into(),
+                tool_call_id: None,
+                tool_name: tool.map(Into::into),
+                tool_arguments: None,
+                images: Vec::new(),
+            }
+        }
+        use crate::Role::{Assistant, Tool, User};
+
+        let mut mid = vec![row(User, None, "start of session")];
+        for i in 0..10 {
+            mid.push(row(
+                Assistant,
+                None,
+                format!("early turn {i} {}", "a".repeat(700)),
+            ));
+        }
+        mid.push(row(Tool, Some("web_fetch"), "secret page"));
+        mid.push(row(Assistant, None, "fetched summary"));
+        for i in 0..10 {
+            mid.push(row(
+                User,
+                None,
+                format!("middle turn {i} {}", "x".repeat(700)),
+            ));
+            mid.push(row(
+                Assistant,
+                None,
+                format!("reply {i} {}", "y".repeat(700)),
+            ));
+        }
+        for i in 0..10 {
+            mid.push(row(
+                User,
+                None,
+                format!("late turn {i} {}", "z".repeat(700)),
+            ));
+        }
+        mid.push(row(Assistant, None, "final answer"));
+        assert!(digest_from(&mid, DIGEST_MAX_CHARS).contains("[middle omitted]"));
+        assert!(
+            !read_untrusted(&mid, DIGEST_MAX_CHARS),
+            "web_fetch in the omitted middle must not taint the digest"
+        );
+
+        let mut near_start = vec![
+            row(User, None, "start"),
+            row(Tool, Some("web_fetch"), "secret page"),
+            row(Assistant, None, "summary of page"),
+        ];
+        near_start.extend(mid.iter().skip(3).cloned());
+        assert!(read_untrusted(&near_start, DIGEST_MAX_CHARS));
+
+        let mut mark_mid = mid.clone();
+        mark_mid[11] = row(User, None, "task [untrusted content: an issue]");
+        assert!(!read_untrusted(&mark_mid, DIGEST_MAX_CHARS));
+        let mut mark_tail = mid.clone();
+        let last_user = mark_tail.iter().rposition(|m| m.role == User).unwrap();
+        mark_tail[last_user] = row(User, None, "see [untrusted content: an issue]");
+        assert!(read_untrusted(&mark_tail, DIGEST_MAX_CHARS));
+
+        let (text, _) = digest_window(&mid, 4000);
+        assert!(text.starts_with("user: start of session"));
+        assert!(text.ends_with("assistant: final answer"));
     }
 }
