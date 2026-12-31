@@ -180,6 +180,7 @@ fn fixture_full(
                         endpoint_label: "test · model".into(),
                         system_prompt: None,
                         instructions: None,
+                        config_dir: None,
                         memory_index: None,
                         memory_enabled: false,
                         memory_store: memory.clone(),
@@ -2627,6 +2628,7 @@ fn markdown_and_tool_rows_draw_clean() {
                         endpoint_label: "test · model".into(),
                         system_prompt: None,
                         instructions: None,
+                        config_dir: None,
                         memory_index: None,
                         memory_enabled: false,
                         memory_store: None,
@@ -5164,6 +5166,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                         endpoint_label: "test · model".into(),
                         system_prompt: None,
                         instructions: None,
+                        config_dir: None,
                         memory_index: None,
                         memory_enabled: false,
                         memory_store: None,
@@ -9099,6 +9102,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                             endpoint_label: "test · model".into(),
                             system_prompt: None,
                             instructions: None,
+                            config_dir: None,
                             memory_index: None,
                             memory_enabled: false,
                             memory_store: None,
@@ -11683,4 +11687,86 @@ fn voice_md_edits_refresh_in_the_open_chats_system_prompt() {
                 let _ = cx;
             });
     });
+}
+
+#[test]
+fn memory_auto_apply_picker_writes_config_toml() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let root_dir =
+        std::env::temp_dir().join(format!("gertie-auto-apply-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let cfg = root_dir.join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[memory]\nenabled = true\ndream_days = 7\nauto_apply = \"links\"\n",
+    )
+    .unwrap();
+
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::AllAssets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+    });
+    let cfg_for_window = cfg.clone();
+    let panel_handle = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let panel_slot = panel_handle.clone();
+    let window = cx
+        .open_window(size(px(900.), px(640.)), move |_window, cx| {
+            let summary = gertie::settings::SettingsSummary {
+                config_path: Some(cfg_for_window.clone()),
+                memory_auto_apply: gertie_core::memory_turn::AutoTier::Links,
+                ..gertie::settings::SettingsSummary::from_config(
+                    &gertie::config::Config::load_from(&cfg_for_window).unwrap(),
+                )
+            };
+            struct Host(gpui_kit::Entity<gertie::settings_edit::SettingsPanelView>);
+            impl gpui_kit::Render for Host {
+                fn render(
+                    &mut self,
+                    _w: &mut gpui_kit::Window,
+                    _cx: &mut gpui_kit::Context<Self>,
+                ) -> impl gpui_kit::IntoElement {
+                    self.0.clone()
+                }
+            }
+            let panel = cx.new(|_| {
+                gertie::settings_edit::SettingsPanelView::new(
+                    &gertie::config::Config::default(),
+                    summary,
+                )
+            });
+            *panel_slot.borrow_mut() = Some(panel.clone());
+            let host = cx.new(|_| Host(panel));
+            cx.new(|cx| Root::new(host, _window, cx))
+        })
+        .expect("window opens");
+
+    for step in ["off", "links", "adds"] {
+        cx.update(|cx| {
+            let handle = window.into();
+            cx.update_window(handle, |_, window, cx| {
+                window.click("nav-memory", cx);
+                window.click(format!("memory-auto-apply-{step}"), cx);
+            })
+            .unwrap();
+        });
+        settle(&mut cx, window.into());
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            raw.contains(&format!("auto_apply = \"{step}\"")),
+            "{step}: {raw}"
+        );
+        assert!(raw.contains("dream_days = 7"), "{raw}");
+        assert!(raw.contains("enabled = true"), "{raw}");
+        let loaded = gertie::config::Config::load_from(&cfg).unwrap();
+        assert_eq!(loaded.memory_auto_tier().as_str(), step);
+    }
+    let _ = panel_handle;
+    let _ = std::fs::remove_dir_all(&root_dir);
 }

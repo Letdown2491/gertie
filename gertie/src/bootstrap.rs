@@ -412,7 +412,13 @@ impl Bootstrap {
 
     pub fn settings_panel(&self) -> crate::settings_edit::SettingsPanelView {
         let reloaded = self.reloaded.read().unwrap();
-        crate::settings_edit::SettingsPanelView::new(&reloaded.config, (*reloaded.settings).clone())
+        let mut summary = (*reloaded.settings).clone();
+        if self.config_path.is_some() {
+            summary.config_path = self.config_path.clone();
+        }
+        let mut panel = crate::settings_edit::SettingsPanelView::new(&reloaded.config, summary);
+        panel.set_memory_store(self.memory.clone());
+        panel
     }
 
     /// A copy of the live state, for fanning an apply out to tabs.

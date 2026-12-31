@@ -214,36 +214,64 @@ pub fn quiet_notes(notes: Vec<String>, tier: AutoTier) -> Vec<String> {
 pub const PROMOTE_MIN_REVIEWS: usize = 30;
 /// this share of them approved unedited,
 pub const PROMOTE_MIN_APPROVED: f64 = 0.9;
-/// and this share at most of what was applied replaced within a week.
+/// at least this many auto-applied adds have actually been tried,
+pub const PROMOTE_MIN_AUTO_APPLIED: usize = 20;
+/// and this share at most of what was auto-applied undone or replaced within a week.
 pub const PROMOTE_MAX_REPLACED: f64 = 0.05;
 
 /// The review record's case for promoting adds to automatic (tier 1
-/// as the default): None until the evidence is in, else a line saying
-/// what it shows. Never acts on its own: the default is a release
-/// decision, made on this line.
+/// as the default): None until every gate is met, else a line saying
+/// what it shows. Never acts on its own: the user turns tier 1 on in
+/// Settings.
 pub fn promotion_case(
     reviewed: usize,
     approved_unedited: usize,
     applied: usize,
-    replaced_within_week: usize,
+    undone_or_replaced_within_week: usize,
 ) -> Option<String> {
-    if reviewed < PROMOTE_MIN_REVIEWS {
+    if reviewed < PROMOTE_MIN_REVIEWS || applied < PROMOTE_MIN_AUTO_APPLIED {
         return None;
     }
     let approved = approved_unedited as f64 / reviewed as f64;
-    let replaced = if applied == 0 {
-        0.0
-    } else {
-        replaced_within_week as f64 / applied as f64
-    };
-    (approved >= PROMOTE_MIN_APPROVED && replaced <= PROMOTE_MAX_REPLACED).then(|| {
+    let bad = undone_or_replaced_within_week as f64 / applied as f64;
+    (approved >= PROMOTE_MIN_APPROVED && bad <= PROMOTE_MAX_REPLACED).then(|| {
         format!(
             "extracted adds: {approved_unedited} of {reviewed} approved unedited ({:.0}%), \
-             {replaced_within_week} of {applied} replaced within a week; tier 1 has earned \
-             a look as the default",
+             {undone_or_replaced_within_week} of {applied} undone or replaced within a week; tier 1 \
+             has earned a look as the default",
             approved * 100.0
         )
     })
+}
+
+/// Plain progress lines against the four promotion gates, shown by
+/// Settings and `gertie doctor` alike so the two never disagree.
+pub fn promotion_progress(
+    reviewed: usize,
+    approved_unedited: usize,
+    applied: usize,
+    undone_or_replaced_within_week: usize,
+) -> Vec<String> {
+    let approved_pct = if reviewed == 0 {
+        0.0
+    } else {
+        approved_unedited as f64 / reviewed as f64 * 100.0
+    };
+    let bad_pct = if applied == 0 {
+        0.0
+    } else {
+        undone_or_replaced_within_week as f64 / applied as f64 * 100.0
+    };
+    vec![
+        format!(
+            "Reviewed new facts (last 90 days): {approved_unedited} of {reviewed} approved unedited ({approved_pct:.1}%; tier 1 needs at least {PROMOTE_MIN_REVIEWS} reviews and {:.0}%).",
+            PROMOTE_MIN_APPROVED * 100.0
+        ),
+        format!(
+            "Auto-applied new facts (last 90 days): {applied} of {PROMOTE_MIN_AUTO_APPLIED} so far ({undone_or_replaced_within_week} of {applied} undone or replaced within a week, {bad_pct:.1}%; tier 1 needs {PROMOTE_MIN_AUTO_APPLIED} with no more than {:.0}%).",
+            PROMOTE_MAX_REPLACED * 100.0
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -427,5 +455,22 @@ mod tests {
         let (auto, review) = split_tiers(ops, &[], true, AutoTier::Adds, None);
         assert!(auto.is_empty(), "flagged pass must auto-apply nothing");
         assert_eq!(review.len(), 3, "every op goes to the review card");
+    }
+
+    #[test]
+    fn promotion_case_requires_real_auto_applied_trials() {
+        assert_eq!(promotion_case(184, 166, 0, 0), None);
+        assert_eq!(promotion_case(184, 166, 19, 0), None);
+        assert!(
+            promotion_case(184, 166, 20, 1).is_some(),
+            "5% boundary passes"
+        );
+        assert_eq!(promotion_case(184, 166, 20, 2), None);
+        assert_eq!(promotion_case(29, 29, 20, 0), None);
+        assert_eq!(promotion_case(100, 89, 20, 0), None);
+
+        let lines = promotion_progress(0, 0, 0, 0).join("\n");
+        assert!(!lines.contains("NaN"));
+        assert!(lines.contains("0 of 20"));
     }
 }

@@ -311,6 +311,11 @@ pub struct SettingsPanelView {
     sandbox: bool,
     memory_enabled: bool,
     memory_dream_days: u64,
+    memory_auto_apply: gertie_core::memory_turn::AutoTier,
+    memory_auto_apply_touched: bool,
+    memory_store: Option<std::sync::Arc<gertie_core::MemoryStore>>,
+    memory_promotion_lines: Option<Vec<String>>,
+    memory_promotion_loading: bool,
     /// Memory's frozen-index budget draft: empty = the panel doesn't
     /// own the key.
     memory_index_budget_draft: String,
@@ -457,6 +462,7 @@ impl SettingsSection {
 
 impl SettingsPanelView {
     pub fn new(config: &Config, summary: SettingsSummary) -> Self {
+        let initial_auto_apply = summary.memory_auto_apply;
         let mut panel = Self {
             summary,
             endpoints: Vec::new(),
@@ -464,6 +470,11 @@ impl SettingsPanelView {
             sandbox: false,
             memory_enabled: true,
             memory_dream_days: 7,
+            memory_auto_apply: initial_auto_apply,
+            memory_auto_apply_touched: false,
+            memory_store: None,
+            memory_promotion_lines: None,
+            memory_promotion_loading: false,
             memory_index_budget_draft: String::new(),
             memory_index_budget_input: None,
             default_mode: gertie_core::PermissionMode::Supervised,
@@ -773,6 +784,8 @@ impl SettingsPanelView {
         self.sandbox = self.summary.sandbox;
         self.memory_enabled = self.summary.memory_enabled;
         self.memory_dream_days = self.summary.memory_dream_days;
+        self.memory_auto_apply = self.summary.memory_auto_apply;
+        self.memory_auto_apply_touched = false;
         self.default_mode = self.summary.default_mode;
         self.auto_settle_days = self.summary.auto_settle_days;
         self.verify_enabled = self
@@ -908,6 +921,53 @@ impl SettingsPanelView {
             fallback: draft.fallback.unwrap_or(true),
         });
         cx.notify();
+    }
+
+    pub fn set_memory_store(&mut self, store: Option<std::sync::Arc<gertie_core::MemoryStore>>) {
+        self.memory_store = store;
+    }
+
+    /// Reads promotion progress off the UI thread (#185); cleared when
+    /// memory is off or no store is attached.
+    fn refresh_memory_promotion_if_missing(&mut self, cx: &mut Context<Self>) {
+        if self.memory_promotion_lines.is_none() && !self.memory_promotion_loading {
+            self.refresh_memory_promotion(cx);
+        }
+    }
+
+    fn refresh_memory_promotion(&mut self, cx: &mut Context<Self>) {
+        if !self.memory_enabled {
+            self.memory_promotion_lines = None;
+            return;
+        }
+        let Some(store) = self.memory_store.clone() else {
+            self.memory_promotion_lines = None;
+            return;
+        };
+        self.memory_promotion_loading = true;
+        cx.spawn(async move |this, cx| {
+            let computed = cx
+                .background_executor()
+                .spawn(async move {
+                    let (reviewed, approved, applied, bad) = store.promotion_inputs().ok()?;
+                    let mut lines = gertie_core::memory_turn::promotion_progress(
+                        reviewed, approved, applied, bad,
+                    );
+                    if let Some(case) =
+                        gertie_core::memory_turn::promotion_case(reviewed, approved, applied, bad)
+                    {
+                        lines.push(format!("{case}. Turning it on is still your choice here."));
+                    }
+                    Some(lines)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.memory_promotion_lines = computed;
+                this.memory_promotion_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// "Find local models" (#68): the usual ports on 127.0.0.1, off the
@@ -1527,6 +1587,9 @@ impl SettingsPanelView {
             repo_map_enabled: Some(self.repo_map_enabled),
             repo_map_budget: Some(self.repo_map_budget_draft.trim().parse::<usize>().ok()),
             memory_index_budget: Some(self.memory_index_budget_draft.trim().parse::<usize>().ok()),
+            memory_auto_apply: self
+                .memory_auto_apply_touched
+                .then(|| self.memory_auto_apply.as_str().to_string()),
             // The search section's choice: the backend always writes
             // ("none" removes the table), the transport fields only
             // when their backend is active.
@@ -1540,6 +1603,8 @@ impl SettingsPanelView {
         };
         match edits.save(&path) {
             Ok(()) => {
+                self.memory_auto_apply_touched = false;
+                self.refresh_memory_promotion(cx);
                 self.status = Some((
                     "Saved. Applies now, a running turn from its next step.".into(),
                     false,
@@ -2433,6 +2498,40 @@ impl SettingsPanelView {
             cx,
         );
         let budget = self.text_field("memory-index-budget", "tokens, or the default", window, cx);
+        const AUTO_TIERS: [(&str, gertie_core::memory_turn::AutoTier); 3] = [
+            ("off", gertie_core::memory_turn::AutoTier::Off),
+            ("links", gertie_core::memory_turn::AutoTier::Links),
+            ("adds", gertie_core::memory_turn::AutoTier::Adds),
+        ];
+        let chosen_tier = self.memory_auto_apply;
+        let auto_apply_row = setting_row(
+            "Automatic memory writes",
+            Some(
+                "Off reviews every fact. Links applies links and skips repeats. Adds also applies new facts. Applies to the next proposal.".into(),
+            ),
+            crate::ink::segments(
+                [
+                    ("Off", chosen_tier == gertie_core::memory_turn::AutoTier::Off),
+                    ("Links", chosen_tier == gertie_core::memory_turn::AutoTier::Links),
+                    ("Adds", chosen_tier == gertie_core::memory_turn::AutoTier::Adds),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(at, (label, on))| {
+                    (SharedString::from(format!("memory-auto-apply-{}", AUTO_TIERS[at].0)), label, on)
+                })
+                .collect::<Vec<_>>(),
+                |this: &mut Self, at, cx| {
+                    this.memory_auto_apply = AUTO_TIERS[at].1;
+                    this.memory_auto_apply_touched = true;
+                    this.autosave(cx);
+                    this.refresh_memory_promotion(cx);
+                },
+                cx,
+            ),
+            cx,
+        );
+        self.refresh_memory_promotion_if_missing(cx);
         const BACKENDS: [(&str, &str); 3] =
             [("none", "None"), ("brave", "Brave"), ("searxng", "SearXNG")];
         let chosen = self.search_backend.clone();
@@ -2476,6 +2575,7 @@ impl SettingsPanelView {
                     vec![
                         remember,
                         dream,
+                        auto_apply_row.into_any_element(),
                         setting_row(
                             "Index budget",
                             Some("How much of memory every chat starts with.".into()),
@@ -2486,6 +2586,19 @@ impl SettingsPanelView {
                     ],
                     cx,
                 ))
+                .children(self.memory_promotion_lines.clone().map(|lines| {
+                    v_flex()
+                        .gap_1()
+                        .px_3()
+                        .pb_2()
+                        .text_size(px(12.))
+                        .text_color(cx.theme().muted_foreground)
+                        .children(
+                            lines
+                                .into_iter()
+                                .map(|line| div().child(SharedString::from(line))),
+                        )
+                }))
                 .into_any_element(),
             settings_card("Web search", cx)
                 .child(backend)

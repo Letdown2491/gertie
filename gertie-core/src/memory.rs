@@ -1716,37 +1716,78 @@ impl MemoryStore {
     /// `memory_turn::promotion_case`: adds reviewed, approved unedited,
     /// applied automatically (not undone), and of those, replaced
     /// within a week.
+    /// Inputs for [`crate::memory_turn::promotion_case`]:
+    /// `(reviewed, approved_unedited, applied, undone_or_replaced_within_week)`.
+    /// Reviews cover the last 90 days of reviewed extracted adds (`trigger != 'auto'`).
+    /// Trials count distinct `entry_id`s of `kind = 'add'` auto-applied in the last
+    /// 90 days (undone rows stay in the denominator), and the fourth value counts
+    /// how many of those distinct entries were either undone (`undone_at` set) or
+    /// superseded (`superseded_by` set) within 7 days of `added_at`.
     pub fn promotion_inputs(&self) -> rusqlite::Result<(usize, usize, usize, usize)> {
-        let (reviewed, approved, auto_ids) = self.store.with_connection(|connection| {
+        self.promotion_inputs_at(&self.today()?)
+    }
+
+    pub(crate) fn promotion_inputs_at(
+        &self,
+        now: &str,
+    ) -> rusqlite::Result<(usize, usize, usize, usize)> {
+        let [project, global] = self.root_keys();
+        let (reviewed, approved, adds, undone_ids) = self.store.with_connection(|connection| {
             let (reviewed, approved): (i64, i64) = connection.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(verdict = 'approved'), 0) FROM memory_reviews \
-                 WHERE op = 'add' AND origin = 'extracted' AND trigger != 'auto'",
-                [],
+                 WHERE op = 'add' AND origin = 'extracted' AND trigger != 'auto' \
+                 AND reviewed_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ?1, '-90 days')",
+                rusqlite::params![now],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut statement = connection.prepare(
-                "SELECT entry_id FROM memory_autoapplied WHERE kind = 'add' AND undone_at IS NULL",
+            let mut stmt = connection.prepare(
+                "SELECT entry_id, substr(applied_at, 1, 10) FROM memory_autoapplied \
+                 WHERE kind = 'add' AND root IN (?1, ?2) \
+                 AND applied_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ?3, '-90 days')",
             )?;
-            let ids = statement
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            Ok::<_, rusqlite::Error>((reviewed as usize, approved as usize, ids))
+            let adds = stmt
+                .query_map(rusqlite::params![project, global, now], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+            let mut ustmt = connection.prepare(
+                "SELECT DISTINCT entry_id FROM memory_autoapplied \
+                 WHERE kind = 'add' AND root IN (?1, ?2) AND undone_at IS NOT NULL \
+                 AND applied_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ?3, '-90 days')",
+            )?;
+            let undone: std::collections::HashSet<String> = ustmt
+                .query_map(rusqlite::params![project, global, now], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+            Ok::<_, rusqlite::Error>((reviewed as usize, approved as usize, adds, undone))
         })?;
         let entries = self.scan();
-        let replaced = auto_ids
-            .iter()
-            .filter_map(|id| entries.iter().find(|entry| &entry.id == id))
-            .filter(|entry| {
-                entry.superseded_by.is_some()
+        let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut bad_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (id, applied_on) in &adds {
+            ids.insert(id.as_str());
+            if undone_ids.contains(id) {
+                bad_ids.insert(id.as_str());
+                continue;
+            }
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry.id == *id
                     && entry
                         .added_at
                         .as_deref()
-                        .zip(entry.valid_until.as_deref())
-                        .and_then(|(from, to)| days_between(from, to))
-                        .is_some_and(|days| days <= 7)
-            })
-            .count();
-        Ok((reviewed, approved, auto_ids.len(), replaced))
+                        .is_some_and(|added| added >= applied_on.as_str())
+            }) && entry.superseded_by.is_some()
+                && entry
+                    .valid_until
+                    .as_deref()
+                    .and_then(|to| days_between(applied_on, to))
+                    .is_some_and(|days| (0..=7).contains(&days))
+            {
+                bad_ids.insert(id.as_str());
+            }
+        }
+        Ok((reviewed, approved, ids.len(), bad_ids.len()))
     }
 
     /// The trial's numbers (#164): of the adds this store applied
@@ -4907,6 +4948,85 @@ mod tests {
         let text = "- [p3] helpful=0 harmful=0 a fact\n[g2] gotchas.md: another\n\
                     - [p3] again\n[not an id] x\n[p4]no space\nplain text";
         assert_eq!(listed_ids(text), vec!["p3".to_string(), "g2".to_string()]);
+    }
+
+    #[test]
+    fn promotion_inputs_counts_trials_and_bad_outcomes_honestly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _session) = store_with_roots(&tmp);
+        let root = store.root(Tier::Project).to_string_lossy().into_owned();
+        let dir = store.root(Tier::Project);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("gotchas.md"),
+            "- [p103] helpful=0 harmful=0 old [source: 1; added: 2026-12-30] [superseded by: p201; valid until: 2027-01-02]\n             - [p104] helpful=0 harmful=0 old [source: 1; added: 2026-12-30] [superseded by: p202; valid until: 2027-01-29]\n             - [p201] helpful=0 harmful=0 new one [source: 1; added: 2027-01-02]\n             - [p202] helpful=0 harmful=0 new two [source: 1; added: 2027-01-29]\n",
+        )
+        .unwrap();
+
+        store
+            .store
+            .with_connection(|c| {
+                for (origin, verdict, trigger, reviewed_at) in [
+                    ("extracted", "approved", "turn", "2026-12-30T10:00:00.000Z"),
+                    ("extracted", "approved", "turn", "2026-12-30T10:01:00.000Z"),
+                    ("extracted", "approved", "settle", "2026-12-30T10:02:00.000Z"),
+                    ("extracted", "edited", "turn", "2026-12-30T10:03:00.000Z"),
+                    ("extracted", "rejected", "turn", "2026-12-30T10:04:00.000Z"),
+                    // Excluded: auto trigger, web origin, op != add, older than 90 days:
+                    ("extracted", "rejected", "auto", "2026-12-30T10:05:00.000Z"),
+                    ("web", "rejected", "turn", "2026-12-30T10:06:00.000Z"),
+                    ("extracted", "rejected", "turn", "2026-08-01T10:06:00.000Z"),
+                ] {
+                    c.execute(
+                        "INSERT INTO memory_reviews (proposer, op, origin, verdict, trigger, reviewed_at) \
+                         VALUES ('test', 'add', ?1, ?2, ?3, ?4)",
+                        rusqlite::params![origin, verdict, trigger, reviewed_at],
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO memory_reviews (proposer, op, origin, verdict, trigger, reviewed_at) \
+                     VALUES ('test', 'archive', 'extracted', 'rejected', 'turn', '2026-12-30T10:07:00.000Z')",
+                    [],
+                )?;
+
+                for (kind, eid, applied_at, undone_at) in [
+                    ("add", "p101", "2026-12-30T09:00:00.000Z", None),
+                    ("add", "p102", "2026-12-30T09:00:00.000Z", Some("2026-12-30T10:00:00.000Z")),
+                    ("add", "p103", "2026-12-30T09:00:00.000Z", None),
+                    ("add", "p104", "2026-12-30T09:00:00.000Z", None),
+                    ("add", "p105", "2026-09-01T09:00:00.000Z", None), // older than 90 days
+                    ("add", "p106", "2026-12-30T09:00:00.000Z", None), // other root (global)
+                    ("supersede", "p103", "2027-01-02T09:00:00.000Z", None),
+                ] {
+                    let r = if eid == "p106" { "global-root" } else { root.as_str() };
+                    c.execute(
+                        "INSERT INTO memory_autoapplied (session_id, root, kind, entry_id, applied_at, undone_at, detail, op) \
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, '', '{}')",
+                        rusqlite::params![r, kind, eid, applied_at, undone_at],
+                    )?;
+                }
+                // Duplicate row for p103 must not double-count it:
+                c.execute(
+                    "INSERT INTO memory_autoapplied (session_id, root, kind, entry_id, applied_at, detail, op) \
+                     VALUES (1, ?1, 'add', 'p103', '2026-12-31T09:00:00.000Z', '', '{}')",
+                    rusqlite::params![root],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .unwrap();
+
+        // p101 clean, p102 undone, p103 superseded in 3 days (bad), p104 superseded in 30 days (good).
+        let got = store.promotion_inputs_at("2027-01-15").unwrap();
+        assert_eq!(
+            got,
+            (5, 3, 4, 2),
+            "expected 5 reviewed, 3 approved, 4 distinct applied, 2 bad"
+        );
+        assert_eq!(
+            store.promotion_inputs_at("2027-04-01").unwrap().0,
+            0,
+            "window is relative to now"
+        );
     }
 
     #[test]

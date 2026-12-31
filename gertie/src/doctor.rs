@@ -420,11 +420,18 @@ pub fn run(config_override: Option<PathBuf>, clean_worktrees: bool, check_update
         {
             println!("{line}");
         }
-        if let Ok((reviewed, approved, applied, replaced)) = memory.promotion_inputs()
-            && let Some(case) =
+        if let Ok((reviewed, approved, applied, replaced)) = memory.promotion_inputs() {
+            if let Some(case) =
                 gertie_core::memory_turn::promotion_case(reviewed, approved, applied, replaced)
-        {
-            println!("            {case}");
+            {
+                println!("            {case}");
+            } else if reviewed > 0 || applied > 0 {
+                for line in gertie_core::memory_turn::promotion_progress(
+                    reviewed, approved, applied, replaced,
+                ) {
+                    println!("            {line}");
+                }
+            }
         }
     }
 

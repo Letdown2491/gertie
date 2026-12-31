@@ -552,6 +552,7 @@ impl WorkspaceView {
                 repo_map_budget: self.boot.repo_map_budget(),
                 settle_command: self.boot.settle_command(),
                 default_mode: self.boot.default_mode(),
+                config_path: self.boot.config_path.clone(),
             };
             let update = update.clone();
             tab.view.update(cx, |chat, cx| {
@@ -683,6 +684,11 @@ impl WorkspaceView {
                     endpoint_label: self.boot.model_label(),
                     system_prompt,
                     instructions,
+                    config_dir: self
+                        .boot
+                        .config_path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf())),
                     memory_index,
                     memory_enabled,
                     memory_store: memory,

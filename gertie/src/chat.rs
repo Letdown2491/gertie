@@ -300,6 +300,7 @@ pub struct ChatSettings {
     pub repo_map_budget: Option<usize>,
     pub settle_command: Option<String>,
     pub default_mode: PermissionMode,
+    pub config_path: Option<std::path::PathBuf>,
 }
 
 pub struct ClickOrigin {
@@ -1137,6 +1138,7 @@ pub struct ChatViewConfig {
     pub endpoint_label: String,
     pub system_prompt: Option<String>,
     pub instructions: Option<String>,
+    pub config_dir: Option<std::path::PathBuf>,
     pub memory_index: Option<String>,
     pub memory_enabled: bool,
     pub memory_store: Option<Arc<gertie_core::MemoryStore>>,
@@ -1206,6 +1208,7 @@ impl ChatView {
             endpoint_label,
             system_prompt,
             instructions,
+            config_dir,
             memory_index,
             memory_enabled,
             memory_store,
@@ -1477,7 +1480,7 @@ impl ChatView {
             tools,
             endpoint_label,
             system_prompt,
-            user_config_dir: crate::voice::config_dir_for(None),
+            user_config_dir: config_dir.or_else(|| crate::voice::config_dir_for(None)),
             voice_cache: crate::voice::VoiceCache::default(),
             instructions,
             memory_index,
@@ -2903,6 +2906,9 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.tools = switched.tools;
+        if let Some(path) = &settings.config_path {
+            self.user_config_dir = crate::voice::config_dir_for(Some(path.as_path()));
+        }
         // A rollback in Settings comes through here: its card says so.
         self.skill_cards.clear();
         self.system_prompt = switched.system_prompt;
@@ -4409,10 +4415,24 @@ impl ChatView {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) {
-        let tier = crate::config::Config::load()
+        let tier = self
+            .auto_apply_config_path()
+            .and_then(|path| crate::config::Config::load_from(&path).ok())
             .map(|config| config.memory_auto_tier())
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                crate::config::Config::load()
+                    .map(|config| config.memory_auto_tier())
+                    .unwrap_or_default()
+            });
         self.offer_proposal_at(proposal, store, session_id, tier, cx);
+    }
+
+    fn auto_apply_config_path(&self) -> Option<std::path::PathBuf> {
+        self.user_config_dir
+            .as_ref()
+            .map(|dir| dir.join("config.toml"))
+            .filter(|path| path.exists())
+            .or_else(crate::config::Config::path)
     }
 
     fn offer_proposal_at(

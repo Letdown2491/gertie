@@ -1018,6 +1018,8 @@ pub struct ConfigEdits {
     pub repo_map_budget: Option<Option<usize>>,
     /// Memory's frozen-index budget: None = leave the file's key alone.
     pub memory_index_budget: Option<Option<usize>>,
+    /// Memory auto-apply tier: None = leave the file's key alone.
+    pub memory_auto_apply: Option<String>,
     /// Web search: the panel always owns the choice ("none" = off =
     /// the [search] table is removed). The inactive transport's key is
     /// left as the file has it, so switching backends doesn't lose it.
@@ -1124,6 +1126,9 @@ impl ConfigEdits {
             unreachable!("just inserted as a table")
         };
         memory.insert("enabled", toml_edit::value(self.memory_enabled));
+        if let Some(tier) = &self.memory_auto_apply {
+            memory.insert("auto_apply", toml_edit::value(tier.clone()));
+        }
         if self.memory_dream_days > 0 {
             memory.insert(
                 "dream_days",
@@ -3262,6 +3267,52 @@ default_mode = "full_access"
     /// The panel owns [turn]: its two keys save, and a hand-written
     /// budget the panel doesn't own this round (none today, but the
     /// contract is mutate-in-place) survives.
+    #[test]
+    fn edits_write_auto_apply_without_touching_other_memory_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[memory]\nenabled = true\ndream_days = 7\n\n[verify]\ncommand = \"cargo test\"\n",
+        )
+        .unwrap();
+
+        for tier in ["off", "links", "adds"] {
+            ConfigEdits {
+                memory_enabled: true,
+                memory_dream_days: 7,
+                memory_auto_apply: Some(tier.into()),
+                ..Default::default()
+            }
+            .save(&path)
+            .unwrap();
+            let loaded = Config::load_from(&path).unwrap();
+            assert_eq!(loaded.memory_auto_tier().as_str(), tier);
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains("dream_days = 7"), "{raw}");
+            assert!(raw.contains("enabled = true"), "{raw}");
+            assert!(
+                raw.contains("[verify]") && raw.contains("command = \"cargo test\""),
+                "{raw}"
+            );
+        }
+
+        // A later save from another page leaves auto_apply alone.
+        ConfigEdits {
+            memory_enabled: true,
+            memory_dream_days: 7,
+            memory_auto_apply: None,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(
+            loaded.memory_auto_tier(),
+            gertie_core::memory_turn::AutoTier::Adds
+        );
+    }
+
     #[test]
     fn edits_preserve_hand_written_turn_keys() {
         let dir = tempfile::tempdir().unwrap();

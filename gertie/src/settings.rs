@@ -39,6 +39,7 @@ pub struct SettingsSummary {
     pub memory_origin: crate::config::Origin,
     /// The dreaming cadence in force (default 7).
     pub memory_dream_days: u64,
+    pub memory_auto_apply: gertie_core::memory_turn::AutoTier,
     pub mcp_servers: Vec<String>,
     pub skills: usize,
     /// Model-invocable agent type names.
@@ -92,6 +93,7 @@ impl SettingsSummary {
             memory_enabled: config.memory_enabled(),
             memory_origin: crate::config::Origin::Default,
             memory_dream_days: config.memory_dream_days(),
+            memory_auto_apply: config.memory_auto_tier(),
             search,
             mcp_servers: config
                 .mcp_servers
