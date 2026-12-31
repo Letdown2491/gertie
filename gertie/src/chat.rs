@@ -6471,6 +6471,7 @@ impl ChatView {
                                 // The web flag outlives the card (#45):
                                 // approved adds carry it on their line.
                                 let mut ops = proposal.ops.clone();
+                                gertie_core::memory::stamp_session(&mut ops, session_id.0);
                                 if proposal.flagged {
                                     gertie_core::memory::mark_web(&mut ops);
                                 }

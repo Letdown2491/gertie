@@ -83,6 +83,10 @@ pub struct MemoryEntry {
     pub text: String,
     pub helpful: u32,
     pub harmful: u32,
+    /// `<session_id>` optionally followed by `, <origin>` tokens (e.g.
+    /// `34, web`), or legacy origin text (`session, web`, `correction`)
+    /// with no session id. Read `Origin` via `Origin::of` and the session
+    /// via `numeric_session_id`, never by splitting on `,` blindly.
     pub source_session: Option<String>,
     pub added_at: Option<String>,
     /// Set by supersede/archive: the entry stopped being current on
@@ -503,6 +507,37 @@ fn common_area(files: &[String]) -> String {
 
 /// Marks the adds of a proposal from a session that read web content
 /// (#45), so the flag outlives the review card.
+/// The session an entry came from, when `source_session` records one.
+/// Only the first comma-separated token can be a session id; origin
+/// markers (`web`, `correction`, `extracted`, `session`) are not ids.
+pub fn numeric_session_id(source: Option<&str>) -> Option<u64> {
+    let first = source?.split(',').next()?.trim();
+    first.parse::<u64>().ok().filter(|id| *id > 0)
+}
+
+/// Records which session proposed an add without losing its origin tokens,
+/// so dependent checks and `[from: ...]` labels read the same string.
+/// Format: `<session_id>` optionally followed by `, <origin>` tokens.
+pub fn stamp_session(ops: &mut [Op], session_id: u64) {
+    const ORIGINS: [&str; 5] = ["correction", "web", "verified", "extracted", "hand"];
+    for op in ops {
+        if let Op::Add { source, .. } = op {
+            let mut tokens: Vec<&str> = Vec::new();
+            for piece in source.as_deref().unwrap_or("").split([',', ';']) {
+                let token = piece.trim();
+                if ORIGINS.contains(&token) && !tokens.contains(&token) {
+                    tokens.push(token);
+                }
+            }
+            *source = Some(if tokens.is_empty() {
+                session_id.to_string()
+            } else {
+                format!("{session_id}, {}", tokens.join(", "))
+            });
+        }
+    }
+}
+
 pub fn mark_web(ops: &mut [Op]) {
     for op in ops {
         if let Op::Add { source, .. } = op
@@ -1233,6 +1268,7 @@ impl MemoryStore {
     /// rebuilt whole from the files every time: they are a handful of
     /// rows, and a rebuild can never disagree with the record.
     pub fn sync(&self) -> rusqlite::Result<()> {
+        self.clean_false_rechecks()?;
         self.migrate_sidecar_links()?;
         let roots = self.root_keys();
         self.store.with_connection(|connection| {
@@ -1510,6 +1546,11 @@ impl MemoryStore {
     ) -> rusqlite::Result<Vec<AutoChange>> {
         let mut changes = Vec::new();
         for op in ops {
+            let mut stamped = op.clone();
+            if let Some(sid) = session_id.filter(|sid| *sid > 0) {
+                stamp_session(std::slice::from_mut(&mut stamped), sid as u64);
+            }
+            let op = &stamped;
             let (kind, from) = match op {
                 Op::Add { .. } => ("add", None),
                 Op::Link { from, .. } => ("link", Some(from.clone())),
@@ -2585,16 +2626,98 @@ impl MemoryStore {
     /// of its source sessions, gains `id` in its `[recheck: ...]`
     /// marker. The replacement itself is never flagged. Returns the
     /// flagged ids, in file order.
+    /// One-time cleanup (#183): drops `recheck` flags that were minted from
+    /// shared origin labels like `"session"` or `"web"`, keeping only flags
+    /// justified by a `builds_on`/`solves` link or a shared numeric
+    /// session id with a target that was corrected (not archived). Runs outside any DB lock while writing
+    /// markdown, then records the migration and lets `sync` re-index.
+    fn clean_false_rechecks(&self) -> rusqlite::Result<usize> {
+        const NAME: &str = "recheck_false_sources";
+        let done: i64 = self
+            .store
+            .with_connection(|connection| -> rusqlite::Result<i64> {
+                connection.query_row(
+                    "SELECT count(*) FROM memory_migrations WHERE name = ?1",
+                    rusqlite::params![NAME],
+                    |row| row.get(0),
+                )
+            })?;
+        if done > 0 {
+            return Ok(0);
+        }
+
+        let entries = self.scan();
+        let live =
+            |entry: &MemoryEntry| entry.superseded_by.is_none() && entry.valid_until.is_none();
+        let by_id: std::collections::HashMap<&str, &MemoryEntry> =
+            entries.iter().map(|e| (e.id.as_str(), e)).collect();
+        let mut cleaned = 0;
+        for entry in &entries {
+            if !live(entry) || entry.recheck.is_empty() {
+                continue;
+            }
+            let session = numeric_session_id(entry.source_session.as_deref());
+            let justified: Vec<String> = entry
+                .recheck
+                .iter()
+                .filter(|target_id| {
+                    let Some(target) = by_id.get(target_id.as_str()) else {
+                        return false;
+                    };
+                    // A corrected (superseded) target is what a recheck flag is
+                    // FOR; only an archived or missing target is dead.
+                    let archived = target.valid_until.is_some() && target.superseded_by.is_none();
+                    if archived {
+                        return false;
+                    }
+                    let linked = entry.links.iter().any(|link| {
+                        &link.to == *target_id
+                            && (link.relation == "builds_on" || link.relation == "solves")
+                    });
+                    let same_session = session.is_some()
+                        && numeric_session_id(target.source_session.as_deref()) == session;
+                    linked || same_session
+                })
+                .cloned()
+                .collect();
+            if justified == entry.recheck {
+                continue;
+            }
+            let line = render_line(&MemoryEntry {
+                recheck: justified,
+                ..entry.clone()
+            });
+            rewrite_line(
+                self.root(tier_of(&entry.id)).join(&entry.file),
+                &entry.id,
+                |_| Ok(line),
+            )?;
+            cleaned += 1;
+        }
+
+        self.store.with_connection(|connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO memory_migrations (name) VALUES (?1)",
+                rusqlite::params![NAME],
+            )?;
+            Ok::<(), rusqlite::Error>(())
+        })?;
+        Ok(cleaned)
+    }
+
     fn flag_dependents(&self, id: &str, by: Option<&str>) -> rusqlite::Result<Vec<String>> {
         let entries = self.scan();
+        // Called right after `supersede_entry`, so `corrected` itself is
+        // already superseded; its recorded source still names the session.
         let Some(corrected) = entries.iter().find(|entry| entry.id == id) else {
             return Ok(Vec::new());
         };
-        let sessions = source_sessions(corrected);
+        let corrected_session = numeric_session_id(corrected.source_session.as_deref());
         let mut flagged = Vec::new();
         for entry in &entries {
             if entry.id == id
                 || Some(entry.id.as_str()) == by
+                || entry.superseded_by.is_some()
                 || entry.valid_until.is_some()
                 || entry.recheck.iter().any(|seen| seen == id)
             {
@@ -2603,9 +2726,8 @@ impl MemoryStore {
             let rests_on = entry.links.iter().any(|link| {
                 link.to == id && (link.relation == "builds_on" || link.relation == "solves")
             });
-            let sibling = source_sessions(entry)
-                .iter()
-                .any(|session| sessions.contains(session));
+            let sibling = corrected_session.is_some()
+                && numeric_session_id(entry.source_session.as_deref()) == corrected_session;
             if !rests_on && !sibling {
                 continue;
             }
@@ -3729,10 +3851,10 @@ pub fn correction_walk(entries: &[MemoryEntry], id: &str) -> Vec<CorrectionStep>
                 })
                 .map(|link| link.relation.clone())
                 .or_else(|| {
-                    let theirs = corrected.map(source_sessions).unwrap_or_default();
-                    source_sessions(entry)
-                        .iter()
-                        .any(|session| theirs.contains(session))
+                    let theirs =
+                        corrected.and_then(|c| numeric_session_id(c.source_session.as_deref()));
+                    (theirs.is_some()
+                        && numeric_session_id(entry.source_session.as_deref()) == theirs)
                         .then(|| "shares a source session with".to_string())
                 })
                 .unwrap_or_else(|| "rests on".to_string());
@@ -3744,20 +3866,6 @@ pub fn correction_walk(entries: &[MemoryEntry], id: &str) -> Vec<CorrectionStep>
             }
         })
         .collect()
-}
-
-fn source_sessions(entry: &MemoryEntry) -> Vec<String> {
-    entry
-        .source_session
-        .as_deref()
-        .map(|sources| {
-            sources
-                .split(',')
-                .map(|source| source.trim().to_string())
-                .filter(|source| !source.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `src/a.rs@3f2a1c9e0b12, b.rs@...` into evidence; None (the bracket
@@ -5595,6 +5703,286 @@ mod tests {
             .unwrap();
         assert!(p2.recheck.is_empty());
         assert_eq!(p2.text, "so restarts start cold");
+    }
+
+    #[test]
+    fn numeric_session_id_reads_only_a_real_session_number() {
+        assert_eq!(numeric_session_id(Some("34")), Some(34));
+        assert_eq!(numeric_session_id(Some("34, web")), Some(34));
+        assert_eq!(numeric_session_id(Some(" 34 , correction")), Some(34));
+        for bad in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("session"),
+            Some("session, web"),
+            Some("web"),
+            Some("correction, web"),
+            Some("12abc"),
+        ] {
+            assert_eq!(numeric_session_id(bad), None, "{bad:?} is not a session id");
+        }
+    }
+
+    #[test]
+    fn stamp_session_records_session_and_keeps_origin_tokens() {
+        let mut ops = vec![
+            Op::Add {
+                file: "decisions.md".into(),
+                text: "a".into(),
+                source: Some("correction".into()),
+                evidence: Vec::new(),
+            },
+            Op::Add {
+                file: "decisions.md".into(),
+                text: "b".into(),
+                source: None,
+                evidence: Vec::new(),
+            },
+            Op::Add {
+                file: "decisions.md".into(),
+                text: "c".into(),
+                source: Some("<session ref>, web; added: yesterday".into()),
+                evidence: Vec::new(),
+            },
+        ];
+        stamp_session(&mut ops, 34);
+        let sources: Vec<Option<String>> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Add { source, .. } => source.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                Some("34, correction".to_string()),
+                Some("34".to_string()),
+                Some("34, web".to_string()),
+            ]
+        );
+        assert_eq!(Origin::of(sources[0].as_deref()), Origin::Correction);
+        assert_eq!(Origin::of(sources[1].as_deref()), Origin::Extracted);
+        assert_eq!(Origin::of(sources[2].as_deref()), Origin::Web);
+        assert_eq!(numeric_session_id(sources[2].as_deref()), Some(34));
+    }
+
+    #[test]
+    fn supersede_ignores_origin_labels_and_matches_real_sessions_and_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _session) = store_with_roots(&tmp);
+        add_from(&store, "release notes rule", "session, web"); // p1 corrected
+        add_from(&store, "unrelated also from a session", "session, web"); // p2 never flag
+        add_from(&store, "plain session label", "session"); // p3 never flag
+        add_from(&store, "link child", "9"); // p4 builds_on p1 -> flag
+        add_from(&store, "sibling session", "34"); // p5 session 34 (not p1's) -> no
+        add_from(&store, "sibling of corrected via link", "99"); // p6 builds_on p1 -> flag
+
+        store
+            .apply(
+                &[
+                    Op::Link {
+                        from: "p4".into(),
+                        to: "p1".into(),
+                        relation: "builds_on".into(),
+                    },
+                    Op::Link {
+                        from: "p6".into(),
+                        to: "p1".into(),
+                        relation: "solves".into(),
+                    },
+                ],
+                64,
+            )
+            .unwrap();
+
+        // Also check numeric session sibling against a numeric-session correction (p7).
+        add_from(&store, "numeric fact", "34, web"); // p7
+        add_from(&store, "sibling numeric fact", "34"); // p8 -> flags on p7 supersede
+        add_from(&store, "web label only", "web"); // p9 -> never flags
+
+        let report = store
+            .apply(
+                &[Op::Supersede {
+                    id: "p1".into(),
+                    by: Some("p5".into()),
+                }],
+                64,
+            )
+            .unwrap();
+        assert_eq!(
+            report.flagged,
+            vec![("p1".to_string(), vec!["p4".to_string(), "p6".to_string()])]
+        );
+
+        let report = store
+            .apply(
+                &[Op::Supersede {
+                    id: "p7".into(),
+                    by: None,
+                }],
+                64,
+            )
+            .unwrap();
+        assert_eq!(
+            report.flagged,
+            vec![("p7".to_string(), vec!["p5".to_string(), "p8".to_string()])],
+            "only the shared numeric session siblings flag (p5 and p8 share 34)"
+        );
+
+        // Already archived dependents are skipped, and correction_walk agrees.
+        store.apply(&[Op::Archive { id: "p6".into() }], 64).unwrap();
+        let entries = store.scan();
+        for flagged in ["p4", "p8"] {
+            let walk = correction_walk(&entries, flagged);
+            assert_eq!(walk.len(), 1, "{flagged} explains one correction");
+        }
+        assert_eq!(correction_walk(&entries, "p2").len(), 0);
+        assert_eq!(correction_walk(&entries, "p3").len(), 0);
+        assert_eq!(correction_walk(&entries, "p6").len(), 1);
+    }
+
+    #[test]
+    fn recheck_round_trip_preserves_every_field() {
+        let line = "- [p12] helpful=3 harmful=1 keep this text [links: builds_on p3, solves p4] [evidence: src/a.rs@abcd1234] [recheck: p9] [source: 34, web; added: 2026-12-01] [superseded by: p20; valid until: 2026-12-02]";
+        let entry = parse_entry(line, Tier::Project, "decisions.md").expect("parses");
+        let rerendered = render_line(&entry);
+        assert_eq!(rerendered, line, "round-trips byte-identical");
+        let cleared = render_line(&MemoryEntry {
+            recheck: Vec::new(),
+            ..entry.clone()
+        });
+        let parsed = parse_entry(&cleared, Tier::Project, "decisions.md").expect("parses");
+        assert_eq!(parsed.text, entry.text);
+        assert_eq!(parsed.helpful, 3);
+        assert_eq!(parsed.harmful, 1);
+        assert_eq!(parsed.links.len(), 2);
+        assert_eq!(parsed.evidence, entry.evidence);
+        assert_eq!(parsed.source_session, entry.source_session);
+        assert_eq!(parsed.added_at, entry.added_at);
+        assert_eq!(parsed.superseded_by, entry.superseded_by);
+        assert_eq!(parsed.valid_until, entry.valid_until);
+        assert!(parsed.recheck.is_empty());
+    }
+
+    #[test]
+    fn one_time_recheck_cleanup_drops_false_flags_and_keeps_true_ones_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, sessions) = store_with_roots(&tmp);
+        // Real entries so ids and links exist, plus handcrafted lines.
+        add_from(&store, "target fact", "session, web"); // p1 (will be superseded)
+        add_from(&store, "unrelated target", "session, web"); // p2 (stays live, unrelated)
+        store
+            .apply(
+                &[Op::Add {
+                    file: "decisions.md".into(),
+                    text: "replacement".into(),
+                    source: Some("session, web".into()),
+                    evidence: Vec::new(),
+                }],
+                64,
+            )
+            .unwrap();
+        store
+            .apply(
+                &[Op::Supersede {
+                    id: "p1".into(),
+                    by: Some("p3".into()),
+                }],
+                64,
+            )
+            .unwrap();
+
+        let dir = tmp.path().join("project-memory");
+        std::fs::write(
+            dir.join("extra.md"),
+            concat!(
+                "- [p10] helpful=0 harmful=0 false recheck on superseded [recheck: p1] [source: session, web]\n",
+                "- [p11] helpful=0 harmful=0 false recheck on unrelated [recheck: p2] [source: session, web]\n",
+                "- [p12] helpful=0 harmful=0 true link recheck [links: builds_on p2] [recheck: p2] [source: session, web]\n",
+                "- [p13] helpful=0 harmful=0 true session recheck [recheck: p14] [source: 34, web]\n",
+                "- [p14] helpful=0 harmful=0 session neighbor [recheck: p15] [source: 34]\n",
+                "- [p15] helpful=2 harmful=0 archived target [recheck: p2] [archived: 2026-12-01]\n",
+                "- [p16] helpful=0 harmful=0 prose mentions [recheck: pN] mid sentence [source: hand]\n",
+                "- [p17] helpful=0 harmful=0 linked to corrected entry [links: builds_on p1] [recheck: p1] [source: session]\n",
+                "- [p18] helpful=0 harmful=0 points at archived entry [links: builds_on p15] [recheck: p15] [source: session]\n",
+            ),
+        )
+        .unwrap();
+
+        let prose_before = std::fs::read_to_string(dir.join("extra.md")).unwrap();
+        // Index extra.md into SQLite without running the migration marker first:
+        // seed the marker so the indexing sync skips cleanup, then remove the
+        // marker and run the real sync() entry point.
+        sessions
+            .with_connection(|c| {
+                c.execute(
+                    "INSERT OR IGNORE INTO memory_migrations (name) VALUES ('recheck_false_sources')",
+                    [],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .unwrap();
+        store.sync().unwrap();
+        sessions
+            .with_connection(|c| {
+                c.execute(
+                    "DELETE FROM memory_migrations WHERE name = 'recheck_false_sources'",
+                    [],
+                )?;
+                Ok::<(), rusqlite::Error>(())
+            })
+            .unwrap();
+
+        store.sync().unwrap();
+
+        let entries = store.scan();
+        let get = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+        assert!(get("p10").recheck.is_empty());
+        assert!(get("p11").recheck.is_empty());
+        assert_eq!(get("p12").recheck, vec!["p2"]);
+        assert_eq!(get("p13").recheck, vec!["p14"]);
+        assert_eq!(get("p14").recheck, Vec::<String>::new());
+        assert_eq!(
+            get("p15").recheck,
+            vec!["p2"],
+            "retired entries are left untouched"
+        );
+        assert_eq!(get("p16").recheck, Vec::<String>::new());
+        assert_eq!(
+            get("p17").recheck,
+            vec!["p1"],
+            "link to corrected (superseded) entry stays"
+        );
+        assert_eq!(
+            get("p18").recheck,
+            Vec::<String>::new(),
+            "link to archived entry drops"
+        );
+        assert_eq!(get("p16").text, "prose mentions [recheck: pN] mid sentence");
+        assert_eq!(get("p15").helpful, 2);
+
+        let extra_after = std::fs::read_to_string(dir.join("extra.md")).unwrap();
+        assert!(extra_after.contains("prose mentions [recheck: pN] mid sentence [source: hand]"));
+
+        // Second run is a no-op (marker in memory_migrations), files untouched.
+        let before_mtime = std::fs::metadata(dir.join("extra.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(store.clean_false_rechecks().unwrap(), 0);
+        store.sync().unwrap();
+        let after_mtime = std::fs::metadata(dir.join("extra.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            before_mtime, after_mtime,
+            "second sync does not rewrite files"
+        );
+        assert_ne!(prose_before, extra_after);
     }
 
     #[test]

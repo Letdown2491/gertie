@@ -1752,8 +1752,8 @@ fn the_panel_settles_a_recheck_flag() {
     std::fs::write(
         &file,
         "- [p1] helpful=0 harmful=0 old [superseded by: p4; valid until: 2026-11-01]\n\
-         - [p2] helpful=0 harmful=0 kept belief [recheck: p1]\n\
-         - [p3] helpful=0 harmful=0 doomed belief [recheck: p1]\n\
+         - [p2] helpful=0 harmful=0 kept belief [links: builds_on p1] [recheck: p1]\n\
+         - [p3] helpful=0 harmful=0 doomed belief [links: builds_on p1] [recheck: p1]\n\
          - [p4] helpful=0 harmful=0 new\n",
     )
     .expect("topic file");
@@ -1782,11 +1782,11 @@ fn the_panel_settles_a_recheck_flag() {
     });
     let text = std::fs::read_to_string(&file).expect("topic file");
     assert!(
-        text.contains("- [p2] helpful=0 harmful=0 kept belief\n"),
+        text.contains("- [p2] helpful=0 harmful=0 kept belief [links: builds_on p1]\n"),
         "{text}"
     );
     assert!(
-        text.contains("doomed belief [recheck: p1] [archived: "),
+        text.contains("doomed belief [links: builds_on p1] [recheck: p1] [archived: "),
         "{text}"
     );
 }

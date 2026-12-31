@@ -196,7 +196,7 @@ pub fn extraction_prompt(digest: &str, index: &str, touched: &[String]) -> Strin
         "You are extracting durable memory from a coding-agent session. \
 Propose changes to a long-term memory store as a JSON array of ops. \
 Ops:\n\
-- {{\"op\":\"add\",\"file\":\"<topic-file>.md\",\"text\":\"<one-line entry>\",\"source\":\"<session ref>\",\"evidence\":[\"<file from the list below>\"],\"support\":\"<exact quote from the session>\"}}\n\
+- {{\"op\":\"add\",\"file\":\"<topic-file>.md\",\"text\":\"<one-line entry>\",\"evidence\":[\"<file from the list below>\"],\"support\":\"<exact quote from the session>\"}}\n\
 - {{\"op\":\"update\",\"id\":\"<entry id>\",\"text\":\"<one-line replacement>\",\"support\":\"<exact quote from the session>\"}}\n\
 - {{\"op\":\"supersede\",\"id\":\"<entry id>\",\"by\":\"<id of the existing entry that replaces it, if any>\"}}\n\
 - {{\"op\":\"archive\",\"id\":\"<entry id>\"}}\n\
@@ -204,7 +204,7 @@ Ops:\n\
 Corrections come first: a line \"user (rejected <tool> ...): <why>\", or a \
 user message telling the agent it got something wrong, states how this \
 project wants things done. Record each one that will hold beyond this task \
-as an add with \"source\":\"correction\", worded as the rule (\"use cargo \
+as an add with \"source\":\"correction\" (other adds omit \"source\": the app stamps the session id), worded as the rule (\"use cargo \
 clean, never rm -rf target\"), citing the file involved when there is one.\n\
 Every add and update needs support: a short quote (a few words to a \
 sentence) copied exactly from the session below that shows the fact was \
