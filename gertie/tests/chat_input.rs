@@ -215,6 +215,7 @@ fn fixture_full(
                                 memory: None,
                                 memory_extract_provider: None,
                                 workspace_root: root.to_path_buf(),
+                                config_dir: None,
                                 templates: Vec::new(),
                                 sandbox_bash: false,
                                 verify: None,
@@ -2471,6 +2472,7 @@ fn a_critique_reports_in_the_chat_and_counts_its_cost() {
             memory: None,
             memory_extract_provider: None,
             workspace_root: root,
+            config_dir: None,
             templates: Vec::new(),
             sandbox_bash: false,
             verify: None,
@@ -2659,6 +2661,7 @@ fn markdown_and_tool_rows_draw_clean() {
                                 memory: None,
                                 memory_extract_provider: None,
                                 workspace_root: root.to_path_buf(),
+                                config_dir: None,
                                 templates: Vec::new(),
                                 sandbox_bash: false,
                                 verify: None,
@@ -5195,6 +5198,7 @@ fn the_footer_and_the_sidebar_foot_stay_inside_the_window() {
                                 memory: None,
                                 memory_extract_provider: None,
                                 workspace_root: root.to_path_buf(),
+                                config_dir: None,
                                 templates: Vec::new(),
                                 sandbox_bash: false,
                                 verify: None,
@@ -8511,6 +8515,7 @@ fn a_switch_moves_the_check_and_the_memory_with_the_root() {
         memory: Some(memory.clone()),
         memory_extract_provider: None,
         workspace_root: elsewhere.path().to_path_buf(),
+        config_dir: None,
         templates: Vec::new(),
         sandbox_bash: false,
         verify: Some("make check".into()),
@@ -9132,6 +9137,7 @@ fn settings_modal_covers_and_centers_at_a_wide_window() {
                                     memory: None,
                                     memory_extract_provider: None,
                                     workspace_root: root.to_path_buf(),
+                                    config_dir: None,
                                     templates: Vec::new(),
                                     sandbox_bash: false,
                                     verify: None,
@@ -11635,4 +11641,46 @@ fn a_saved_skill_rolls_back_from_settings_unless_it_was_edited() {
         vec![true, false],
         "the row stays, its button goes"
     );
+}
+
+#[test]
+fn voice_md_edits_refresh_in_the_open_chats_system_prompt() {
+    let mut fixture = fixture();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().to_path_buf();
+    let voice_path = cfg_dir.join("voice.md");
+    std::fs::write(&voice_path, "First voice: no em dashes.").unwrap();
+
+    fixture.cx.update(|cx| {
+        fixture
+            .view
+            .upgrade()
+            .expect("view alive")
+            .update(cx, |view, cx| {
+                view.set_system_prompt_for_test(Some(
+                    "## Voice\n\ndefaults\n\n".to_string() + gertie_core::ROUNDS_SECTION,
+                ));
+                view.set_user_config_dir_for_test(Some(cfg_dir.clone()));
+                view.refresh_voice_rules();
+                let prompt = view.system_prompt_for_test().unwrap();
+                assert!(prompt.contains("## Voice rules from the user"));
+                assert!(prompt.contains("First voice: no em dashes."));
+                assert_eq!(prompt.matches(gertie::voice::START_MARKER).count(), 1);
+
+                // Give the filesystem clock a tick so mtime changes on coarse mounts.
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::fs::write(&voice_path, "Second voice: go easy on colons.").unwrap();
+                view.refresh_voice_rules();
+                let updated = view.system_prompt_for_test().unwrap();
+                assert!(updated.contains("Second voice: go easy on colons."));
+                assert!(!updated.contains("First voice"));
+                assert_eq!(updated.matches(gertie::voice::START_MARKER).count(), 1);
+                assert_eq!(
+                    updated.len(),
+                    prompt.len() - "First voice: no em dashes.".len()
+                        + "Second voice: go easy on colons.".len()
+                );
+                let _ = cx;
+            });
+    });
 }

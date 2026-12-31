@@ -539,6 +539,8 @@ pub struct ChatView {
     /// Per-turn request framing (identity, policy, skill index). Not
     /// part of history: the DB stays canonical.
     system_prompt: Option<String>,
+    user_config_dir: Option<std::path::PathBuf>,
+    voice_cache: crate::voice::VoiceCache,
     /// Session instructions (AGENTS.md, the always-layer), framing
     /// like the prompt, threaded through on every request.
     instructions: Option<String>,
@@ -1475,6 +1477,8 @@ impl ChatView {
             tools,
             endpoint_label,
             system_prompt,
+            user_config_dir: crate::voice::config_dir_for(None),
+            voice_cache: crate::voice::VoiceCache::default(),
             instructions,
             memory_index,
             memory_enabled,
@@ -2868,6 +2872,30 @@ impl ChatView {
     /// The running turn picks them up at its next round. The frozen
     /// framing (memory index, repo map) stays for the session's cache,
     /// except that turning memory off takes its index away.
+    pub fn system_prompt_for_test(&self) -> Option<String> {
+        self.system_prompt.clone()
+    }
+
+    pub fn set_system_prompt_for_test(&mut self, prompt: Option<String>) {
+        self.system_prompt = prompt;
+        self.voice_cache = crate::voice::VoiceCache::default();
+    }
+
+    pub fn set_user_config_dir_for_test(&mut self, dir: Option<std::path::PathBuf>) {
+        self.user_config_dir = dir;
+        self.voice_cache = crate::voice::VoiceCache::default();
+    }
+
+    pub fn refresh_voice_rules(&mut self) {
+        if let Some(next) = self.voice_cache.refresh(
+            self.system_prompt.as_deref(),
+            self.user_config_dir.as_deref(),
+            &self.workspace_root,
+        ) {
+            self.system_prompt = next;
+        }
+    }
+
     pub fn apply_settings(
         &mut self,
         switched: crate::bootstrap::Switched,
@@ -2878,6 +2906,11 @@ impl ChatView {
         // A rollback in Settings comes through here: its card says so.
         self.skill_cards.clear();
         self.system_prompt = switched.system_prompt;
+        if let Some(dir) = switched.config_dir {
+            self.user_config_dir = Some(dir);
+        }
+        self.voice_cache = crate::voice::VoiceCache::default();
+        self.refresh_voice_rules();
         self.instructions = switched.instructions;
         self.templates = switched.templates;
         self.sandbox_bash = switched.sandbox_bash;
@@ -5300,6 +5333,10 @@ impl ChatView {
     /// root: they join the running turn, which is what the notice's
     /// "when this turn ends" owns.
     fn apply_switch(&mut self, switched: crate::bootstrap::Switched, cx: &mut Context<Self>) {
+        self.voice_cache = crate::voice::VoiceCache::default();
+        if let Some(dir) = switched.config_dir.clone() {
+            self.user_config_dir = Some(dir);
+        }
         self.workspace_root = switched.workspace_root;
         self.tools = switched.tools;
         self.system_prompt = switched.system_prompt;

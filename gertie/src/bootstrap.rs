@@ -210,6 +210,8 @@ pub struct Switched {
     /// The canonicalized root, containment checks and the footer's
     /// word mean the one true path.
     pub workspace_root: PathBuf,
+    /// Directory holding the active `config.toml` (for `voice.md`).
+    pub config_dir: Option<PathBuf>,
     pub templates: Vec<gertie_tools::templates::Template>,
     /// Whether bash sandboxes in the new root (the live config's
     /// answer, resolved against the *new* root's overlay).
@@ -760,8 +762,12 @@ impl Bootstrap {
         // must know, the skill index. Terse by the two-loads rule, every
         // line is context paid on every turn.
         let instructions = load_instructions(&workspace_root);
-        let system_prompt =
-            system_prompt_for(&workspace_root, &skill_index, instructions.as_deref());
+        let system_prompt = system_prompt_for(
+            &workspace_root,
+            &skill_index,
+            instructions.as_deref(),
+            skills_user.parent(),
+        );
 
         // Web tools: fetch always (private-network targets gated by
         // the user's config, the model may not choose to open them);
@@ -1205,7 +1211,12 @@ impl Bootstrap {
         let global = load_global_instructions();
         let project = load_project_instructions(&root);
         let instructions = join_instructions(global.as_deref(), project.as_deref());
-        let system_prompt = system_prompt_for(&root, &skill_index, project.as_deref());
+        let system_prompt = system_prompt_for(
+            &root,
+            &skill_index,
+            project.as_deref(),
+            skills_user.parent(),
+        );
         let verify = config.resolve_verify(&root);
         Ok(Switched {
             verify,
@@ -1217,6 +1228,11 @@ impl Bootstrap {
             memory: Some(Arc::clone(&memory)),
             memory_extract_provider: self.memory_extract_provider(),
             workspace_root: root,
+            config_dir: self
+                .config_path
+                .clone()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .or_else(|| crate::voice::config_dir_for(None)),
             templates,
             sandbox_bash,
             warnings,
@@ -1669,17 +1685,22 @@ const VOICE_SECTION: &str = "## Voice\n\n\
      the reasoning that would change the reader's decision. No staged \
      openers (\"Let's dive in\", \"Great question\") and no closers (\"I \
      hope this helps\"). No \"it's not X, it's Y\" contrasts. No forced \
-     triples. Em dashes: at most one per paragraph, never in a row. No \
-     bold labels on list items; headings in sentence case. Plain verbs \
-     (is, has, not \"serves as\", \"boasts\"). Specifics beat \
-     significance: a fact, never a testament. Vary sentence length. For \
-     prose the reader will keep, docs, READMEs, commit messages, load \
-     the writing skill.";
+     triples. No bold labels on list items; headings in sentence case. \
+     Plain verbs (is, has, not \"serves as\", \"boasts\"). Specifics beat \
+     significance: a fact, never a testament. Vary sentence length. \
+     Punctuation rules (dashes, colons) come from the user's voice rules \
+     below when present. For prose the reader will keep (docs, READMEs, \
+     commit messages, posts), load the writing skill.";
 
 /// The system prompt: identity, the one policy paragraph the model
 /// must know, the voice block, the skill index. Terse by the two-loads
 /// rule, every line is context paid on every turn.
-fn system_prompt_for(root: &Path, skill_index: &str, instructions: Option<&str>) -> Option<String> {
+fn system_prompt_for(
+    root: &Path,
+    skill_index: &str,
+    instructions: Option<&str>,
+    user_config_dir: Option<&Path>,
+) -> Option<String> {
     // The permission-mode sentence is appended per round by `agent_loop`
     // from the live mode (`permission_mode_prompt`), never hardcoded here.
     let mut prompt = format!(
@@ -1689,6 +1710,10 @@ fn system_prompt_for(root: &Path, skill_index: &str, instructions: Option<&str>)
     );
     prompt.push_str("\n\n");
     prompt.push_str(VOICE_SECTION);
+    if let Some(block) = crate::voice::voice_block(user_config_dir, root) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&block);
+    }
     prompt.push_str("\n\n");
     prompt.push_str(gertie_core::ROUNDS_SECTION);
     // The status tool feeds the live column beside the transcript:
@@ -1764,36 +1789,21 @@ fn materialize_skill(skills_user: &Path, name: &str, contents: &str) -> Vec<Stri
     vec![]
 }
 
-/// Writes the built-in skills if absent, and refreshes the voice-sample
-/// cache: the user-level sample (`voice.md` beside config.toml) lives
-/// outside any workspace, where `read_file` can't follow, so a copy
-/// rides in the writing skill's dir and is re-copied (or removed) every
-/// launch. Project-level samples (workspace `.gertie/voice.md`) are read
-/// in place and need no cache. Returns warnings, never a failed launch.
+/// Writes the built-in skills if absent. Removes any stale
+/// `skills/writing/voice.md` cache copy from before #187: `voice.md` now
+/// rides directly in the system prompt so it can never go stale behind a
+/// skill the model is not told to load for chat. Returns warnings, never a
+/// failed launch.
 fn materialize_builtin_skills(skills_user: &Path, user_config_dir: Option<&Path>) -> Vec<String> {
+    let _ = user_config_dir;
     let mut warnings = materialize_skill(skills_user, "writing", WRITING_SKILL);
     warnings.extend(materialize_skill(skills_user, "council", COUNCIL_SKILL));
 
-    let writing_dir = skills_user.join("writing");
-    let sample = user_config_dir.map(|dir| dir.join("voice.md"));
-    let cache = writing_dir.join("voice.md");
-    match sample {
-        Some(sample) if sample.exists() => {
-            if let Err(error) =
-                std::fs::read_to_string(&sample).and_then(|sample| std::fs::write(&cache, sample))
-            {
-                warnings.push(format!("voice sample copy: {error}"));
-            }
-        }
-        // No user sample: a stale cache would speak in a deleted
-        // voice, remove it.
-        _ => {
-            if let Err(error) = std::fs::remove_file(&cache)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                warnings.push(format!("voice sample copy: {error}"));
-            }
-        }
+    let cache = skills_user.join("writing/voice.md");
+    if let Err(error) = std::fs::remove_file(&cache)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warnings.push(format!("stale voice sample removal: {error}"));
     }
     warnings
 }
@@ -1838,54 +1848,81 @@ mod tests {
     }
 
     #[test]
-    fn the_voice_sample_cache_follows_the_user_file() {
+    fn materialize_removes_stale_voice_cache_without_creating_one() {
         let dir = tempdir().unwrap();
         let config_dir = dir.path().join("config");
         let skills_user = dir.path().join("skills");
         std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(skills_user.join("writing")).unwrap();
         let cache = skills_user.join("writing/voice.md");
+        std::fs::write(&cache, "old cached voice").unwrap();
+        std::fs::write(config_dir.join("voice.md"), "No em dashes.").unwrap();
 
-        // No sample: no cache.
         let warnings = materialize_builtin_skills(&skills_user, Some(&config_dir));
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(!cache.exists());
+        assert!(!cache.exists(), "stale cache removed, never refreshed");
 
-        // A sample is copied on launch.
-        std::fs::write(config_dir.join("voice.md"), "Short sentences. Period.").unwrap();
-        materialize_builtin_skills(&skills_user, Some(&config_dir));
-        assert_eq!(
-            std::fs::read_to_string(&cache).unwrap(),
-            "Short sentences. Period."
-        );
-
-        // Edits propagate on the next launch.
-        std::fs::write(config_dir.join("voice.md"), "updated").unwrap();
-        materialize_builtin_skills(&skills_user, Some(&config_dir));
-        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "updated");
-
-        // Deletion removes the stale cache.
-        std::fs::remove_file(config_dir.join("voice.md")).unwrap();
-        materialize_builtin_skills(&skills_user, Some(&config_dir));
-        assert!(!cache.exists());
+        let prompt =
+            system_prompt_for(Path::new("/w"), "", None, Some(config_dir.as_path())).unwrap();
+        assert!(prompt.contains("No em dashes."));
+        assert!(prompt.contains("## Voice rules from the user"));
     }
 
     #[test]
     fn the_system_prompt_always_carries_the_voice() {
-        let prompt = system_prompt_for(Path::new("/w"), "", None).unwrap();
+        assert!(!VOICE_SECTION.contains("at most one per paragraph"));
+        let prompt = system_prompt_for(Path::new("/w"), "", None, None).unwrap();
         assert!(prompt.contains("## Voice"));
-        // How to spend rounds rides every prompt too.
+        assert!(!prompt.contains("## Voice rules from the user"));
         assert!(prompt.contains(gertie_core::ROUNDS_SECTION));
 
-        // The skill index still appends when present.
-        let prompt = system_prompt_for(Path::new("/w"), "## Skills\n\n- **x**, y\n", None).unwrap();
+        let prompt =
+            system_prompt_for(Path::new("/w"), "## Skills\n\n- **x**, y\n", None, None).unwrap();
         assert!(prompt.contains("## Voice"));
         assert!(prompt.contains("**x**"));
     }
 
     #[test]
+    fn user_and_project_voice_blocks_land_in_order_and_cap_chars() {
+        let tmp = tempdir().unwrap();
+        let config_dir = tmp.path().join("config");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(root.join(".gertie")).unwrap();
+
+        std::fs::write(config_dir.join("voice.md"), "   \n").unwrap();
+        std::fs::write(root.join(".gertie/voice.md"), "\n\t").unwrap();
+        let plain = system_prompt_for(&root, "", None, Some(&config_dir)).unwrap();
+        assert!(!plain.contains("## Voice rules from the user"));
+
+        std::fs::write(
+            config_dir.join("voice.md"),
+            "No em dashes. Not in prose, not in lists, not in commit messages.\nGo easy on colons.",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".gertie/voice.md"),
+            "project rule: short sentences",
+        )
+        .unwrap();
+        let prompt = system_prompt_for(&root, "", None, Some(&config_dir)).unwrap();
+        let u = prompt.find("No em dashes.").unwrap();
+        let p = prompt.find("project rule: short sentences").unwrap();
+        assert!(u < p);
+        assert!(prompt.contains("Go easy on colons."));
+        assert!(prompt.contains("overrides the user file above"));
+
+        let big = "é".repeat(crate::voice::VOICE_MAX_CHARS + 50);
+        std::fs::write(config_dir.join("voice.md"), &big).unwrap();
+        let prompt = system_prompt_for(&root, "", None, Some(&config_dir)).unwrap();
+        assert!(prompt.contains("(voice.md truncated)"));
+        assert!(!prompt.contains(&big));
+    }
+
+    #[test]
     fn instructions_get_a_pointer_in_the_prompt_but_never_contents() {
-        let plain = system_prompt_for(Path::new("/w"), "", None).unwrap();
-        let loaded = system_prompt_for(Path::new("/w"), "", Some("no em dashes")).unwrap();
+        let plain = system_prompt_for(Path::new("/w"), "", None, None).unwrap();
+        let loaded = system_prompt_for(Path::new("/w"), "", Some("no em dashes"), None).unwrap();
         assert!(!plain.contains("Instructions loaded"));
         assert!(loaded.contains("Instructions loaded from AGENTS.md"));
         // The contents ride the injected block, never the static prompt:

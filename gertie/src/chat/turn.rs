@@ -82,7 +82,10 @@ impl ChatView {
             worker_progress: self.worker_progress.clone(),
             prompt_source: gertie_core::PromptSource::Leader,
             turn_token: Some(turn_token),
-            system_prompt: self.system_prompt.clone(),
+            system_prompt: {
+                self.refresh_voice_rules();
+                self.system_prompt.clone()
+            },
             instructions: self.instructions.clone(),
             memory_index: self.memory_index.clone(),
             repo_map,

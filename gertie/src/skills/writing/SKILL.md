@@ -16,9 +16,9 @@ Rewrite or draft text so a careful reader can't point at a line and say "a model
 
 ## Voice sample
 
-A project may define a voice in `.gertie/voice.md` at the workspace root. When it exists, read it first and match its sentence length, word choice, punctuation, and openness about uncertainty. The sample overrides the rules below wherever they conflict, including the dash rule.
+If the system prompt carries a `## Voice rules from the user` block, apply it directly (it already holds `~/.config/gertie/voice.md` and, when present, `.gertie/voice.md` with project precedence). Only when no such block is in the prompt, read `.gertie/voice.md` at the workspace root yourself.
 
-A copy of the user-level sample may also sit beside this file as `voice.md`; load it with `load_skill` (`path: "voice.md"`) when no project sample exists.
+The user's voice rules override the rules below wherever they conflict, including the dash and colon rules.
 
 ## The tells
 

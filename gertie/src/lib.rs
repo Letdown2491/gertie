@@ -25,6 +25,7 @@ pub mod shell_words;
 pub mod tabs;
 pub mod tools_ui;
 pub mod upright;
+pub mod voice;
 pub mod worktree;
 
 pub mod bootstrap;
