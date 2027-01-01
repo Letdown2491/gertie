@@ -520,6 +520,27 @@ fn request_body(endpoint: &Endpoint, request: &Request) -> serde_json::Value {
     body
 }
 
+/// Names a file that gets every tool-call piece as the endpoint sent it, and
+/// every chunk that could not be read (#189): the stored arguments only show
+/// what the pieces made, not whether one went missing on the way.
+const TOOL_LOG_ENV: &str = "GERTIE_TOOL_LOG";
+
+/// Adds one chunk to the log. It holds what the calls hold, so only its owner
+/// can read it. A log that fails never stops a reply.
+fn log_tool_piece(path: &std::path::Path, payload: &str) {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = file.write_all(format!("{payload}\n").as_bytes());
+    }
+}
+
 /// SSE parse: line-oriented `data:` events; `[DONE]` closes; usage arrives
 /// on a final chunk when the server supports include_usage.
 ///
@@ -541,6 +562,7 @@ async fn parse_sse(
     let mut finish: Option<String> = None;
     let mut produced = false;
     let mut transport_error: Option<String> = None;
+    let tool_log = std::env::var_os(TOOL_LOG_ENV).map(std::path::PathBuf::from);
     loop {
         match lines.read(&mut stream, endpoint, sender).await {
             envelope::Read::Lines => {}
@@ -559,7 +581,13 @@ async fn parse_sse(
             if payload == "[DONE]" {
                 return finish_reply(finish.as_deref(), &tool_calls, sender);
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+            let parsed = serde_json::from_str::<serde_json::Value>(payload);
+            if let Some(log) = &tool_log
+                && (parsed.is_err() || payload.contains("\"tool_calls\""))
+            {
+                log_tool_piece(log, payload);
+            }
+            let Ok(value) = parsed else {
                 continue;
             };
             // An overflow reported in the stream, before any reply:
@@ -683,8 +711,24 @@ fn emit_delta(
             // Some relays leave the index off a piece (#180). Skipping it
             // could leave arguments that still parse, with a field gone.
             // It belongs to the call being written, or starts the next.
+            let function = call.get("function");
+            let text_of = |key: &str| function.and_then(|function| function.get(key)?.as_str());
+            let name = text_of("name").unwrap_or("");
+            // Nor can a piece with no id and no name be a call of its own,
+            // whatever number it carries (#189).
+            let starts_nothing = |index: usize| {
+                id.is_empty()
+                    && name.is_empty()
+                    && tool_calls
+                        .get(index)
+                        .is_none_or(|call| call.id.is_empty() && call.name.is_empty())
+            };
+            let begun = tool_calls.iter().rposition(|call| !call.name.is_empty());
             let index = match call.get("index").and_then(count) {
-                Some(index) => index as usize,
+                Some(index) => match begun {
+                    Some(begun) if starts_nothing(index as usize) => begun,
+                    _ => index as usize,
+                },
                 None => match tool_calls.last() {
                     Some(last) if id.is_empty() || last.id.is_empty() || last.id == id => {
                         tool_calls.len() - 1
@@ -700,13 +744,14 @@ fn emit_delta(
             if slot.id != id {
                 slot.id.push_str(id);
             }
-            if let Some(function) = call.get("function") {
-                if let Some(name) = function.get("name").and_then(|name| name.as_str()) {
-                    slot.name.push_str(name);
+            slot.name.push_str(name);
+            match function.and_then(|function| function.get("arguments")) {
+                Some(serde_json::Value::String(arguments)) => slot.arguments.push_str(arguments),
+                // Sent whole, as the object itself.
+                Some(arguments @ serde_json::Value::Object(_)) => {
+                    slot.arguments.push_str(&arguments.to_string());
                 }
-                if let Some(arguments) = function.get("arguments").and_then(|a| a.as_str()) {
-                    slot.arguments.push_str(arguments);
-                }
+                _ => {}
             }
             announce_writing(
                 index,
@@ -1676,6 +1721,72 @@ mod tests {
             [
                 call("call_1", "remember", "{\"action\":\"add\",\"text\":\"x\"}"),
                 call("call_2", "glob", "{}"),
+            ]
+        );
+    }
+
+    /// The log keeps a chunk as it came, one to a line, for its owner only.
+    #[test]
+    fn the_tool_log_keeps_pieces_as_they_came() {
+        let dir = std::env::temp_dir().join(format!("gertie-tool-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        log_tool_piece(&path, "{\"a\": 1}");
+        log_tool_piece(&path, "not json");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"a\": 1}\nnot json\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two more shapes that lost a field and left arguments that still
+    /// parse (#189): a piece numbered as if it were a call of its own, with
+    /// no name or id to be one, and arguments sent as an object.
+    #[test]
+    fn misnumbered_and_object_tool_call_pieces_are_kept() {
+        let piece = |call: serde_json::Value| {
+            let chunk = serde_json::json!({"choices": [{"delta": {"tool_calls": [call]}}]});
+            format!("data: {chunk}\n\n")
+        };
+        let body = [
+            piece(serde_json::json!({"index": 0, "id": "call_1",
+                "function": {"name": "remember", "arguments": "{\"action\":\"add\""}})),
+            piece(serde_json::json!({"index": 1, "function": {"arguments": ",\"text\":\"x\""}})),
+            piece(serde_json::json!({"index": 0, "function": {"arguments": "}"}})),
+            piece(serde_json::json!({"index": 1, "id": "call_2",
+                "function": {"name": "remember", "arguments": {"action": "add", "text": "y"}}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let server = FakeServer::start(&body);
+        let provider = OpenAICompatible::new(server.endpoint(Wire::OpenAI)).unwrap();
+        let calls: Vec<(String, serde_json::Value)> = drain(provider.stream(user_request()))
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolCall { id, arguments, .. } => {
+                    Some((id, serde_json::from_str(&arguments).unwrap_or_default()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (
+                    "call_1".into(),
+                    serde_json::json!({"action": "add", "text": "x"})
+                ),
+                (
+                    "call_2".into(),
+                    serde_json::json!({"action": "add", "text": "y"})
+                ),
             ]
         );
     }
