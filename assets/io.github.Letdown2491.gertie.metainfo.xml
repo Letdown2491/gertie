@@ -25,7 +25,7 @@
   <launchable type="desktop-id">io.github.Letdown2491.gertie.desktop</launchable>
   <url type="homepage">https://github.com/Letdown2491/gertie</url>
   <releases>
-    <release version="2.9.0" date="2026-12-31">
+    <release version="2.9.0" date="2027-01-01">
       <description>
         <p>Open Gertie in a browser, and on your phone or another computer through Noscat. Turn on Remote access in Settings and pair with a six-digit code to read your chats with the work beside them, continue one, approve or refuse permission cards, answer questions, and steer a turn that is already running. It is off by default and listens only on your own machine. Switching to Full access, nostr posts, skill proposals, and third-party tools still wait for you at the Gertie window.</p>
         <p>Your voice rules now shape every chat, not just the writing skill. A voice.md beside your config, or a project's own .gertie/voice.md, goes into the system prompt from the first reply, and editing it reaches a running chat on its next turn.</p>
