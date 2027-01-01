@@ -57,6 +57,9 @@ fn test_rig() -> TestRig {
         cmd_tx,
         stop_rx,
         revocations,
+        tools: std::sync::RwLock::new(std::sync::Arc::new(std::collections::BTreeMap::new())),
+        skill_changes: std::sync::RwLock::new(None),
+        media: RwLock::new(HashMap::new()),
     });
     let router = router(Arc::clone(&shared));
     TestRig {
@@ -377,7 +380,7 @@ async fn pairing_code_single_use_expiry_cookie_and_hash_only_storage() {
         "raw session token must never be written to disk"
     );
 
-    // Second use of code1 fails (without tripping the 10-try backoff).
+    // Second use of code1 fails (one failed attempt, well under the 5-try backoff).
     let second = call(
         &rig,
         Method::POST,
@@ -408,8 +411,8 @@ async fn pairing_code_single_use_expiry_cookie_and_hash_only_storage() {
     let expired = rig.router.clone().oneshot(req).await.unwrap();
     assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. 10 failed attempts per IP trigger a 60s backoff (429), then recover.
-    for i in 0..10 {
+    // 3. 5 failed attempts per IP trigger a 60s backoff (429), then recover.
+    for i in 0..PAIR_MAX_FAILURES {
         let mut req = Request::builder()
             .method(Method::POST)
             .uri("/api/pair")
@@ -422,7 +425,7 @@ async fn pairing_code_single_use_expiry_cookie_and_hash_only_storage() {
             "10.0.0.77:42077".parse::<SocketAddr>().unwrap(),
         ));
         let res = rig.router.clone().oneshot(req).await.unwrap();
-        if i < 9 {
+        if i + 1 < PAIR_MAX_FAILURES {
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
         } else {
             assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -776,6 +779,174 @@ async fn real_tcp_sse_heartbeat_framing_and_last_event_id_replay() {
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
 
+/// A picture is served by the id a conversation carried, to a paired device,
+/// and nothing else on the disk is: not by path, not another file type.
+#[tokio::test]
+async fn pictures_are_served_by_id_to_paired_devices_only() {
+    let rig = test_rig();
+    let host = "127.0.0.1:7171";
+    let (cookie, _) = pair_device(&rig, host, "Phone").await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    {
+        let mut media = rig.shared.media.write().unwrap();
+        media.insert("aa".into(), file("shot.png", b"png bytes"));
+        media.insert("bb".into(), file("drawing.svg", b"<svg/>"));
+        media.insert("cc".into(), file("secret.txt", b"words"));
+        media.insert("dd".into(), dir.path().join("gone.png"));
+    }
+    let get = |uri: &'static str, cookie: Option<String>| {
+        let rig = &rig;
+        async move {
+            call(
+                rig,
+                Method::GET,
+                uri,
+                host,
+                None,
+                cookie.as_deref(),
+                &[],
+                None,
+            )
+            .await
+        }
+    };
+    let unpaired = get("/api/media/aa", None).await;
+    assert_ne!(unpaired.status(), StatusCode::OK);
+
+    let png = get("/api/media/aa?v=1", Some(cookie.clone())).await;
+    assert_eq!(png.status(), StatusCode::OK);
+    assert_eq!(png.headers()["content-type"], "image/png");
+    assert_eq!(png.headers()["cache-control"], "private, max-age=3600");
+    assert_eq!(png.headers()["x-content-type-options"], "nosniff");
+
+    let svg = get("/api/media/bb", Some(cookie.clone())).await;
+    assert_eq!(svg.headers()["content-type"], "image/svg+xml");
+    let csp = svg.headers()["content-security-policy"].to_str().unwrap();
+    assert!(
+        csp.contains("sandbox") && csp.contains("default-src 'none'"),
+        "{csp}"
+    );
+
+    for uri in [
+        "/api/media/cc",
+        "/api/media/dd",
+        "/api/media/ee",
+        "/api/media/..%2F..%2Fetc%2Fpasswd",
+    ] {
+        let res = get(uri, Some(cookie.clone())).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[test]
+fn six_digit_code_format_normalization_and_parser_helpers() {
+    assert_eq!(normalize_pair_code("123 456"), "123456");
+    assert_eq!(normalize_pair_code(" 012345 "), "012345");
+    assert_eq!(normalize_pair_code("12ab3456"), "123456");
+    assert_eq!(normalize_pair_code("not-a-code"), "not-a-code");
+
+    let rig = test_rig();
+    for _ in 0..64 {
+        let code = rig.shared.mint_pair_code();
+        assert_eq!(code.len(), 6, "pairing code is exactly six digits: {code}");
+        assert!(code.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    // Live index HTML from noscat-client's proxy: this device vs another member's
+    // service with the same name; Web vs TCP rows.
+    let index = concat!(
+        "<h1>Services</h1>",
+        "<h2>npub1thisdevice (this device)</h2><ul>",
+        "<li>ssh <small>TCP, port 22: forward a local port to it</small></li>",
+        "<li><a href=\"http://127.0.0.1:7171\">gertie</a> <small>http://127.0.0.1:7171</small></li>",
+        "</ul>",
+        "<h2>Other (online)</h2><ul>",
+        "<li><a href=\"http://gertie.other.localhost:7080\">gertie</a></li>",
+        "</ul>",
+    );
+    assert_eq!(
+        noscat_service_state_from_index(index),
+        NoscatServiceState::Web
+    );
+    let tcp_index = "<h2>motherbox (this device)</h2><ul><li>gertie <small>TCP, port 7171: forward a local port to it</small></li></ul>";
+    assert_eq!(
+        noscat_service_state_from_index(tcp_index),
+        NoscatServiceState::Tcp
+    );
+    let other_only = "<h2>Other (online)</h2><ul><li><a href=\"http://gertie.other.localhost:7080\">gertie</a></li></ul>";
+    assert_eq!(
+        noscat_service_state_from_index(other_only),
+        NoscatServiceState::NotShared
+    );
+}
+
+#[tokio::test]
+async fn pairing_code_burns_after_five_wrong_guesses_even_from_other_ips() {
+    let rig = test_rig();
+    let code = rig.shared.mint_pair_code();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    for i in 1..=5 {
+        let res = call(
+            &rig,
+            Method::POST,
+            "/api/pair",
+            "127.0.0.1:7171",
+            Some("http://127.0.0.1:7171"),
+            None,
+            &[],
+            Some(serde_json::json!({"code": wrong})),
+        )
+        .await;
+        if i < 5 {
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "guess {i}");
+        } else {
+            assert_eq!(
+                res.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "fifth guess burns the code"
+            );
+        }
+    }
+    // Even after the 60s IP backoff clears, the burned code is gone for good.
+    rig.clock.advance(PAIR_BACKOFF + Duration::from_secs(1));
+    let res = call(
+        &rig,
+        Method::POST,
+        "/api/pair",
+        "127.0.0.1:7171",
+        Some("http://127.0.0.1:7171"),
+        None,
+        &[],
+        Some(serde_json::json!({"code": code})),
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        StatusCode::UNAUTHORIZED,
+        "burned code cannot be redeemed later"
+    );
+
+    // A fresh code redeems cleanly once the IP backoff clears.
+    let fresh = rig.shared.mint_pair_code();
+    let res = call(
+        &rig,
+        Method::POST,
+        "/api/pair",
+        "127.0.0.1:7171",
+        Some("http://127.0.0.1:7171"),
+        None,
+        &[],
+        Some(serde_json::json!({"code": fresh})),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
 #[test]
 fn url_helpers_and_labels_match_noscat_shape() {
     assert_eq!(
@@ -783,9 +954,10 @@ fn url_helpers_and_labels_match_noscat_shape() {
         "http://gertie.motherbox.localhost:7080"
     );
     assert_eq!(
-        pairing_url(Some("Motherbox"), 7171, "abc123"),
-        "http://gertie.motherbox.localhost:7080/pair?code=abc123"
+        pairing_url(Some("Motherbox"), 7171, "123456"),
+        "http://gertie.motherbox.localhost:7080/pair?code=123456"
     );
+    assert_eq!(local_port_url(7171), "http://127.0.0.1:7171");
     assert!(host_allowed("gertie.motherbox.localhost:7080"));
     assert!(host_allowed("gertie.motherbox.localhost:49152"));
     assert!(host_allowed("127.0.0.1:7171"));
@@ -847,42 +1019,85 @@ fn remote_config_round_trips_and_leaves_other_sections_alone() {
 #[test]
 fn answer_request_accepts_flat_action_bodies_and_rejects_unknown_actions() {
     let ok: AnswerRequest =
-        serde_json::from_str(r#"{"turn_index":2,"call_id":"c1","action":"approve"}"#)
+        serde_json::from_str(r#"{"ask_id":"r-2","call_id":"c1","action":"approve"}"#)
             .expect("flat approve");
-    let (idx, id, body) = ok.parts();
-    assert_eq!((idx, id.as_str()), (2, "c1"));
-    assert!(matches!(body, AnswerBody::Approve));
+    assert_eq!(
+        (ok.ask_id.as_deref(), ok.call_id.as_str()),
+        (Some("r-2"), "c1")
+    );
+    assert!(matches!(ok.answer, AnswerBody::Approve));
 
     let deny: AnswerRequest = serde_json::from_str(
-        r#"{"turn_index":0,"call_id":"c2","action":"deny","reason":"not yet"}"#,
+        r#"{"ask_id":"r-0","call_id":"c2","action":"deny","reason":"not yet"}"#,
     )
     .expect("deny with reason");
     assert!(matches!(
-        deny.parts().2,
+        deny.answer,
         AnswerBody::Deny { reason: Some(r) } if r == "not yet"
     ));
 
     let reply: AnswerRequest =
-        serde_json::from_str(r#"{"turn_index":1,"call_id":"c3","action":"reply","text":"Beta"}"#)
+        serde_json::from_str(r#"{"ask_id":"r-1","call_id":"c3","action":"reply","text":"Beta"}"#)
             .expect("reply with text");
     assert!(matches!(
-        reply.parts().2,
+        reply.answer,
         AnswerBody::Reply { text } if text == "Beta"
     ));
-
     assert!(
         serde_json::from_str::<AnswerRequest>(
-            r#"{"turn_index":1,"call_id":"c3","body":{"action":"approve"}}"#
+            r#"{"ask_id":"r-1","call_id":"c3","body":{"action":"approve"}}"#
         )
         .is_err(),
         "a nested body wrapper is not the wire contract"
     );
 }
 
+/// A browser that stayed open across a restart of Gertie comes back with
+/// the old run's count. It gets the whole picture, not silence until the
+/// new count passes the old one.
 #[test]
-fn hub_replace_all_does_not_rebroadcast_unchanged_details() {
+fn a_page_from_an_earlier_run_gets_a_full_snapshot() {
+    let hub = RemoteSnapshotHub::new();
+    assert!(hub.since(hub.latest_seq() + 900).is_none());
+    assert!(
+        hub.since(hub.latest_seq())
+            .is_some_and(|missed| missed.is_empty())
+    );
+}
+
+/// What nobody waits for any more is not done: the page said it failed, and
+/// its person may have sent it again.
+#[tokio::test]
+async fn a_forgotten_device_and_a_given_up_command_are_named_in_the_queue() {
+    let mut rig = test_rig();
+    let shared = rig.shared.clone();
+    let waiting = tokio::spawn(async move {
+        shared
+            .run_command(
+                RemoteCommand::SubmitText {
+                    chat_id: "session:1".into(),
+                    text: "hi".into(),
+                    new_chat: false,
+                },
+                "device-hash".into(),
+            )
+            .await
+    });
+    let pending = futures_util::StreamExt::next(&mut rig._cmd_rx)
+        .await
+        .expect("queued");
+    assert_eq!(pending.device.as_deref(), Some("device-hash"));
+    assert!(!pending.reply.is_canceled());
+    waiting.abort();
+    let _ = waiting.await;
+    assert!(pending.reply.is_canceled(), "given up on");
+}
+
+#[test]
+fn hub_replace_summaries_never_stores_details_and_only_publishes_changes() {
     let hub = RemoteSnapshotHub::new();
     let summary = RemoteChatSummary {
+        session_id: None,
         id: "1".into(),
         title: "Quiet chat".into(),
         workspace: "ws".into(),
@@ -897,21 +1112,13 @@ fn hub_replace_all_does_not_rebroadcast_unchanged_details() {
         pending_asks: 0,
         last_event_seq: 0,
     };
-    let detail = RemoteChatDetail {
-        summary,
-        messages: Vec::new(),
-        cards: Vec::new(),
-        thinking_tokens: None,
-        queued: Vec::new(),
-        plan: None,
-    };
-    hub.replace_all(vec![("1".into(), detail.clone())], true);
+    hub.replace_summaries(vec![summary.clone()], false);
     let mut rx = hub.subscribe();
     while rx.try_recv().is_ok() {}
     let seq_before = hub.latest_seq();
 
-    for _ in 0..5 {
-        hub.replace_all(vec![("1".into(), detail.clone())], false);
+    for _ in 0..50 {
+        hub.replace_summaries(vec![summary.clone()], false);
     }
     assert_eq!(
         hub.latest_seq(),
@@ -920,11 +1127,35 @@ fn hub_replace_all_does_not_rebroadcast_unchanged_details() {
     );
     assert!(rx.try_recv().is_err(), "quiet ticks never push SSE events");
 
-    let cached_seq = hub.chat("1").unwrap().summary.last_event_seq;
-    for _ in 0..5 {
-        hub.replace_all(vec![("1".into(), detail.clone())], false);
+    let mut next = summary.clone();
+    next.streaming = true;
+    hub.replace_summaries(vec![next], false);
+    assert!(hub.latest_seq() > seq_before);
+    let ev = rx.try_recv().expect("one chat event");
+    assert_eq!(ev.event, "chat");
+    let body: serde_json::Value = serde_json::from_str(&ev.data).unwrap();
+    assert_eq!(body["summary"]["streaming"], serde_json::json!(true));
+    assert!(
+        body.get("messages").is_none(),
+        "SSE events carry summaries only"
+    );
+    assert_eq!(rx.try_recv().expect("workspace event").event, "workspace");
+    assert!(rx.try_recv().is_err(), "no duplicate events");
+
+    // Reconnect after a gap replays from the bounded summary ring, never a
+    // full transcript.
+    let replay = hub.since(seq_before).expect("in ring");
+    assert_eq!(replay.len(), 2);
+    assert!(hub.since(0).is_some(), "from the start of the ring replays");
+    for n in 0..(RING_CAPACITY + 10) {
+        let mut s2 = summary.clone();
+        s2.streaming = n % 2 == 0;
+        hub.replace_summaries(vec![s2], false);
     }
-    assert_eq!(hub.chat("1").unwrap().summary.last_event_seq, cached_seq);
+    assert!(
+        hub.since(1).is_none(),
+        "a cursor older than the ring's oldest frame requires a full snapshot"
+    );
 }
 
 #[tokio::test]
@@ -956,7 +1187,7 @@ async fn sse_revocation_wins_over_already_queued_events() {
         .store
         .remove_remote_device_hashes(std::slice::from_ref(&hash))
         .unwrap();
-    rig.shared.hub.replace_all(vec![], false);
+    rig.shared.hub.replace_summaries(vec![], false);
 
     let resp = events_sse(axum::extract::State(rig.shared.clone()), req).await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -979,4 +1210,176 @@ async fn sse_revocation_wins_over_already_queued_events() {
         }
     }
     assert!(saw_revoked, "stream emits revoked");
+}
+
+#[test]
+fn embedded_scripts_parse_as_valid_javascript() {
+    // A single mismatched brace in an inline script leaves the whole page
+    // inert (stuck on "Connecting") while every HTTP test still passes.
+    // Run a delimiter/string/comment check everywhere (the build container
+    // has no Node), plus `node --check` when Node is installed on the host.
+    let node = find_on_path("node");
+    for (name, html) in [("remote.html", REMOTE_HTML), ("pair.html", PAIR_HTML)] {
+        let start = html.find("<script>").expect("script tag") + "<script>".len();
+        let end = html.rfind("</script>").expect("closing script tag");
+        let js = &html[start..end];
+        assert_balanced_js(name, js);
+
+        if let Some(node) = &node {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name.replace(".html", ".js"));
+            std::fs::write(&file, js).unwrap();
+            let out = std::process::Command::new(node)
+                .arg("--check")
+                .arg(&file)
+                .output()
+                .expect("run node --check");
+            assert!(
+                out.status.success(),
+                "{name} inline script failed node --check:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+fn assert_balanced_js(name: &str, js: &str) {
+    let b = js.as_bytes();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut last_sig = 0u8;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if c == b'"' || c == b'\'' || c == b'`' {
+            let quote = c;
+            i += 1;
+            while i < b.len() && b[i] != quote {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            assert!(i < b.len(), "{name}: unterminated string literal");
+            i += 1;
+            last_sig = b'"';
+            continue;
+        }
+        if c == b'/'
+            && matches!(
+                last_sig,
+                0 | b'('
+                    | b'['
+                    | b'{'
+                    | b','
+                    | b'='
+                    | b':'
+                    | b';'
+                    | b'!'
+                    | b'&'
+                    | b'|'
+                    | b'?'
+                    | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'%'
+                    | b'<'
+                    | b'>'
+                    | b'~'
+                    | b'^'
+                    | b'n'
+            )
+        {
+            // Regex literal (only preceded by tokens where division is invalid;
+            // `return` is the one keyword our scripts put before `/`).
+            i += 1;
+            let mut in_class = false;
+            while i < b.len() && (in_class || b[i] != b'/') {
+                if b[i] == b'\\' {
+                    i += 1;
+                } else if b[i] == b'[' {
+                    in_class = true;
+                } else if b[i] == b']' {
+                    in_class = false;
+                }
+                assert!(b[i] != b'\n', "{name}: unterminated regex literal");
+                i += 1;
+            }
+            assert!(i < b.len(), "{name}: unterminated regex literal");
+            i += 1;
+            last_sig = b'"';
+            continue;
+        }
+        match c {
+            b'(' | b'[' | b'{' => stack.push((c, i)),
+            b')' | b']' | b'}' => {
+                let want = match c {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                let got = stack.pop().map(|(open, _)| open);
+                assert_eq!(
+                    got,
+                    Some(want),
+                    "{name}: unmatched delimiter `{}` at byte {i} (stack tail {:?})",
+                    c as char,
+                    stack[stack.len().saturating_sub(4)..]
+                        .iter()
+                        .map(|(ch, pos)| (*ch as char, &js[*pos..(*pos + 40).min(js.len())]))
+                        .collect::<Vec<_>>()
+                );
+            }
+            _ => {}
+        }
+        if !c.is_ascii_whitespace() {
+            last_sig = c;
+        }
+        i += 1;
+    }
+    assert!(
+        stack.is_empty(),
+        "{name}: unclosed delimiters {:?}",
+        stack
+            .iter()
+            .map(|(ch, pos)| (*ch as char, &js[*pos..(*pos + 60).min(js.len())]))
+            .collect::<Vec<_>>()
+    );
+}
+
+fn find_on_path(bin: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(bin))
+        .find(|p| p.is_file())
+}
+
+/// The page says when a chat needs its person. A rebuild of the page once
+/// lost that without a test noticing.
+#[test]
+fn the_page_can_say_that_a_chat_needs_you() {
+    let page = include_str!("remote.html");
+    for part in [
+        "Notification.requestPermission()",
+        "'Gertie needs you'",
+        "'Gertie finished'",
+        "id=\"notify-btn\"",
+    ] {
+        assert!(page.contains(part), "the page lost {part}");
+    }
+    assert!(page.matches("noticeChat(").count() >= 3, "nothing calls it");
 }

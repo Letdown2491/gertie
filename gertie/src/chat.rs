@@ -14,6 +14,7 @@ pub mod panes;
 pub mod pill;
 pub mod plan_view;
 pub mod remote;
+pub(crate) mod remote_feed;
 mod retry;
 pub mod sent_view;
 pub mod shape;
@@ -178,7 +179,7 @@ const SLATE_PLACEHOLDER: &str = "Add, split or reorder cards";
 /// One rendered turn in the transcript. Plain messages keep their row in
 /// the session store (streaming updates land in SQLite without a row per
 /// token); tool turns are rendered as cards keyed by call id.
-enum Turn {
+pub(crate) enum Turn {
     Message {
         role: Role,
         text: String,
@@ -316,6 +317,9 @@ pub struct ClickOrigin {
     /// The clicked view's own records: a folder it adopts is built
     /// with them.
     pub scopes: crate::bootstrap::ChatScopes,
+    /// The clicked view's entity, so the router never reads or updates
+    /// it while its own click lease is live (it may not be `active`).
+    pub view_id: Option<gpui_kit::EntityId>,
 }
 
 /// What a chat asks of the window shell, the views it cannot make
@@ -1708,6 +1712,20 @@ impl ChatView {
         self.shell_ask = Some(ask);
     }
 
+    pub fn shell_ask_for_test(&self) -> Option<ShellAsk> {
+        self.shell_ask.clone()
+    }
+
+    pub fn open_chat_for_test(
+        &mut self,
+        session_id: SessionId,
+        stored_root: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_chat(session_id, stored_root, window, cx);
+    }
+
     /// The sidebar's markers, pushed by the shell each frame.
     pub fn set_session_marks(&mut self, marks: std::collections::HashMap<SessionId, SessionMark>) {
         self.session_marks = marks;
@@ -3080,7 +3098,7 @@ impl ChatView {
 
     /// The body of a session switch, shared with the palette's jump
     /// (which keeps focus on its hit, not the composer).
-    fn switch_session_state(
+    pub(crate) fn switch_session_state(
         &mut self,
         session_id: SessionId,
         window: &mut Window,
@@ -8126,6 +8144,7 @@ impl ChatView {
                     session: self.session_id,
                     streaming: self.is_streaming(),
                     scopes: self.scopes(),
+                    view_id: Some(cx.entity_id()),
                 };
                 let routing = router(session_id, stored_root, origin, window, cx);
                 self.apply_routing(session_id, routing, window, cx);
@@ -9362,7 +9381,7 @@ const NO_ENDPOINT_NOTICE: &str = "Gertie needs a model first. Start a new chat a
 /// look the same however it reached the screen. An empty assistant
 /// row is none: it marks a round that only called tools, for the
 /// history's sake, and the live transcript never showed a bubble.
-fn turn_from_row(row: &gertie_core::Message) -> Option<Turn> {
+pub(crate) fn turn_from_row(row: &gertie_core::Message) -> Option<Turn> {
     if row.role == Role::Assistant && row.content.trim().is_empty() {
         return None;
     }
@@ -9421,7 +9440,7 @@ fn mode_tooltip(mode: PermissionMode) -> &'static str {
 const NOTHING_SELECTED: &str =
     "nothing selected: drag across the words to select them, or use a turn's Copy button";
 
-fn display_text(text: &str) -> String {
+pub(crate) fn display_text(text: &str) -> String {
     let text = &gertie_tools::skills::without_learn_prompt(text);
     let (clean, images) = gertie_core::extract_image_markers(&gertie_core::strip_invisible(text));
     if images.is_empty() {

@@ -61,7 +61,7 @@ impl SkillCard {
 
 /// Whether the change still wants something from the person: an answer, or a
 /// second try at a save that failed.
-fn waits(change: &Change) -> bool {
+pub(super) fn waits(change: &Change) -> bool {
     match change.outcome {
         Outcome::Proposed => true,
         Outcome::Approved | Outcome::Edited => !change.is_applied() && !change.is_rolled_back(),
@@ -70,19 +70,19 @@ fn waits(change: &Change) -> bool {
 }
 
 /// Whether the skill was there before: a patch, not a new skill.
-fn refines(change: &Change) -> bool {
+pub(super) fn refines(change: &Change) -> bool {
     change.files.iter().any(|file| file.before_hash.is_some())
 }
 
 /// Where a yes saves it, in words.
-fn destination(change: &Change) -> String {
+pub(super) fn destination(change: &Change) -> String {
     match change.root.scope {
         Scope::Project => format!("For this project, in .gertie/skills/{}", change.skill),
         Scope::User => format!("For every project, in your own skills ({})", change.skill),
     }
 }
 
-fn source(change: &Change) -> Option<String> {
+pub(super) fn source(change: &Change) -> Option<String> {
     let title = change.source_title.as_deref().unwrap_or_default();
     match change.source_kind {
         SourceKind::Session if title.is_empty() => Some("Learned from this chat".into()),

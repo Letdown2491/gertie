@@ -308,6 +308,75 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Collects `(chat_id, view)` pairs for the remote controller using
+    /// the same id assignment as `sync_remote_views`.
+    pub fn collect_remote_views(
+        &mut self,
+        next_id: &mut u64,
+        out: &mut Vec<(String, Entity<ChatView>)>,
+        _cx: &Context<Self>,
+    ) {
+        for tab in &self.tabs {
+            let eid = tab.view.entity_id();
+            let chat_id = self
+                .remote_chat_ids
+                .entry(eid)
+                .or_insert_with(|| {
+                    let id = *next_id;
+                    *next_id += 1;
+                    format!("tab-{id}")
+                })
+                .clone();
+            out.push((chat_id, tab.view.clone()));
+        }
+        self.remote_next_id = (*next_id).max(self.remote_next_id);
+    }
+
+    /// Opens a stored conversation for a paired remote device without
+    /// bringing it forward on this computer's screen or moving window
+    /// focus. Returns its `tab-{n}` remote chat id once the controller's
+    /// view map is refreshed.
+    pub fn open_session_for_remote(
+        &mut self,
+        session_id: gertie_core::SessionId,
+        stored_root: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.view.read(cx).session_id() == Some(session_id))
+        {
+            let view = tab.view.clone();
+            self.sync_remote_views(cx);
+            let id = self.remote_chat_ids.get(&view.entity_id()).cloned()?;
+            return Some(id);
+        }
+
+        // Build in the session's own folder when it lives elsewhere, so
+        // its tools run where the conversation works.
+        let session_root = stored_root
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|p| p.is_dir())
+            .map(std::path::Path::to_path_buf);
+        let target_root = session_root
+            .clone()
+            .unwrap_or_else(|| self.boot.workspace_root.clone());
+        let scopes = crate::bootstrap::ChatScopes::new();
+        let switched = self.boot.workspace_for_root(&target_root, &scopes).ok()?;
+        let view = self.view_from(scopes, &switched, None, false, window, cx);
+        view.update(cx, |view, cx| {
+            view.switch_session_state(session_id, window, cx);
+        });
+        // keep_view (not push_view) leaves `self.active` and window focus
+        // untouched on the desktop.
+        self.keep_view(view.clone(), window, cx);
+        self.sync_remote_views(cx);
+        self.remote_chat_ids.get(&view.entity_id()).cloned()
+    }
+
     /// A notification was clicked: Gertie comes forward on that chat.
     pub fn open_from_notice(
         &mut self,
@@ -443,51 +512,63 @@ impl WorkspaceView {
         .detach();
         let shell = cx.entity().downgrade();
         let ask: crate::chat::ShellAsk = std::sync::Arc::new(move |request, window, cx| {
-            // The asking view is leased by its own click: the shell
-            // only builds new views, it never touches the asker.
-            let Some(shell) = shell.upgrade() else { return };
-            shell.update(cx, |shell, cx| match request {
-                ShellRequest::NewChat => shell.add_tab(window, cx),
-                ShellRequest::NewWorktreeChat { repo } => {
-                    shell.add_worktree_tab(repo, None, window, cx)
-                }
-                ShellRequest::Start(start) => shell.start_chat(*start, window, cx),
-                ShellRequest::StartCard { repo, id, worktree } => {
-                    let cards = shell.boot.store.slate(&repo);
-                    if let Some(card) = cards.iter().find(|card| card.id == id) {
-                        shell.start_card(repo, card, worktree, None, window, cx);
-                    }
-                }
-                ShellRequest::NewChatIn { project } => {
-                    shell.add_tab(window, cx);
-                    let view = shell.tabs[shell.active].view.clone();
-                    view.update(cx, |view, cx| view.new_chat_in(project, window, cx));
-                }
-                ShellRequest::AnswerAsk {
-                    session,
-                    ask,
-                    answer,
-                } => {
-                    // The owning chat applies the answer to its own
-                    // card: the record is the one a click there makes.
-                    if let Some(owner) = shell.view_of(session, cx) {
-                        let applied =
-                            owner.update(cx, |owner, cx| owner.answer_from_column(ask, answer, cx));
-                        if !applied {
-                            shell.tell_active("That question was already answered.".into(), cx);
+            // The asking ChatView is leased by its own click, and any
+            // cross-view read here can land on that very view (AnswerAsk
+            // and ShowSession walk every tab). Defer past all leases so
+            // the shell never touches a leased ChatView.
+            let shell = shell.clone();
+            let window_handle = window.window_handle();
+            cx.defer(move |cx| {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let Some(shell) = shell.upgrade() else { return };
+                    shell.update(cx, |shell, cx| match request {
+                        ShellRequest::NewChat => shell.add_tab(window, cx),
+                        ShellRequest::NewWorktreeChat { repo } => {
+                            shell.add_worktree_tab(repo, None, window, cx)
                         }
-                    }
-                    cx.notify();
-                }
-                ShellRequest::ShowSession { session } => {
-                    if let Some(index) = shell
-                        .tabs
-                        .iter()
-                        .position(|tab| tab.view.read(cx).session_id() == Some(session))
-                    {
-                        shell.activate(index, cx);
-                    }
-                }
+                        ShellRequest::Start(start) => shell.start_chat(*start, window, cx),
+                        ShellRequest::StartCard { repo, id, worktree } => {
+                            let cards = shell.boot.store.slate(&repo);
+                            if let Some(card) = cards.iter().find(|card| card.id == id) {
+                                shell.start_card(repo, card, worktree, None, window, cx);
+                            }
+                        }
+                        ShellRequest::NewChatIn { project } => {
+                            shell.add_tab(window, cx);
+                            let view = shell.tabs[shell.active].view.clone();
+                            view.update(cx, |view, cx| view.new_chat_in(project, window, cx));
+                        }
+                        ShellRequest::AnswerAsk {
+                            session,
+                            ask,
+                            answer,
+                        } => {
+                            // The owning chat applies the answer to its own
+                            // card: the record is the one a click there makes.
+                            if let Some(owner) = shell.view_of(session, cx) {
+                                let applied = owner.update(cx, |owner, cx| {
+                                    owner.answer_from_column(ask, answer, cx)
+                                });
+                                if !applied {
+                                    shell.tell_active(
+                                        "That question was already answered.".into(),
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        }
+                        ShellRequest::ShowSession { session } => {
+                            if let Some(index) = shell
+                                .tabs
+                                .iter()
+                                .position(|tab| tab.view.read(cx).session_id() == Some(session))
+                            {
+                                shell.activate(index, cx);
+                            }
+                        }
+                    });
+                });
             });
         });
         view.update(cx, |view, _| view.set_shell_ask(ask));
@@ -1217,13 +1298,21 @@ impl WorkspaceView {
                 (Ok(a), Ok(b)) => a == b,
                 _ => false,
             };
+        // Never read the view that asked: it may be off-screen (not
+        // `self.active`) yet still leased by its own click.
+        let caller_view = origin.view_id;
+        let is_caller = |index: usize| {
+            caller_view.map_or(index == self.active, |id| {
+                self.tabs[index].view.entity_id() == id
+            })
+        };
         // Rule 0: already open. In the clicked view, a reload (it
         // also brings a settled session back); elsewhere, show it.
         if origin.session == Some(session_id) {
             return crate::chat::SessionRouting::Here;
         }
         if let Some(index) = (0..self.tabs.len())
-            .filter(|index| *index != self.active)
+            .filter(|index| !is_caller(*index))
             .find(|index| self.tabs[*index].view.read(cx).session_id() == Some(session_id))
         {
             self.activate(index, cx);
@@ -1240,7 +1329,7 @@ impl WorkspaceView {
         // Rule 2: an off-screen view at the session's root with nothing
         // to say (idle, nothing unseen) takes it.
         let holder = (0..self.tabs.len())
-            .filter(|index| *index != self.active)
+            .filter(|index| *index != self.active && !is_caller(*index))
             .find(|index| {
                 let tab = &self.tabs[*index];
                 let view = tab.view.read(cx);

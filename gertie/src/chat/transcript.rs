@@ -1142,7 +1142,7 @@ pub(crate) const NOSTR_WARNING: &str =
     "This posts publicly in your name. Nostr can't take a post back.";
 
 /// A post's card in words: what it is, and its exact text.
-fn nostr_post_words(call: &ToolCall) -> Option<(String, Option<String>)> {
+pub(super) fn nostr_post_words(call: &ToolCall) -> Option<(String, Option<String>)> {
     if call.name != "nostr_post" {
         return None;
     }

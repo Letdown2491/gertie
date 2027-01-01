@@ -54,6 +54,10 @@ pub fn run_with(config_path: Option<std::path::PathBuf>) {
             .detach();
         {
             let controller = crate::remote::ensure_global_controller(cx, boot.store.clone());
+            controller.update(cx, |c, _| {
+                c.set_tools(boot.tools.clone());
+                c.set_skill_changes(boot.skill_changes.clone());
+            });
             let cfg = boot.live_config();
             let config_path = boot.config_path.clone();
             let initial_views: Vec<(String, gpui_kit::Entity<crate::chat::ChatView>)> = Vec::new();

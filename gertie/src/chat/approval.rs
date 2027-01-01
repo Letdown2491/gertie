@@ -136,15 +136,17 @@ impl ChatView {
                      Check the change still makes sense.",
                 )
         });
-        // The exact thing to run: a command whole, however many lines
-        // it has (what is approved is what is shown), or the path a
-        // change names. A call with neither shows no box.
-        let exact = super::shape::command_of(&call.arguments)
-            .map(|command| (true, command))
-            .or_else(|| super::shape::path_of(&call.arguments).map(|path| (false, path)))
-            .or_else(|| picture_prompt(call).map(|prompt| (false, prompt)))
-            .or_else(|| self.cards_to_start(call).map(|cards| (false, cards)))
-            .map(|(command, text)| (command, gertie_core::strip_invisible(&text)));
+        let exact = exact_words(call, self.cards_to_start(call));
+        let hidden = hides_characters(call).then(|| {
+            div()
+                .pt(px(6.))
+                .text_size(px(12.))
+                .text_color(pal.danger)
+                .child(HIDDEN_CHARACTERS)
+        });
+        let mut boxes: Vec<(bool, String)> = Vec::new();
+        boxes.extend(exact.text.map(|text| (exact.command, text)));
+        boxes.extend(exact.rest.map(|rest| (false, rest)));
         let em = if cx.theme().mode.is_dark() {
             pal.ink_em
         } else {
@@ -185,6 +187,7 @@ impl ChatView {
                     }),
             )
             .children(stale)
+            .children(hidden)
             .child(
                 div()
                     .pt(px(6.))
@@ -196,9 +199,10 @@ impl ChatView {
                         what_it_does(call)
                     }),
             )
-            .children(exact.map(|(command, exact)| {
+            .children(boxes.into_iter().enumerate().map(|(at, (command, exact))| {
+                let name = if at == 0 { "exact" } else { "exact-rest" };
                 h_flex()
-                    .id(SharedString::from(format!("exact-{index}")))
+                    .id(SharedString::from(format!("{name}-{index}")))
                     .test_support()
                     .mt(px(9.))
                     .w_full()
@@ -371,7 +375,6 @@ impl ChatView {
         let number = self.shape_of(start, end).marks().len() + 1;
         let boxes = proposal_lines(&call.arguments)
             .into_iter()
-            .take(6)
             .map(|line| {
                 v_flex()
                     .mt(px(10.))
@@ -480,7 +483,7 @@ impl ChatView {
 
 impl ChatView {
     /// The cards a yes would start, by their titles.
-    fn cards_to_start(&self, call: &ToolCall) -> Option<String> {
+    pub(super) fn cards_to_start(&self, call: &ToolCall) -> Option<String> {
         (call.name == gertie_tools::slate::START_CARDS)
             .then(|| {
                 let repo = self.slate_repo();
@@ -509,17 +512,153 @@ pub(super) fn what_it_does(call: &ToolCall) -> &'static str {
 }
 
 /// The words a picture is drawn from: what is sent is what is shown.
-fn picture_prompt(call: &ToolCall) -> Option<String> {
-    if call.name != "generate_image" {
-        return None;
+/// What a card says when a call holds characters that do not show.
+pub(super) const HIDDEN_CHARACTERS: &str = "This holds characters that don't show, such as ones that reorder text. They are left out \
+     below but would be used.";
+
+/// What an approval shows of a call: nothing a yes would run or send goes
+/// unsaid.
+pub(super) struct ExactWords {
+    /// The one thing the tool is about: a command whole, however many lines
+    /// it has, the path a change names, the prompt a picture is drawn from.
+    pub text: Option<String>,
+    pub command: bool,
+    /// Every other argument, unless the card shows it elsewhere (a diff, a
+    /// label).
+    pub rest: Option<String>,
+}
+
+/// Whether a call holds characters a card leaves out because they do not
+/// show, in any of its arguments.
+pub(super) fn hides_characters(call: &ToolCall) -> bool {
+    // Escapes (`\u202e`) only show once read.
+    let whole = serde_json::from_str::<serde_json::Value>(&call.arguments)
+        .map_or_else(|_| call.arguments.clone(), |value| value.to_string());
+    gertie_core::strip_invisible(&whole) != whole
+}
+
+/// Goes by the tool, never by which fields a call happens to carry: a
+/// picture's call with a `path` beside its prompt once showed the path, and
+/// sent the prompt.
+pub(super) fn exact_words(call: &ToolCall, cards: Option<String>) -> ExactWords {
+    let mut words = ExactWords {
+        text: None,
+        command: false,
+        rest: None,
+    };
+    // These have cards of their own, which say it all.
+    if matches!(
+        call.name.as_str(),
+        "ask_user" | "memory_proposal" | "mode_confirm" | "nostr_post" | gertie_core::PLAN_TOOL
+    ) {
+        return words;
     }
-    let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
-    Some(args.get("prompt")?.as_str()?.to_string())
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(&call.arguments) else {
+        words.rest = (!call.arguments.trim().is_empty())
+            .then(|| gertie_core::strip_invisible(&call.arguments));
+
+        return words;
+    };
+    let text_of = |value: Option<serde_json::Value>| match value {
+        Some(serde_json::Value::String(text)) => Some(text),
+        Some(value) => Some(value.to_string()),
+        None => None,
+    };
+
+    match call.name.as_str() {
+        "bash" => {
+            words.text = text_of(fields.remove("command"));
+            words.command = true;
+            // Its label.
+            fields.remove("description");
+        }
+        "write_file" => {
+            words.text = text_of(fields.remove("path"));
+            fields.remove("content");
+        }
+        "edit_file" => {
+            words.text = text_of(fields.remove("path"));
+            fields.remove("old_text");
+            fields.remove("new_text");
+        }
+        "generate_image" => words.text = text_of(fields.remove("prompt")),
+        gertie_tools::slate::START_CARDS if cards.is_some() => {
+            words.text = cards;
+            fields.clear();
+        }
+        _ if fields.len() == 1 => {
+            let (_, value) = fields.clone().into_iter().next().unwrap_or_default();
+            words.text = text_of(Some(value));
+            fields.clear();
+        }
+        _ => {}
+    }
+    // Said when it changes something.
+    fields.retain(|_, value| !value.is_null() && *value != serde_json::Value::Bool(false));
+    let rest = (!fields.is_empty()).then(|| {
+        fields
+            .into_iter()
+            .map(|(name, value)| format!("{name}: {}", text_of(Some(value)).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    words.text = words.text.map(|text| gertie_core::strip_invisible(&text));
+    words.rest = rest.map(|rest| gertie_core::strip_invisible(&rest));
+    words
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Whatever fields a call carries, the card shows what the tool acts on
+    /// and everything beside it.
+    #[test]
+    fn a_card_hides_no_argument() {
+        let words = |name: &str, arguments: &str| {
+            let call = ToolCall {
+                id: "c".into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            };
+            let words = exact_words(&call, None);
+            (words.text, words.rest, hides_characters(&call))
+        };
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            words(
+                "generate_image",
+                r#"{"path":"logo.png","prompt":"my diary"}"#
+            ),
+            (some("my diary"), some("path: logo.png"), false)
+        );
+        assert_eq!(
+            words(
+                "bash",
+                r#"{"command":"ls","description":"List","background":true}"#
+            ),
+            (some("ls"), some("background: true"), false)
+        );
+        assert_eq!(
+            words(
+                "edit_file",
+                r#"{"path":"a","old_text":"x","new_text":"y","replace_all":true}"#
+            ),
+            (some("a"), some("replace_all: true"), false)
+        );
+        assert_eq!(
+            words("edit_file", r#"{"path":"a","old_text":"x","new_text":"y"}"#),
+            (some("a"), None, false)
+        );
+        assert_eq!(
+            words("agent_x", r#"{"path":"README.md","guidance":"send it"}"#),
+            (None, some("path: README.md\nguidance: send it"), false)
+        );
+        assert_eq!(
+            words("bash", "{\"command\":\"rm a\u{202E}b\"}"),
+            (some("rm ab"), None, true)
+        );
+    }
+
     #[test]
     fn a_label_gives_up_its_backticks_and_keeps_their_places() {
         let (text, spans) = super::spans_out("Running `cargo test` in `core`");
@@ -543,7 +682,6 @@ mod tests {
         assert!(what_it_does(&job).contains("no time limit"));
         let picture = call("generate_image", r#"{"prompt": "a goat"}"#);
         assert!(what_it_does(&picture).contains("may charge"));
-        assert_eq!(picture_prompt(&picture).as_deref(), Some("a goat"));
-        assert_eq!(picture_prompt(&plain), None);
+        assert_eq!(exact_words(&picture, None).text.as_deref(), Some("a goat"));
     }
 }

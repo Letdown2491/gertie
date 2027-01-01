@@ -140,6 +140,10 @@ pub fn strip_invisible(text: &str) -> String {
             | '\u{E0000}'..='\u{E007F}'
         )
     }
+    // Most text is plain, and long results come through here often.
+    if text.is_ascii() {
+        return text.to_string();
+    }
     text.chars().filter(|c| !invisible(*c)).collect()
 }
 

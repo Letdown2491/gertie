@@ -178,7 +178,7 @@ impl MarkState {
 
 /// "4 steps", "2 files": what a turn did, the parts that are zero left
 /// out.
-fn step_words(steps: usize, changed: usize) -> Vec<String> {
+pub(super) fn step_words(steps: usize, changed: usize) -> Vec<String> {
     let count = |count: usize, one: &str, many: &str| {
         (count > 0).then(|| format!("{count} {}", if count == 1 { one } else { many }))
     };
@@ -573,6 +573,10 @@ impl ChatView {
             return *kind;
         }
         let kind = shape::kind_of(&call.name, &call.arguments, self.verify.as_deref());
+        // A call still being written has no id to be remembered by.
+        if call.id.is_empty() {
+            return kind;
+        }
         self.call_kinds.borrow_mut().insert(call.id.clone(), kind);
         kind
     }
@@ -1121,7 +1125,7 @@ impl ChatView {
     /// result and checks each path on disk, and the log asks for every
     /// turn on every frame, so the fold reruns only when the span's end
     /// or its count of finished calls moves.
-    fn touch_counts(&self, start: usize, end: usize) -> (usize, usize) {
+    pub(super) fn touch_counts(&self, start: usize, end: usize) -> (usize, usize) {
         let done = self.turns[start..end]
             .iter()
             .filter(|turn| {

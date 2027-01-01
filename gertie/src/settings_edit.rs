@@ -370,6 +370,7 @@ pub struct SettingsPanelView {
     remote_pair_code: Option<String>,
     remote_status: Option<(String, bool)>,
     remote_noscat_result: Option<(String, bool)>,
+    remote_noscat_busy: bool,
     remote_watching: bool,
     nostr_bunker_input: Option<Entity<InputState>>,
     nostr_error: Option<String>,
@@ -509,6 +510,7 @@ impl SettingsPanelView {
             remote_pair_code: None,
             remote_status: None,
             remote_noscat_result: None,
+            remote_noscat_busy: false,
             remote_watching: false,
             nostr_bunker_input: None,
             nostr_error: None,
@@ -791,6 +793,7 @@ impl SettingsPanelView {
         self.remote_device_draft = config.remote.device_name.clone().unwrap_or_default();
         self.remote_device_input = None;
         self.remote_pair_code = None;
+        self.remote_noscat_busy = false;
         self.design = config.design.clone().unwrap_or_default();
         self.mockups = config.mockups.clone().unwrap_or_default();
         self.design_edits = Default::default();

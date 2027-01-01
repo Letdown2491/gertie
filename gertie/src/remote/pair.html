@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
 <title>Pair with Gertie</title>
 <style>
 :root {
@@ -50,7 +51,9 @@ label { display: block; font-size: 14px; color: var(--muted); margin-bottom: 6px
 input {
   width: 100%;
   font-family: var(--mono);
-  font-size: 16px;
+  font-size: 26px;
+  letter-spacing: 6px;
+  text-align: center;
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -81,12 +84,12 @@ small { display: block; margin-top: 14px; color: var(--muted); font-size: 13px; 
   <p>This device is asking to read and answer the chats open in this Gertie window.</p>
   <div class="card">
     <form id="pair-form" autocomplete="off">
-      <label for="code">One-time pairing code (from Settings &rarr; Remote access)</label>
-      <input id="code" name="code" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Paste the code" required>
+      <label for="code">6-digit code (from Gertie &rarr; Settings &rarr; Remote access)</label>
+      <input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9 ]*" maxlength="6" autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="000000" required>
       <button id="pair-btn" type="submit">Pair this device</button>
     </form>
     <div id="status" role="status" aria-live="polite"></div>
-    <small>Codes expire after 5 minutes and work once. A paired device stays paired until you press Forget in Settings.</small>
+    <small>Codes expire after 5 minutes and work once. If you opened this through Noscat and saw a refusal page, open it from the Open button in the Noscat app or paste this address into your browser's address bar. A paired device stays paired until you press Forget in Gertie.</small>
   </div>
 </main>
 <script>
@@ -102,7 +105,8 @@ small { display: block; margin-top: 14px; color: var(--muted); font-size: 13px; 
   }
 
   function redeem(raw) {
-    var code = (raw || '').trim();
+    var digits = String(raw || '').replace(/\D/g, '');
+    var code = digits.length === 6 ? digits : String(raw || '').trim();
     if (!code || busy) return;
     busy = true;
     btn.disabled = true;
@@ -135,11 +139,17 @@ small { display: block; margin-top: 14px; color: var(--muted); font-size: 13px; 
     redeem(input.value);
   });
 
+  input.addEventListener('input', function () {
+    var digits = input.value.replace(/\D/g, '').slice(0, 6);
+    if (input.value !== digits) input.value = digits;
+    if (digits.length === 6 && !busy) redeem(digits);
+  });
+
   // Take the secret out of the address bar and browser history immediately.
   var params = new URLSearchParams(location.search);
   var fromLink = params.get('code');
   if (location.search || location.hash) {
-    history.replaceState(null, '', '/');
+    history.replaceState(null, '', location.pathname);
   }
   if (fromLink) {
     input.value = fromLink;

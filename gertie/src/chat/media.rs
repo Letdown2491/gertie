@@ -337,6 +337,61 @@ pub(crate) struct Shown {
     pub earlier: Option<(PathBuf, usize)>,
 }
 
+/// The turns of the reply `index` belongs to: from your message to the
+/// next one. Your own message is a reply's first turn.
+fn reply_span(turns: &[Turn], index: usize) -> std::ops::Range<usize> {
+    let is_user = |turn: &Turn| {
+        matches!(
+            turn,
+            Turn::Message {
+                role: Role::User,
+                ..
+            }
+        )
+    };
+    let start = (0..=index.min(turns.len().saturating_sub(1)))
+        .rev()
+        .find(|at| is_user(&turns[*at]))
+        .unwrap_or(0);
+    let end = (index + 1..turns.len())
+        .find(|at| is_user(&turns[*at]))
+        .unwrap_or(turns.len());
+    start..end
+}
+
+/// [`ChatView::shown_media`] over any rows, open or stored: `of` says what
+/// a turn's pictures are, `subject` what each one shows.
+pub(crate) fn shown_in(
+    turns: &[Turn],
+    index: usize,
+    of: &dyn Fn(usize) -> Vec<PathBuf>,
+    subject: &dyn Fn(&Path) -> PathBuf,
+) -> Vec<Shown> {
+    let media = of(index);
+    if media.is_empty() {
+        return Vec::new();
+    }
+    let span = reply_span(turns, index);
+    let later: std::collections::HashSet<PathBuf> = (index + 1..span.end)
+        .flat_map(of)
+        .map(|image| subject(&image))
+        .collect();
+    let earlier: Vec<PathBuf> = (span.start..index).flat_map(of).collect();
+    media
+        .into_iter()
+        .filter(|image| !later.contains(&subject(image)))
+        .map(|path| {
+            let shows = subject(&path);
+            let older: Vec<&PathBuf> = earlier
+                .iter()
+                .filter(|image| **image != path && subject(image) == shows)
+                .collect();
+            let earlier = older.first().map(|first| ((*first).clone(), older.len()));
+            Shown { path, earlier }
+        })
+        .collect()
+}
+
 /// Fits `(width, height)` inside `(max_width, max_height)`, never
 /// enlarging: a small icon stays small.
 fn fitted(size: (u32, u32), max_width: f32, max_height: f32) -> (f32, f32) {
@@ -387,58 +442,14 @@ impl ChatView {
             .unwrap_or_else(|| image.to_path_buf())
     }
 
-    /// The turns of the reply `index` belongs to: from your message to
-    /// the next one. Your own message is a reply's first turn.
-    fn reply_span(&self, index: usize) -> std::ops::Range<usize> {
-        let is_user = |turn: &Turn| {
-            matches!(
-                turn,
-                Turn::Message {
-                    role: Role::User,
-                    ..
-                }
-            )
-        };
-        let start = (0..=index.min(self.turns.len().saturating_sub(1)))
-            .rev()
-            .find(|at| is_user(&self.turns[*at]))
-            .unwrap_or(0);
-        let end = (index + 1..self.turns.len())
-            .find(|at| is_user(&self.turns[*at]))
-            .unwrap_or(self.turns.len());
-        start..end
-    }
-
     /// The pictures turn `index` draws: each subject once per reply, at
     /// its newest picture, which names the older ones. While the model
     /// iterates on a drawing, the drawing updates in place instead of
     /// stacking up.
     pub(crate) fn shown_media(&self, index: usize) -> Vec<Shown> {
-        let media = self.turn_media(index);
-        if media.is_empty() {
-            return Vec::new();
-        }
-        let span = self.reply_span(index);
-        let later: std::collections::HashSet<PathBuf> = (index + 1..span.end)
-            .flat_map(|at| self.turn_media(at))
-            .map(|image| self.subject_of(&image))
-            .collect();
-        let earlier: Vec<PathBuf> = (span.start..index)
-            .flat_map(|at| self.turn_media(at))
-            .collect();
-        media
-            .into_iter()
-            .filter(|image| !later.contains(&self.subject_of(image)))
-            .map(|path| {
-                let subject = self.subject_of(&path);
-                let older: Vec<&PathBuf> = earlier
-                    .iter()
-                    .filter(|image| **image != path && self.subject_of(image) == subject)
-                    .collect();
-                let earlier = older.first().map(|first| ((*first).clone(), older.len()));
-                Shown { path, earlier }
-            })
-            .collect()
+        shown_in(&self.turns, index, &|at| self.turn_media(at), &|image| {
+            self.subject_of(image)
+        })
     }
 
     /// Every picture in the loaded conversation, oldest first, each
@@ -625,7 +636,7 @@ impl ChatView {
     }
 
     /// A picture's pixel size, read once from its header.
-    fn media_size(&self, path: &Path) -> Option<(u32, u32)> {
+    pub(super) fn media_size(&self, path: &Path) -> Option<(u32, u32)> {
         *self
             .media_sizes
             .borrow_mut()

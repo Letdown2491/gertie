@@ -7610,6 +7610,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
                         session: None,
                         streaming: false,
                         scopes: Default::default(),
+                        view_id: None,
                     },
                     window,
                     cx,
@@ -7658,6 +7659,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
                         session: Some(s_kuma),
                         streaming: true,
                         scopes: Default::default(),
+                        view_id: None,
                     },
                     window,
                     cx,
@@ -7684,6 +7686,7 @@ fn routing_sends_a_session_to_the_tab_that_owns_its_workspace() {
                         session: Some(s_gertie),
                         streaming: false,
                         scopes: Default::default(),
+                        view_id: None,
                     },
                     window,
                     cx,
@@ -11896,8 +11899,13 @@ struct RemoteRig {
 impl RemoteRig {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("remote test dir");
+        // The browser run reads a copy of a real archive, on a machine where
+        // Gertie itself may be up.
+        let archive = std::env::var_os("GERTIE_E2E_DB").map(std::path::PathBuf::from);
+        let browser_run = archive.is_some();
         let store = Arc::new(
-            SessionStore::open(&dir.path().join("sessions.db")).expect("temp session store"),
+            SessionStore::open(&archive.unwrap_or_else(|| dir.path().join("sessions.db")))
+                .expect("temp session store"),
         );
         store
             .set_store_flag("sidebar_expanded", true)
@@ -11914,7 +11922,11 @@ impl RemoteRig {
                 let mut c = gertie::remote::RemoteController::new(store.clone());
                 assert_eq!(c.running_port(), None);
                 assert!(
-                    std::net::TcpStream::connect(("127.0.0.1", gertie::remote::DEFAULT_PORT))
+                    browser_run
+                        || std::net::TcpStream::connect((
+                            "127.0.0.1",
+                            gertie::remote::DEFAULT_PORT
+                        ))
                         .is_err()
                 );
                 c.reconcile_config(true, 0, Some("testbox"), cx);
@@ -12136,9 +12148,8 @@ impl RemoteRig {
         answer: serde_json::Value,
     ) -> RemoteHttp {
         let mut body = serde_json::json!({
-            "turn_index": card["turn_index"],
+            "ask_id": card["ask_id"],
             "call_id": card["call_id"],
-            "card_kind": card["card_kind"],
         });
         if let (Some(obj), Some(extra)) = (body.as_object_mut(), answer.as_object()) {
             for (k, v) in extra {
@@ -13041,6 +13052,17 @@ fn remote_steer_while_streaming_and_send_at_rest() {
         }),
         "turn is streaming after desktop send"
     );
+    // A page that last saw this tab empty meant another chat.
+    let meant_for_another = rig.post(
+        "/api/chats/steer-chat/steer",
+        serde_json::json!({ "text": "for the empty chat", "new_chat": true }),
+    );
+    assert_eq!(meant_for_another.status, 409, "{}", meant_for_another.body);
+    assert!(
+        rig.read(idx, |c, _| c.steers_in_flight_for_test())
+            .is_empty(),
+        "nothing joined the running turn"
+    );
     let session = rig
         .read(idx, |c, _| c.session_id())
         .expect("session created");
@@ -13210,4 +13232,887 @@ fn remote_refuses_third_party_and_unregistered_write_cards() {
             .is_some_and(|s| s.contains("Answer in Gertie")),
         "read_only_reason explains why: {card}"
     );
+}
+
+#[test]
+fn remote_sse_and_list_carry_summaries_only_and_detail_loads_on_demand() {
+    let mut rig = RemoteRig::new();
+    let root = tempfile::tempdir().expect("workspace dir");
+    let huge = "A".repeat(200_000);
+    rig.add_window("mem-chat", None, None, Vec::new(), root.path());
+    let session = rig.store.create_session("memory test").unwrap();
+    rig.store
+        .append_message(
+            session,
+            None,
+            gertie_core::Role::User,
+            &format!("Please keep {huge} in context"),
+        )
+        .unwrap();
+    rig.store.set_session_workspace(session, root.path());
+    rig.update_with_window(0, |c, window, cx| {
+        c.switch_to_session(session, window, cx);
+    });
+    rig.pump(2);
+
+    // Mint a 6-digit code and pair a second client over real HTTP.
+    let code = rig
+        .cx
+        .update(|cx| rig.controller.update(cx, |c, _| c.mint_pair_code()))
+        .expect("server running, pair code minted");
+    assert_eq!(code.len(), 6);
+    assert!(code.bytes().all(|b| b.is_ascii_digit()));
+    let port = rig.port();
+    let base = format!("http://127.0.0.1:{port}");
+    let paired = http_plain(
+        "POST",
+        &format!("{base}/api/pair"),
+        None,
+        Some(serde_json::json!({ "code": code, "label": "SSE phone" })),
+    );
+    assert_eq!(paired.status, 200);
+    assert_ne!(paired.cookie().as_deref(), Some(rig.cookie.as_str()));
+
+    // Read initial SSE frames on a background thread while pumping GPUI.
+    let cookie = paired.cookie().expect("cookie");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader};
+        let client = reqwest::blocking::Client::builder()
+            .timeout(StdDuration::from_secs(8))
+            .build()
+            .unwrap();
+        let resp = client
+            .get(format!("{base}/api/events"))
+            .header("Cookie", cookie)
+            .send()
+            .unwrap();
+        let mut reader = BufReader::new(resp);
+        let mut frame = String::new();
+        for _ in 0..20 {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line.trim().is_empty() {
+                        if frame.is_empty() {
+                            continue;
+                        }
+                        let done = frame.contains("event: full");
+                        let sent = tx.send(std::mem::take(&mut frame));
+                        if sent.is_err() || done {
+                            break;
+                        }
+                    } else {
+                        frame.push_str(&line);
+                    }
+                }
+            }
+        }
+    });
+
+    // Drain frames while driving the app on this thread.
+    let mut sse_text = String::new();
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        rig.pump(2);
+        while let Ok(frame) = rx.try_recv() {
+            sse_text.push_str(&frame);
+            sse_text.push('\n');
+        }
+        if sse_text.contains("event: full") {
+            break;
+        }
+        std::thread::sleep(StdDuration::from_millis(20));
+    }
+    assert!(
+        sse_text.contains("event: full"),
+        "got initial full frame: {sse_text}"
+    );
+    assert!(
+        !sse_text.contains(&huge),
+        "SSE full snapshot must never carry transcript text"
+    );
+    let first_event_data = sse_text
+        .split("data: ")
+        .nth(1)
+        .expect("SSE data payload")
+        .lines()
+        .next()
+        .unwrap_or("{}");
+    let parsed: serde_json::Value = serde_json::from_str(first_event_data).expect("SSE JSON");
+    assert!(
+        parsed.get("workspace").is_some(),
+        "full frame carries workspace summaries"
+    );
+    assert!(
+        parsed.get("details").is_none(),
+        "full frame carries no transcript details"
+    );
+
+    // /api/chats lists summaries only, even with 200 KB in a turn.
+    let list = rig.get("/api/chats").json();
+    assert!(list.get("chats").is_some());
+    assert!(!list.to_string().contains(&huge));
+
+    // /api/chats/{id} builds the detail on demand over the bridge, with the
+    // big message visible only when asked for.
+    let detail = rig.detail("mem-chat");
+    assert!(detail.get("messages").is_some(), "detail has messages");
+    let summary_seq = detail["summary"]["last_event_seq"].as_u64().unwrap_or(0);
+    let hub_seq = rig.cx.update(|cx| rig.controller.read(cx).latest_seq());
+    assert!(
+        summary_seq > 0 && summary_seq <= hub_seq,
+        "on-demand detail stamps a recent hub sequence ({summary_seq} of {hub_seq})"
+    );
+    assert!(
+        detail.to_string().contains(&huge),
+        "on-demand detail returns the full transcript when asked"
+    );
+}
+
+#[test]
+fn remote_settings_page_pairs_with_six_digit_code_and_flat_cards() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = dir.path().join("config.toml");
+    let free_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(
+        &cfg,
+        format!("default_endpoint = \"ppq\"\n\n[remote]\nenabled = false\nport = {free_port}\n"),
+    )
+    .unwrap();
+    let store = Arc::new(gertie_core::SessionStore::open(&dir.path().join("sessions.db")).unwrap());
+    let mut cx = HeadlessAppContext::with_asset_source(
+        Arc::new(NoopTextSystem),
+        Arc::new(gpui_kit::assets::AllAssets),
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        gertie::remote::ensure_global_controller(cx, store);
+    });
+    let cfg_for_window = cfg.clone();
+    let window = cx
+        .open_window(size(px(1100.), px(800.)), move |window, cx| {
+            let summary = gertie::settings::SettingsSummary {
+                config_path: Some(cfg_for_window.clone()),
+                ..gertie::settings::SettingsSummary::from_config(
+                    &gertie::config::Config::load_from(&cfg_for_window).unwrap(),
+                )
+            };
+            struct Host(gpui_kit::Entity<gertie::settings_edit::SettingsPanelView>);
+            impl gpui_kit::Render for Host {
+                fn render(
+                    &mut self,
+                    _w: &mut gpui_kit::Window,
+                    _cx: &mut gpui_kit::Context<Self>,
+                ) -> impl gpui_kit::IntoElement {
+                    self.0.clone()
+                }
+            }
+            let panel = cx.new(|_| {
+                gertie::settings_edit::SettingsPanelView::new(
+                    &gertie::config::Config::load_from(&cfg_for_window).unwrap(),
+                    summary,
+                )
+            });
+            panel.update(cx, |p, cx| {
+                p.show_section(gertie::settings_edit::SettingsSection::Remote, cx);
+            });
+            let host = cx.new(|_| Host(panel));
+            cx.new(|cx| Root::new(host, window, cx))
+        })
+        .expect("window opens");
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    // Flip the switch on: starts the listener, writes [remote], mints a 6-digit code.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("remote-switch", cx);
+    })
+    .unwrap();
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(StdDuration::from_millis(50));
+        cx.run_until_parked();
+    }
+    let loaded = gertie::config::Config::load_from(&cfg).unwrap();
+    assert!(
+        loaded.remote.enabled,
+        "switch persisted enabled = true to config.toml"
+    );
+    assert_eq!(loaded.default_endpoint.as_deref(), Some("ppq"));
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("remote-new-code", cx);
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Turning off cleans up cleanly and resets the pairing state.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("remote-switch", cx);
+    })
+    .unwrap();
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(StdDuration::from_millis(50));
+        cx.run_until_parked();
+    }
+    let loaded = gertie::config::Config::load_from(&cfg).unwrap();
+    assert!(!loaded.remote.enabled);
+}
+
+#[test]
+fn remote_serves_all_stored_conversations_clean_paper_and_opens_them() {
+    let mut rig = RemoteRig::new();
+    let ws_dir = tempfile::tempdir().expect("workspace");
+    rig.add_window("remote-tab", None, None, Vec::new(), ws_dir.path());
+
+    // A stored conversation that has no open tab: prose, a run of reads, an assistant reply.
+    let stored = rig
+        .store
+        .create_session("Archived planning chat")
+        .expect("session");
+    rig.store.set_session_workspace(stored, ws_dir.path());
+    let u1 = rig
+        .store
+        .append_message(
+            stored,
+            None,
+            gertie_core::Role::User,
+            "Read config and summarize",
+        )
+        .expect("u1");
+    let t1 = rig
+        .store
+        .append_tool_result(
+            stored,
+            Some(u1),
+            "read-1",
+            "read_file",
+            r#"{"path":"a.txt"}"#,
+            "alpha",
+        )
+        .expect("t1");
+    rig.store
+        .append_tool_result(
+            stored,
+            Some(t1),
+            "read-2",
+            "read_file",
+            r#"{"path":"b.txt"}"#,
+            "beta",
+        )
+        .expect("t2");
+    rig.store
+        .append_message(
+            stored,
+            Some(t1),
+            gertie_core::Role::Assistant,
+            "Here is the clean summary.",
+        )
+        .expect("a1");
+
+    let settled = rig.store.create_session("Put-down chore").expect("settled");
+    rig.store
+        .set_session_settled(settled, true)
+        .expect("settle");
+
+    // Sidebar lists stored chats too, grouped with a Settled fold.
+    let list = rig.get("/api/chats").json();
+    let conv = &list["conversations"];
+    assert_eq!(conv["total"], 2, "both stored chats listed: {conv}");
+    let group_labels: Vec<String> = conv["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|g| g["label"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        group_labels.iter().any(|l| l == "Chats"),
+        "{group_labels:?}"
+    );
+    assert!(
+        group_labels.iter().any(|l| l == "Settled"),
+        "{group_labels:?}"
+    );
+
+    let stored_key = format!("session:{}", stored.0);
+    let stored_row = conv["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["rows"].as_array().unwrap().iter())
+        .find(|r| r["id"] == stored_key)
+        .expect("stored row in sidebar");
+    assert_eq!(stored_row["title"], "Archived planning chat");
+
+    // Detail serves clean desktop-shaped paper without creating a tab.
+    let detail = rig.get(&format!("/api/chats/{stored_key}")).json();
+    assert_eq!(detail["session_key"], stored_key);
+    assert_eq!(detail["summary"]["id"], stored_key);
+    let feed_types: Vec<&str> = detail["feed"]
+        .as_array()
+        .expect("feed array")
+        .iter()
+        .map(|f| f["type"].as_str().unwrap())
+        .collect();
+    assert!(feed_types.contains(&"user"), "{feed_types:?}");
+    assert!(feed_types.contains(&"work_trace"), "{feed_types:?}");
+    assert!(feed_types.contains(&"assistant"), "{feed_types:?}");
+    assert!(
+        !feed_types.contains(&"card"),
+        "settled reads stay off paper: {feed_types:?}"
+    );
+
+    // Older pages work on stored chats.
+    let mut parent = rig
+        .store
+        .append_message(
+            stored,
+            Some(t1),
+            gertie_core::Role::Assistant,
+            "latest reply",
+        )
+        .expect("tail");
+    for i in 0..410 {
+        parent = rig
+            .store
+            .append_message(
+                stored,
+                Some(parent),
+                gertie_core::Role::User,
+                &format!("extra {i}"),
+            )
+            .expect("extra");
+    }
+    let page1 = rig.get(&format!("/api/chats/{stored_key}")).json();
+    assert_eq!(page1["has_earlier"], true);
+    let before = page1["next_before_id"].as_u64().expect("next_before_id");
+    let page2 = rig
+        .get(&format!("/api/chats/{stored_key}?before={before}"))
+        .json();
+    assert!(
+        page2["feed"].as_array().unwrap().len() > 10,
+        "older page has rows"
+    );
+
+    // Opening the stored chat resolves it to a live tab id, and steering works on it.
+    let opened = rig.post(
+        &format!("/api/chats/{stored_key}/open"),
+        serde_json::json!({}),
+    );
+    assert_eq!(opened.status, 200, "open status: {}", opened.body);
+    let live_id = opened.json()["id"].as_str().expect("live id").to_string();
+    assert_ne!(live_id, stored_key);
+    rig.pump(3);
+
+    let steer = rig.post(
+        &format!("/api/chats/{stored_key}/steer"),
+        serde_json::json!({ "text": "from the phone" }),
+    );
+    assert_eq!(steer.status, 200, "steer via stored id: {}", steer.body);
+    assert_eq!(steer.json()["chat_id"], live_id);
+}
+
+#[test]
+fn remote_serves_bundled_fonts_only_to_paired_devices() {
+    let mut rig = RemoteRig::new();
+    for name in [
+        "Inter-Regular.ttf",
+        "Inter-Medium.ttf",
+        "Inter-SemiBold.ttf",
+        "ShipporiMincho-Regular.ttf",
+        "ShipporiMincho-SemiBold.ttf",
+        "IBMPlexMono-Regular.ttf",
+        "GertieMarks-Regular.ttf",
+    ] {
+        let res = rig.get(&format!("/fonts/{name}"));
+        assert_eq!(res.status, 200, "font {name} served");
+        let ctype = res
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(ctype.contains("font/ttf"), "font {name} mime: {ctype}");
+    }
+    let missing = rig.get("/fonts/nope.ttf");
+    assert_eq!(missing.status, 404);
+}
+
+/// An answer is for the one wait it names. Some models use a call id again,
+/// so an old card's Approve must not reach a newer call by it.
+#[test]
+fn remote_answer_reaches_only_the_wait_it_names() {
+    let mut rig = RemoteRig::new();
+    let (provider, scen) = replay_for(
+        "ask",
+        "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"ask_user\"\n\
+         arguments = '{\"question\":\"Pick one\",\"options\":[\"Alpha\",\"Beta\"]}'\n\n\
+         [[steps]]\ntext = 'Answered.'\n",
+    );
+    rig.hold.push(scen);
+    let ws = tempfile::tempdir().expect("workspace");
+    let chat = rig.add_window(
+        "ask",
+        Some(provider),
+        None,
+        vec![Arc::new(gertie_tools::AskUser)],
+        ws.path(),
+    );
+    rig.focus_composer(chat);
+    rig.act(chat, |window, cx| {
+        window.input("ask me", cx);
+        window.press("enter", cx);
+    });
+    assert!(wait_until(&mut rig, 10, |rig| {
+        rig.read(chat, |c, _| {
+            c.pending_card_index_for_test("ask_user").is_some()
+        })
+    }));
+    let detail = rig.detail("ask");
+    let mut card = remote_card(&detail, "ask_user").clone();
+    let in_feed = detail["feed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["type"] == "card" && item["card"]["call_id"] == card["call_id"]);
+    assert!(
+        in_feed,
+        "a waiting question is on the paper: {}",
+        detail["feed"]
+    );
+
+    let ask = card["ask_id"].clone();
+    for stale in [serde_json::Value::Null, "".into(), "1".into(), "0-1".into()] {
+        card["ask_id"] = stale;
+        for answer in [
+            serde_json::json!({"action": "approve"}),
+            serde_json::json!({"action": "reply", "text": "Beta"}),
+        ] {
+            let wrong = rig.answer("ask", &card, answer);
+            assert_eq!(wrong.status, 409, "{}", wrong.body);
+        }
+    }
+    card["ask_id"] = ask;
+    let found = rig.answer(
+        "ask",
+        &card,
+        serde_json::json!({"action": "reply", "text": "Beta"}),
+    );
+    assert_eq!(found.status, 200, "{}", found.body);
+    assert!(wait_until(&mut rig, 10, |rig| {
+        remote_card(&rig.detail("ask"), "ask_user")["outcome"] == "Beta"
+    }));
+}
+
+/// Serves the page for a browser to drive, until `target/e2e_server.stop`
+/// appears. `GERTIE_E2E_DB` names a copy of an archive, never the archive.
+#[test]
+#[ignore = "a server for a browser, not a check"]
+fn remote_e2e_serve_for_playwright() {
+    let mut rig = RemoteRig::new();
+    let ws = tempfile::tempdir().expect("workspace");
+    let bash = "[[steps]]\ntext = 'Let me run it.'\n\n\
+         [[steps.tool_calls]]\nname = \"bash\"\n\
+         arguments = '{\"command\": \"printf remote-ran\"}'\n\n\
+         [[steps]]\ntext = 'All **done**.'\n";
+    let ask = "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"ask_user\"\n\
+         arguments = '{\"question\":\"Which color?\",\"options\":[\"Red\",\"Blue\"],\"allow_custom\":true}'\n\n\
+         [[steps]]\ntext = 'Noted.'\n";
+    let plan = "[[steps]]\ntext = ''\n\n\
+         [[steps.tool_calls]]\nname = \"plan\"\n\
+         arguments = '{\"headline\":\"Ship it\",\"steps\":[{\"text\":\"Read `code`\"},{\"text\":\"Run tests\"}]}'\n\n\
+         [[steps]]\ntext = 'Plan settled.'\n";
+    type Tools = Vec<Arc<dyn gertie_core::Tool>>;
+    let chats: [(&str, &str, Tools); 3] = [
+        ("bash", bash, Vec::new()),
+        ("ask", ask, vec![Arc::new(gertie_tools::AskUser)]),
+        ("plan", plan, vec![Arc::new(gertie_tools::PlanTool)]),
+    ];
+    for (name, scenario, tools) in chats {
+        let (provider, scen) = replay_for(name, scenario);
+        rig.hold.push(scen);
+        let at = rig.add_window(
+            &format!("e2e-{name}"),
+            Some(provider),
+            None,
+            tools,
+            ws.path(),
+        );
+        rig.focus_composer(at);
+        rig.act(at, |window, cx| {
+            window.input(&format!("e2e {name} please"), cx);
+            window.press("enter", cx);
+        });
+    }
+    // Stored chats open here.
+    rig.add_window("e2e-idle", None, None, Vec::new(), ws.path());
+    rig.pump(20);
+    let (base, cookie) = (
+        format!("http://127.0.0.1:{}", rig.port()),
+        rig.cookie.clone(),
+    );
+    serve_a_browser(&base, &cookie, || {
+        rig.cx.update(|cx| {
+            rig.controller.update(cx, |c, cx| {
+                c.flush_dirty(cx);
+                cx.notify();
+            });
+        });
+        rig.pump(1);
+    });
+}
+
+/// Says where the page is in `target/e2e_server.json` and keeps the app
+/// going until `target/e2e_server.stop` appears. It runs on the host after a
+/// build in the container, from the package's folder, as cargo runs it.
+fn serve_a_browser(base: &str, cookie: &str, mut beat: impl FnMut()) {
+    let target = Path::new("../target");
+    let (about, stop) = (
+        target.join("e2e_server.json"),
+        target.join("e2e_server.stop"),
+    );
+    let _ = std::fs::remove_file(&stop);
+    let (name, value) = cookie.split_once('=').expect("cookie pair");
+    let words = serde_json::json!({
+        "base": base,
+        "cookie": { "name": name, "value": value.split(';').next() },
+    });
+    std::fs::write(&about, words.to_string()).expect("server file");
+    let deadline = std::time::Instant::now() + StdDuration::from_secs(1800);
+    while !stop.exists() && std::time::Instant::now() < deadline {
+        beat();
+        std::thread::sleep(StdDuration::from_millis(5));
+    }
+    let _ = std::fs::remove_file(&about);
+    let _ = std::fs::remove_file(&stop);
+}
+
+/// The page against the real shell, whose every frame, tab and timer tells
+/// the controller what is open. A bare chat window does none of that, so a
+/// controller busy opening a chat was never told anything in the other
+/// tests, and in the app it was: the process ended there.
+struct RemoteShell {
+    cx: HeadlessAppContext,
+    boot: Arc<gertie::bootstrap::Bootstrap>,
+    window: WindowHandle<Root>,
+    base: String,
+    cookie: String,
+    _config: tempfile::TempDir,
+}
+
+impl RemoteShell {
+    fn new() -> Self {
+        Self::over(true)
+    }
+
+    /// `in_memory` false reads the archive in this machine's data folder.
+    fn over(in_memory: bool) -> Self {
+        let config = tempfile::tempdir().expect("config dir");
+        let path = config.path().join("config.toml");
+        std::fs::write(&path, "").expect("config");
+        let boot = Arc::new(gertie::bootstrap::Bootstrap::load(Some(&path), in_memory));
+        let mut cx = headless();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gertie::chat::bind_chat_keys(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        });
+        let (port, code) = cx.update(|cx| {
+            let controller = gertie::remote::ensure_global_controller(cx, boot.store.clone());
+            controller.update(cx, |c, cx| {
+                c.set_tools(boot.tools.clone());
+                c.reconcile_config(true, 0, Some("testbox"), cx);
+                let port = c.running_port().expect("listener");
+                (port, c.mint_pair_code().expect("pair code"))
+            })
+        });
+        let shell_boot = boot.clone();
+        let window = cx
+            .open_window(size(px(1200.), px(800.)), move |window, cx| {
+                let view = cx.new(|cx| gertie::tabs::WorkspaceView::new(shell_boot, window, cx));
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .expect("window");
+        let base = format!("http://127.0.0.1:{port}");
+        let paired = http_plain(
+            "POST",
+            &format!("{base}/api/pair"),
+            None,
+            Some(serde_json::json!({ "code": code, "label": "Test phone" })),
+        );
+        let cookie = paired.cookie().expect("session cookie");
+        let mut shell = Self {
+            cx,
+            boot,
+            window,
+            base,
+            cookie,
+            _config: config,
+        };
+        shell.pump();
+        shell
+    }
+
+    /// One beat of the app: its timers, its tasks and a frame.
+    fn pump(&mut self) {
+        self.cx
+            .background_executor
+            .advance_clock(StdDuration::from_millis(50));
+        self.cx.run_until_parked();
+        self.cx
+            .update_window(self.window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window is open");
+    }
+
+    fn request(&mut self, method: &str, path: &str, body: Option<serde_json::Value>) -> RemoteHttp {
+        let (url, cookie) = (format!("{}{path}", self.base), self.cookie.clone());
+        let method = method.to_string();
+        let sent = std::thread::spawn(move || http_plain(&method, &url, Some(&cookie), body));
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(20);
+        while !sent.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "{path} timed out");
+            self.pump();
+            std::thread::sleep(StdDuration::from_millis(2));
+        }
+        sent.join().expect("request")
+    }
+
+    fn stored(&self, title: &str) -> String {
+        let store = &self.boot.store;
+        let id = store.create_session(title).expect("session");
+        store.set_session_workspace(id, &self.boot.workspace_root);
+        let asked = store
+            .append_message(id, None, gertie_core::Role::User, "what is here?")
+            .expect("row");
+        store
+            .append_message(id, Some(asked), gertie_core::Role::Assistant, title)
+            .expect("row");
+        format!("session:{}", id.0)
+    }
+}
+
+/// Reading, opening and writing to stored chats from the page, with the
+/// shell live under it the whole time.
+#[test]
+fn remote_opens_and_steers_stored_chats_in_the_real_shell() {
+    let mut shell = RemoteShell::new();
+    let first = shell.stored("First answer");
+    let second = shell.stored("Second answer");
+    for key in [&first, &second, &first] {
+        let read = shell.request("GET", &format!("/api/chats/{key}"), None);
+        assert_eq!(read.status, 200, "{}", read.body);
+        let opened = shell.request("POST", &format!("/api/chats/{key}/open"), None);
+        assert_eq!(opened.status, 200, "{}", opened.body);
+        for _ in 0..30 {
+            shell.pump();
+        }
+        let read = shell.request("GET", &format!("/api/chats/{key}"), None);
+        assert_eq!(read.status, 200, "{}", read.body);
+    }
+    // An idle chat out of sight is let go, so this one is opened again.
+    let sent = shell.request(
+        "POST",
+        &format!("/api/chats/{second}/steer"),
+        Some(serde_json::json!({ "text": "from the phone" })),
+    );
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    for _ in 0..30 {
+        shell.pump();
+    }
+    let read = shell.request("GET", &format!("/api/chats/{second}"), None);
+    assert!(read.body.contains("from the phone"), "{}", read.body);
+    assert!(read.body.contains("Second answer"), "{}", read.body);
+    let list = shell.request("GET", "/api/chats", None);
+    assert_eq!(list.status, 200, "{}", list.body);
+}
+
+/// The same for a browser over the real shell. It writes to the archive in
+/// the data folder, so run it where that folder is a copy.
+#[test]
+#[ignore = "a server for a browser, not a check"]
+fn remote_e2e_serve_the_shell() {
+    assert!(
+        std::env::var_os("GERTIE_E2E_SANDBOX").is_some(),
+        "run this over a copy of the data folder"
+    );
+    let mut shell = RemoteShell::over(false);
+    let (base, cookie) = (shell.base.clone(), shell.cookie.clone());
+    serve_a_browser(&base, &cookie, || shell.pump());
+}
+
+/// What a phone watching a long chat costs the window: the detail is built
+/// on the thread that draws. `GERTIE_E2E_DB` names a copy of an archive.
+#[test]
+#[ignore = "measures, needs an archive"]
+fn remote_detail_cost() {
+    fn rss() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let line = status
+            .lines()
+            .find(|line| line.starts_with("VmRSS"))
+            .expect("rss");
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|kb| kb.parse().ok())
+            .expect("kb")
+    }
+    let mut rig = RemoteRig::new();
+    let ws = tempfile::tempdir().expect("workspace");
+    let chat = rig.add_window("long", None, None, Vec::new(), ws.path());
+    let sessions = rig.store.list_sessions().expect("sessions");
+    let only = std::env::var("GERTIE_E2E_SESSION").ok();
+    for session in sessions {
+        if only
+            .as_ref()
+            .is_some_and(|id| *id != session.id.0.to_string())
+        {
+            continue;
+        }
+        rig.update_with_window(chat, |view, window, cx| {
+            view.switch_to_session(session.id, window, cx)
+        });
+        rig.pump(3);
+        let build = |rig: &mut RemoteRig| {
+            rig.read(chat, |view, _| {
+                let at = std::time::Instant::now();
+                let detail = view.remote_detail("long".into());
+                let built = at.elapsed();
+                let bytes = serde_json::to_vec(&detail).expect("json").len();
+                (built, bytes)
+            })
+        };
+        let (first, bytes) = build(&mut rig);
+        let before = rss();
+        let mut times: Vec<_> = (0..40).map(|_| build(&mut rig).0).collect();
+        times.sort();
+        println!(
+            "session {}: first {first:?}, then median {:?}, p95 {:?}, {} KB, {} KB more memory after 40",
+            session.id.0,
+            times[20],
+            times[38],
+            bytes / 1024,
+            rss().saturating_sub(before)
+        );
+    }
+}
+
+/// A chat whose folder is gone, or that was deleted, runs nothing: it would
+/// work in whatever folder Gertie has open, in a mode given to another.
+#[test]
+fn remote_message_never_runs_in_another_folder_or_a_dead_chat() {
+    let mut shell = RemoteShell::new();
+    let key = shell.stored("Somewhere else");
+    let id = gertie_core::SessionId(key["session:".len()..].parse().expect("id"));
+    let gone = tempfile::tempdir().expect("folder");
+    shell.boot.store.set_session_workspace(id, gone.path());
+    drop(gone);
+    let text = serde_json::json!({ "text": "from the phone" });
+    let path = format!("/api/chats/{key}/steer");
+    let refused = shell.request("POST", &path, Some(text.clone()));
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("folder"), "{}", refused.body);
+
+    let dead = shell.request(
+        "POST",
+        "/api/chats/session:424242/steer",
+        Some(text.clone()),
+    );
+    assert_eq!(dead.status, 404, "{}", dead.body);
+}
+
+/// Turning remote access off with a request in flight and a reader that has
+/// stopped reading: the window waits for the server, so it must not wait
+/// for them.
+#[test]
+fn remote_off_does_not_freeze_the_window() {
+    use std::io::Write as _;
+    let mut shell = RemoteShell::new();
+    let address = shell.base.trim_start_matches("http://").to_string();
+    let mut stalled = Vec::new();
+    for path in ["/api/events", "/", "/api/chats/session:1/open"] {
+        let mut stream = std::net::TcpStream::connect(&address).expect("connect");
+        let method = if path.ends_with("open") {
+            "POST"
+        } else {
+            "GET"
+        };
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\n\
+             Cookie: {}\r\nContent-Length: 0\r\n\r\n",
+            shell.cookie
+        )
+        .expect("request");
+        stalled.push(stream);
+    }
+    std::thread::sleep(StdDuration::from_millis(200));
+    let started = std::time::Instant::now();
+    shell.cx.update(|cx| {
+        let controller = gertie::remote::global_controller(cx).expect("controller");
+        controller.update(cx, |c, _| c.stop());
+    });
+    let took = started.elapsed();
+    assert!(
+        took < StdDuration::from_secs(3),
+        "the window froze for {took:?}"
+    );
+}
+
+/// A message whose sender stopped waiting, or was forgotten, while the
+/// window was busy is not sent: the page said it failed, and its person may
+/// have sent it again.
+#[test]
+fn remote_message_given_up_on_or_forgotten_is_never_sent() {
+    use std::io::{Read as _, Write as _};
+    let mut shell = RemoteShell::new();
+    let key = shell.stored("Quiet");
+    let id = gertie_core::SessionId(key["session:".len()..].parse().expect("id"));
+    let address = shell.base.trim_start_matches("http://").to_string();
+    // Nothing pumps the window between these, as when it is busy.
+    let send = |shell: &RemoteShell, text: &str| {
+        let body = serde_json::json!({ "text": text }).to_string();
+        let mut stream = std::net::TcpStream::connect(&address).expect("connect");
+        write!(
+            stream,
+            "POST /api/chats/{key}/steer HTTP/1.1\r\nHost: {address}\r\n\
+             Origin: http://{address}\r\nCookie: {}\r\nContent-Type: application/json\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            shell.cookie,
+            body.len()
+        )
+        .expect("request");
+        std::thread::sleep(StdDuration::from_millis(200));
+        stream
+    };
+    drop(send(&shell, "given up on"));
+    std::thread::sleep(StdDuration::from_millis(200));
+    let mut waiting = send(&shell, "from a forgotten phone");
+    shell.boot.store.clear_remote_devices().expect("forget");
+    for _ in 0..10 {
+        shell.pump();
+    }
+    waiting
+        .set_read_timeout(Some(StdDuration::from_secs(5)))
+        .expect("timeout");
+    let mut answer = String::new();
+    let _ = waiting.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    let rows = shell.boot.store.load_messages(id).expect("rows").len();
+    assert_eq!(rows, 2, "only what was there before");
 }

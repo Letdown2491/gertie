@@ -1,7 +1,8 @@
-//! The Remote access page (#65): enable the loopback listener, pick its
-//! port, pair another device by QR code or one-time code, and forget paired
-//! devices. Every control writes only `[remote]` to `config.toml` and
-//! reconciles `RemoteController` straight away.
+//! The Remote access page (#65): one switch and port to run the local
+//! server, one pairing card with a QR of the plain Noscat address and a
+//! 6-digit code to type, and a flat list of paired devices. Every control
+//! writes only `[remote]` to `config.toml` and reconciles
+//! `RemoteController` straight away.
 
 use super::{
     InputEvent, InputState, SettingsPanelView, section_note, setting_row, settings_card, well,
@@ -9,7 +10,7 @@ use super::{
 use crate::ink;
 use crate::qr::qr_code_element;
 use crate::remote::{
-    expose_via_noscat, global_controller, noscat_binary_on_path, noscat_service_url,
+    NoscatServiceState, expose_via_noscat, global_controller, local_port_url, noscat_service_url,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, v_flex};
@@ -51,6 +52,9 @@ impl SettingsPanelView {
             controller.update(cx, |c, cx| {
                 c.config_path = config_path;
                 c.reconcile_config(enabled, port, device_name.as_deref(), cx);
+                if enabled {
+                    c.poll_noscat_proxy(cx);
+                }
             });
         }
         let error = global_controller(cx).and_then(|c| c.update(cx, |c, _| c.last_error.clone()));
@@ -84,24 +88,29 @@ impl SettingsPanelView {
                 }
             }
         };
-        let device = self.remote_device_draft.trim().to_string();
-        let device_name = if device.is_empty() {
+        let device = self
+            .remote_device_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_else(|| self.remote_device_draft.clone());
+        let device_name = if device.trim().is_empty() {
             None
         } else {
-            Some(device)
+            Some(device.trim().to_string())
         };
-        self.save_remote_only(self.remote_enabled, port, device_name, cx);
+        let enabled = self.remote_enabled;
+        self.save_remote_only(enabled, port, device_name, cx);
         self.reseed_remote_inputs(window, cx);
     }
 
     fn reseed_remote_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = &self.remote_port_input {
             let value = self.remote_port_draft.clone();
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
         if let Some(input) = &self.remote_device_input {
             let value = self.remote_device_draft.clone();
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
     }
 
@@ -127,20 +136,31 @@ impl SettingsPanelView {
                 .trim()
                 .parse::<u16>()
                 .ok()
-                .filter(|p| *p != 0);
+                .filter(|p| *p != 0)
+                .or(if self.remote_port_draft.trim().is_empty() {
+                    Some(self.summary.remote.port)
+                } else {
+                    None
+                });
             let Some(port) = port else {
                 self.remote_status =
                     Some(("Port must be a number from 1 to 65535.".to_string(), true));
                 cx.notify();
                 return;
             };
-            let device = self.remote_device_draft.trim().to_string();
-            let device_name = if device.is_empty() {
+            if port == self.summary.remote.port
+                && self.remote_device_draft.trim()
+                    == self.summary.remote.device_name.as_deref().unwrap_or("")
+            {
+                return;
+            }
+            let device_name = if self.remote_device_draft.trim().is_empty() {
                 None
             } else {
-                Some(device)
+                Some(self.remote_device_draft.trim().to_string())
             };
-            self.save_remote_only(self.remote_enabled, port, device_name, cx);
+            let enabled = self.remote_enabled;
+            self.save_remote_only(enabled, port, device_name, cx);
         }
     }
 
@@ -168,6 +188,9 @@ impl SettingsPanelView {
             return;
         }
         self.remote_watching = true;
+        if let Some(controller) = global_controller(cx) {
+            controller.update(cx, |c, cx| c.poll_noscat_proxy(cx));
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -200,6 +223,7 @@ impl SettingsPanelView {
         let pal = ink::palette(cx);
         let enabled = self.remote_enabled;
 
+        // ── Card 1: the switch, the port, the optional name override ──
         let mut card = settings_card("Remote access", cx).gap_2();
 
         let remote_switch = super::blue_switch("remote-switch", enabled, cx).on_click(cx.listener(
@@ -211,7 +235,7 @@ impl SettingsPanelView {
             setting_row(
                 "Enable remote access",
                 Some(
-                    "Off by default. Serves 127.0.0.1 only; noscat's named services carry it to your other devices."
+                    "Listens on 127.0.0.1 only. Paired devices can read every chat and its pictures, write to them, answer questions and approve tools."
                         .into(),
                 ),
                 remote_switch,
@@ -219,12 +243,7 @@ impl SettingsPanelView {
             )
             .into_any_element(),
         );
-        card = card.child(section_note(
-            "Other local user accounts and processes on this machine can also reach 127.0.0.1 on this port, so pairing still matters. Turning Remote access off closes the port.",
-            cx,
-        ));
 
-        // Port + device name rows with their own Save buttons.
         let port_input = Self::remote_input(
             &mut self.remote_port_input,
             &self.remote_port_draft,
@@ -239,11 +258,11 @@ impl SettingsPanelView {
                 this.commit_remote_fields(window, cx);
             }));
         card = card.child(setting_row(
-            "Listen port",
-            Some("Default 7171, on 127.0.0.1 only.".into()),
+            "Port",
+            None,
             h_flex()
                 .gap_2()
-                .w(px(240.))
+                .w(px(200.))
                 .child(
                     div()
                         .id("remote-port")
@@ -258,7 +277,7 @@ impl SettingsPanelView {
         let device_input = Self::remote_input(
             &mut self.remote_device_input,
             &self.remote_device_draft,
-            "noscat device name",
+            "this computer's Noscat name",
             window,
             cx,
         );
@@ -269,11 +288,11 @@ impl SettingsPanelView {
                 this.commit_remote_fields(window, cx);
             }));
         card = card.child(setting_row(
-            "Device name",
-            Some("Optional override for the noscat URL label.".into()),
+            "Computer name in the link",
+            Some("Only needed if Noscat calls this computer something else.".into()),
             h_flex()
                 .gap_2()
-                .w(px(340.))
+                .w(px(260.))
                 .child(
                     div()
                         .id("remote-device-name")
@@ -285,12 +304,22 @@ impl SettingsPanelView {
             cx,
         ));
 
-        let running_port = global_controller(cx)
-            .and_then(|c| c.update(cx, |c, _| Some(c.running_port())))
-            .flatten();
-
-        if enabled {
-            let device_override = {
+        // ── Card 2: pair a phone (QR of the plain address + 6-digit code) ──
+        let mut pair_card = settings_card("Pair a phone", cx).gap_2();
+        if !enabled {
+            pair_card = pair_card.child(section_note(
+                "Turn on Remote access above to pair a phone.",
+                cx,
+            ));
+        } else {
+            let remaining =
+                global_controller(cx).and_then(|c| c.update(cx, |c, _| c.pair_code_remaining()));
+            if self.remote_pair_code.is_none() || remaining.is_none() {
+                self.mint_remote_code(cx);
+            }
+            let remaining =
+                global_controller(cx).and_then(|c| c.update(cx, |c, _| c.pair_code_remaining()));
+            let device_name = {
                 let trimmed = self.remote_device_draft.trim();
                 if trimmed.is_empty() {
                     None
@@ -298,272 +327,244 @@ impl SettingsPanelView {
                     Some(trimmed.to_string())
                 }
             };
-            let label_for_urls = crate::remote::effective_device_label(device_override.as_deref());
-            let service_url = noscat_service_url(device_override.as_deref());
-            let effective_port = running_port.unwrap_or(self.summary.remote.port);
+            let phone_url = noscat_service_url(device_name.as_deref());
+            let local_port = global_controller(cx)
+                .and_then(|c| c.update(cx, |c, _| c.running_port()))
+                .unwrap_or(self.summary.remote.port);
+            let local_url = local_port_url(local_port);
+            let noscat_state = global_controller(cx)
+                .and_then(|c| c.update(cx, |c, _| c.noscat_probe.map(|(_, s)| s)));
 
-            // Pairing card.
-            let mut pair_card = settings_card("Pair a device", cx).gap_2();
-            if let Some(port) = running_port {
-                pair_card = pair_card.child(
-                    div()
-                        .id("remote-listening-status")
-                        .test_support()
-                        .text_size(px(12.))
-                        .text_color(pal.pass)
-                        .child(format!("Listening on 127.0.0.1:{port}")),
-                );
-
-                if self.remote_pair_code.is_none() {
-                    self.mint_remote_code(cx);
+            // Live Noscat status: say plainly when the phone's URL will fail and why.
+            match noscat_state {
+                Some(NoscatServiceState::Web) => {
+                    pair_card = pair_card.child(
+                        div()
+                            .id("remote-noscat-status")
+                            .test_support()
+                            .text_size(px(12.))
+                            .text_color(pal.pass)
+                            .child("Noscat is sharing gertie as a Web service."),
+                    );
                 }
-                let remaining = global_controller(cx)
-                    .and_then(|c| c.update(cx, |c, _| Some(c.pair_code_remaining())))
-                    .flatten();
-                if remaining.map(|d| d.is_zero()).unwrap_or(true) && self.remote_pair_code.is_some()
-                {
-                    self.mint_remote_code(cx);
+                Some(NoscatServiceState::Tcp) => {
+                    pair_card = pair_card.child(
+                        v_flex()
+                            .id("remote-noscat-status")
+                            .test_support()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(pal.vermilion)
+                                    .child("Noscat shares gertie as TCP, so a phone browser says \"Not a web service\"." ),
+                            )
+                            .child(section_note(
+                                format!("To fix it in Noscat Desktop: open Services, click the trash icon on gertie, then click Add service with name gertie, port {local_port}, Web (not TCP), and access set to Everyone (or Chosen devices with your phone ticked). The status here refreshes within five seconds."),
+                                cx,
+                            )),
+                    );
                 }
-                let remaining_secs = global_controller(cx)
-                    .and_then(|c| c.update(cx, |c, _| Some(c.pair_code_remaining())))
-                    .flatten()
-                    .map(|d| d.as_secs())
-                    .unwrap_or(300);
-
-                if let Some(code) = self.remote_pair_code.clone() {
-                    let pairing_link = format!("{service_url}/pair?code={code}");
-                    let local_pair_link =
-                        format!("http://127.0.0.1:{effective_port}/pair?code={code}");
-                    let short_entry = format!("{label_for_urls}  {code}");
-                    let short_url_only = format!("gertie.{label_for_urls}.localhost");
-
+                Some(NoscatServiceState::NotShared) => {
                     pair_card = pair_card.child(
-                        h_flex()
-                            .justify_center()
-                            .child(qr_code_element(&pairing_link, "remote-qr")),
-                    );
-
-                    // Copyable pairing URL row.
-                    pair_card = pair_card.child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
+                        v_flex()
+                            .id("remote-noscat-status")
+                            .test_support()
+                            .gap_1()
                             .child(
                                 div()
-                                    .id("remote-pairing-url")
-                                    .test_support()
-                                    .flex_1()
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(pal.line)
-                                    .font_family(ink::MONO)
                                     .text_size(px(12.))
-                                    .text_color(theme.foreground)
-                                    .child(SharedString::from(pairing_link.clone())),
+                                    .text_color(pal.vermilion)
+                                    .child("Noscat is running on this computer, but gertie is not shared yet."),
                             )
-                            .child(
-                                ink::quiet_button(Button::new("remote-copy-url"), false, cx)
-                                    .label("Copy URL")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                            pairing_link.clone(),
-                                        ));
-                                    })),
-                            ),
+                            .child(section_note(
+                                format!("In Noscat Desktop open Services, click Add service, and use name gertie, port {}, Web (not TCP), and access Everyone (or Chosen devices with your phone ticked).", local_port),
+                                cx,
+                            )),
                     );
-
-                    pair_card = pair_card.child(
-                        h_flex().child(
-                            ink::quiet_button(Button::new("remote-open-local-pair"), false, cx)
-                                .label("Open on this computer")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&local_pair_link);
-                                }),
-                        ),
-                    );
-
-                    // One-time code visibly below the QR (spec line 61).
-                    pair_card = pair_card.child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("remote-pair-code")
-                                    .test_support()
-                                    .font_family(ink::MONO)
-                                    .text_size(px(20.))
-                                    .text_color(theme.foreground)
-                                    .child(SharedString::from(code.clone())),
-                            )
-                            .child({
-                                let code_to_copy = code.clone();
-                                ink::quiet_button(Button::new("remote-copy-code"), false, cx)
-                                    .label("Copy code")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                            code_to_copy.clone(),
-                                        ));
-                                    }))
-                            })
-                            .child(
-                                div()
-                                    .id("remote-pair-countdown")
-                                    .test_support()
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "Expires in {}:{:02}",
-                                        remaining_secs / 60,
-                                        remaining_secs % 60
-                                    )),
-                            ),
-                    );
-
-                    // Second copyable short string (`gertie.<device>.localhost` plus code).
-                    pair_card = pair_card.child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("remote-pair-short")
-                                    .test_support()
-                                    .flex_1()
-                                    .font_family(ink::MONO)
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(SharedString::from(short_entry.clone())),
-                            )
-                            .child(
-                                ink::quiet_button(Button::new("remote-copy-short"), false, cx)
-                                    .label("Copy short form")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                            short_entry.clone(),
-                                        ));
-                                    })),
-                            ),
-                    );
-
-                    let code_for_note = code.clone();
-                    let instruction = format!(
-                        "If that link doesn't open on your phone, open the URL Noscat's Services list shows on your phone and add /pair?code={code_for_note}."
-                    );
-                    pair_card = pair_card.child(section_note(instruction, cx));
+                }
+                Some(NoscatServiceState::ProxyOffline) | None => {
                     pair_card = pair_card.child(section_note(
-                        format!("Short host on your phone: {short_url_only}"),
+                        "Noscat's service proxy isn't answering on 127.0.0.1:7080 yet. Open Noscat Desktop (or start your Noscat node) to reach Gertie from a phone by name.",
                         cx,
                     ));
                 }
-            } else {
-                let error = global_controller(cx)
-                    .and_then(|c| c.update(cx, |c, _| Some(c.last_error.clone())))
-                    .flatten();
-                pair_card =
-                    pair_card.child(
+            }
+
+            // The QR holds the plain base URL: a fresh paste, bookmark or Noscat Open
+            // navigation passes Noscat's proxy checks, and nothing secret rides in
+            // browser history. Scanner-app previews are refused by Noscat itself, so
+            // say so plainly in one sentence.
+            let qr_url = format!("{phone_url}/");
+            let mut qr_block = v_flex()
+                .gap_2()
+                .items_center()
+                .child(qr_code_element(&qr_url, "remote-pair-qr"));
+            qr_block = qr_block.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(pal.text_muted)
+                    .child("Pair page"),
+            );
+
+            let mut code_block = v_flex().flex_1().min_w_0().gap_2();
+            if let Some(code) = self.remote_pair_code.clone() {
+                let pretty = format!("{} {}", &code[..3], &code[3..]);
+                let ttl_secs = remaining.map(|d| d.as_secs()).unwrap_or(0);
+                let copy_code = ink::quiet_button(Button::new("remote-copy-code"), false, cx)
+                    .label("Copy code")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()));
+                    }));
+                let new_code = ink::quiet_button(Button::new("remote-new-code"), false, cx)
+                    .label("New code")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mint_remote_code(cx);
+                    }));
+                code_block = code_block
+                    .child(
                         div()
-                            .id("remote-listening-status")
+                            .id("remote-pair-code")
                             .test_support()
-                            .text_size(px(12.))
-                            .text_color(theme.danger)
-                            .child(error.unwrap_or_else(|| {
-                                "Starting the listener on 127.0.0.1…".to_string()
-                            })),
+                            .font_family(ink::MONO)
+                            .text_size(px(32.))
+                            .line_height(gpui_kit::relative(1.1))
+                            .text_color(pal.text)
+                            .child(pretty),
+                    )
+                    .child(section_note(
+                        format!(
+                            "Type this on your phone (valid {} min {} sec). Five wrong guesses or pairing once uses it up.",
+                            ttl_secs / 60,
+                            ttl_secs % 60
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(copy_code)
+                            .child(new_code),
                     );
             }
-            card = card.child(pair_card);
 
-            // Noscat exposure card.
-            let mut noscat_card = settings_card("Expose through noscat", cx).gap_2();
-            if noscat_binary_on_path().is_some() {
-                noscat_card = noscat_card.child(
-                    h_flex().child(
-                        ink::quiet_button(Button::new("remote-expose-noscat"), true, cx)
-                            .label("Run noscat expose add gertie")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let default_port = this.summary.remote.port;
-                                let port = this
-                                    .remote_port_input
-                                    .as_ref()
-                                    .and_then(|input| {
-                                        input.read(cx).value().trim().parse::<u16>().ok()
-                                    })
-                                    .filter(|p| *p != 0)
-                                    .unwrap_or(default_port);
-                                let override_name = {
-                                    let t = this.remote_device_draft.trim().to_string();
-                                    if t.is_empty() { None } else { Some(t) }
-                                };
-                                let (msg, ok, _) = expose_via_noscat(port);
-                                this.remote_noscat_result = if ok {
-                                    Some((
-                                        format!(
-                                            "{msg} Open {} from your other device.",
-                                            noscat_service_url(override_name.as_deref())
-                                        ),
-                                        false,
-                                    ))
-                                } else {
-                                    Some((msg, true))
-                                };
-                                cx.notify();
-                            })),
-                    ),
+            pair_card = pair_card.child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .child(qr_block)
+                    .child(code_block),
+            );
+
+            pair_card = pair_card.child(
+                div()
+                    .id("remote-pair-url")
+                    .test_support()
+                    .font_family(ink::MONO)
+                    .text_size(px(12.))
+                    .text_color(pal.text)
+                    .child(qr_url.clone()),
+            );
+            let copy_url = ink::quiet_button(Button::new("remote-copy-url"), false, cx)
+                .label("Copy address")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(qr_url.clone()));
+                }));
+            let open_local = ink::quiet_button(Button::new("remote-open-local-pair"), false, cx)
+                .label("Open on this computer")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.open_url(&local_url);
+                }));
+            let mut link_row = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(copy_url)
+                .child(open_local);
+            if matches!(
+                noscat_state,
+                Some(NoscatServiceState::Tcp | NoscatServiceState::NotShared)
+            ) {
+                let dir_url = "http://localhost:7080".to_string();
+                link_row = link_row.child(
+                    ink::quiet_button(Button::new("remote-open-noscat-dir"), false, cx)
+                        .label("Open Noscat directory")
+                        .on_click(move |_, _, cx| cx.open_url(&dir_url)),
                 );
             }
-
-            let hint = format!(
-                "Open Noscat → Services and add a service named `gertie` on port `{effective_port}` (loopback `127.0.0.1`). Then open the address below from your other device."
-            );
-            noscat_card = noscat_card.child(section_note(hint, cx));
-            noscat_card = noscat_card.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .id("remote-service-url")
-                            .test_support()
-                            .flex_1()
-                            .font_family(ink::MONO)
-                            .text_size(px(12.5))
-                            .text_color(theme.foreground)
-                            .child(SharedString::from(service_url.clone())),
-                    )
-                    .child(
-                        ink::quiet_button(Button::new("remote-copy-service-url"), false, cx)
-                            .label("Copy")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    service_url.clone(),
-                                ));
+            if let Some(
+                NoscatServiceState::Tcp
+                | NoscatServiceState::NotShared
+                | NoscatServiceState::ProxyOffline,
+            ) = noscat_state
+            {
+                let can_cli_share = !crate::remote::noscat_desktop_running()
+                    && crate::remote::noscat_binary_on_path().is_some();
+                if can_cli_share {
+                    let port_for_cli = global_controller(cx)
+                        .and_then(|c| c.update(cx, |c, _| c.running_port()))
+                        .unwrap_or(self.summary.remote.port);
+                    let busy = self.remote_noscat_busy;
+                    link_row = link_row.child(
+                        ink::quiet_button(Button::new("remote-expose-noscat"), true, cx)
+                            .label(if busy {
+                                "Sharing..."
+                            } else {
+                                "Share through Noscat"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.remote_noscat_busy {
+                                    return;
+                                }
+                                this.remote_noscat_busy = true;
+                                this.remote_noscat_result = None;
+                                cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    let (msg, ok, _) = cx
+                                        .background_executor()
+                                        .spawn(async move { expose_via_noscat(port_for_cli) })
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.remote_noscat_busy = false;
+                                        this.remote_noscat_result = Some((msg, ok));
+                                        if let Some(controller) = global_controller(cx) {
+                                            controller.update(cx, |c, cx| c.poll_noscat_proxy(cx));
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             })),
-                    ),
-            );
-            if let Some((msg, is_err)) = &self.remote_noscat_result {
-                noscat_card = noscat_card.child(
+                    );
+                }
+            }
+            pair_card = pair_card.child(link_row);
+
+            if let Some((msg, ok)) = &self.remote_noscat_result {
+                pair_card = pair_card.child(
                     div()
                         .id("remote-noscat-result")
                         .test_support()
-                        .text_size(px(12.))
-                        .text_color(if *is_err { theme.danger } else { pal.pass })
+                        .text_size(px(11.5))
+                        .text_color(if *ok { pal.pass } else { pal.vermilion })
                         .child(SharedString::from(msg.clone())),
                 );
             }
-            card = card.child(noscat_card);
-        } else if let Some(port) = running_port {
-            card = card.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Currently listening on 127.0.0.1:{port}.")),
-            );
+
+            if self.remote_pair_code.is_none() {
+                pair_card = pair_card.child(section_note(
+                    "Waiting for the local server to start before minting a code. Check the status message on the Remote access card.",
+                    cx,
+                ));
+            }
+
+            pair_card = pair_card.child(section_note(
+                "How to open it on your phone: tap Open next to gertie in the phone's Noscat app, or copy the address above and paste it into the browser's address bar. Scanning the QR with a camera app opens it as a cross-site link, which Noscat refuses (\"serves a member's service only to its own pages\"): instead type the address in the browser bar. Nostr posts, skill saves, and Full access switches still have to be answered at this computer.",
+                cx,
+            ));
         }
 
-        // Paired devices card: label, paired date, last seen, Forget per row + Forget all.
+        // ── Card 3: paired devices (a sibling card, never nested) ──
         let mut devices_card = settings_card("Paired devices", cx).gap_2();
         let devices = global_controller(cx)
             .and_then(|c| c.update(cx, |c, _| Some(c.paired_devices())))
@@ -626,7 +627,6 @@ impl SettingsPanelView {
                 ),
             );
         }
-        card = card.child(devices_card);
 
         if let Some((message, is_error)) = &self.remote_status {
             let color = if *is_error { theme.danger } else { pal.pass };
@@ -640,7 +640,13 @@ impl SettingsPanelView {
             );
         }
 
-        card.into_any_element()
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(card)
+            .child(pair_card)
+            .child(devices_card)
+            .into_any_element()
     }
 
     fn mint_remote_code(&mut self, cx: &mut Context<Self>) {
@@ -653,8 +659,8 @@ impl SettingsPanelView {
         }
     }
 
-    /// Switch flip from `switch_row`: write `[remote]` with the new enabled
-    /// flag and start or stop the listener now.
+    /// Switch flip from the Remote access card: write `[remote]` with the
+    /// new enabled flag and start or stop the listener now.
     pub(super) fn remote_enabled_changed(
         &mut self,
         window: &mut Window,

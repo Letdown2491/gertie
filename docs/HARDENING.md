@@ -394,6 +394,26 @@ A read-through of everything since 2.8.0 (permission mode in the system prompt #
 
 Checked and left as they are: Remote access binds `127.0.0.1` only and requires pairing (`host_allowed` intentionally accepts `*.localhost` per issue #65 so `gertie.<device>.localhost` works); switching to Full access still always asks on the desktop and never on the phone; `remember` tool calls record `correction` only through the tool's own explicit action, not extraction JSON; leader permission cards answered on another surface stay `Running` until `on_tool_result` writes the loop's real model-facing text; known limits remain that an in-app prompt cannot stop a hostile repository's `.gertie/memory` files from being read (only `UNTRUSTED_MARK` fences and origin labels guard their words), and that same-session recheck cleanup runs once per root rather than continuously.
 
+### Second pass: the page that matches the window (2027-01-01)
+
+The browser page was rebuilt to look and work like the window, with stored chats, the work side and pictures, after the audit above. That work had its own pass, with independent security and correctness reviews. Each of the first seven fixes has a test that fails without it.
+
+- **An answer could reach a different call.** Some models use a call id again, and the page named a card by that id alone. Every wait now has a name of its own (`RemoteCard::ask_id`), unique to this run of Gertie, and `ChatView::run_remote_command` answers only the wait that is named.
+- **A message could reach a different chat.** The page named a chat by its tab, and a tab can turn to another conversation. The page now names the conversation, and a message written to an empty tab is refused once that tab holds one.
+- **A chat could run in the wrong folder.** A stored chat whose folder was gone opened in whatever folder Gertie had open. `open_stored_session` now refuses it, and refuses a deleted chat.
+- **Cards left things out.** A card picked the first `command` or `path` it found, whatever the tool, and long lines were cut without a word. `exact_words` in `gertie/src/chat/approval.rs` now goes by the tool and shows every other argument, in the window and on the page, and both say when a call holds characters that don't show.
+- **Given-up and revoked requests still ran.** `RemoteController::pump_bridge` now drops a command nobody waits for, and checks again that the device is paired.
+- **Turning remote access off could freeze the window for 15 seconds.** Waiting requests now end at once, and open connections get half a second.
+- **The page went silent after a restart of Gertie.** `RemoteSnapshotHub::since` took the old run's count for its own. It now sends the whole picture.
+- **Opening a stored chat from the page crashed Gertie.** The controller was updated while already being updated. `open_stored_session` now leaves it free while the windows work, and a test drives the real shell.
+- **Performance.** A chat's detail is built on the thread that draws. It cleaned whole tool results to show their last lines, and read a turn's arguments again for every message. A long chat went from about 80 ms to under 10. Building it 40 times over for each chat of a real archive adds no memory. The list of stored chats is sent when it changes, no longer every second.
+- **Notifications were lost in the rebuild.** The page says again when a chat needs you or finishes while it is out of sight, now for every open chat.
+- **A tool call could lose a field on its way in (#189).** `emit_delta` in `gertie-providers/src/lib.rs` dropped a piece that was numbered as a call of its own without a name or id, and arguments sent as an object. What was left could still parse, so `remember` ran without its `text`. Both are kept now. This gives the reported symptom, but it was not seen with the reporter's endpoint. `GERTIE_TOOL_LOG=<file>` now logs every piece as it came, readable by its owner only, to settle it if it returns.
+- **Limits on size.** Quotes nested without end no longer break the page, and the table of reachable pictures has a limit.
+- **Dependencies.** `zbus` moved to 5.19.3 for RUSTSEC-2026-0752. `cargo audit` reports no vulnerabilities and 18 allowed warnings.
+
+Known limits: a paired device can read every stored chat and any picture one links to. A picture can stay in that browser's cache for up to an hour after the device is forgotten. Event streams per device have no limit. Chrome on Android refuses notifications from a page without a service worker, which the page doesn't register on purpose. A stored chat goes on in the mode it was left in, Full access included. Someone who can reach the pairing page can use up a pairing code by guessing wrong, though not pair with it.
+
 ## Taken over for 2.2.1 (2026-12-04)
 
 Four audit pull requests from an outside contributor, mptfire (#3, #4, #7, #13), had waited since before 2.0. They were rebuilt on the current code, with the changes their reviews asked for, and credited in each commit:

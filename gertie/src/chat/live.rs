@@ -264,141 +264,24 @@ impl ChatView {
     }
 
     pub(crate) fn live_lines(&self, view: &WorkView) -> Vec<LiveLine> {
-        let mut lines: Vec<LiveLine> = Vec::new();
-        let mut looking: Option<Looking> = None;
-        for item in &view.shape.items {
-            let Some(Turn::Tool { call, status, .. }) = self.turns.get(item.index) else {
-                continue;
-            };
-            // Asks and memory live in the words; bookkeeping nowhere.
-            let pending = matches!(status, ToolStatus::Pending(_));
-            if matches!(item.kind, Kind::Ask | Kind::Memory | Kind::Plan)
-                || (item.kind == Kind::Quiet && !pending)
-            {
-                continue;
-            }
-            let running = matches!(status, ToolStatus::Running);
-            if item.kind == Kind::Explore && !pending {
-                let group = looking.get_or_insert_with(|| Looking {
-                    key: format!("look-{}", item.index),
-                    number: item.number,
-                    index: Some(item.index),
-                    ..Looking::default()
-                });
-                group
-                    .labels
-                    .push(self.step_label_at(item.index, call, running, false));
-                if call.name == "read_file" {
-                    group.reads += 1;
-                    group.files.push(
-                        super::shape::path_of(&call.arguments)
-                            .map(|path| gertie_core::strip_invisible(&path))
-                            .unwrap_or_else(|| "a file".into()),
-                    );
-                }
-                group.live |= running;
-                if let ToolStatus::Done(result) = status {
-                    if crate::tools_ui::result_failed(result) {
-                        group.failed += 1;
-                    } else {
-                        group.lines += result.lines().count();
-                    }
-                }
-                continue;
-            }
-            if let Some(group) = looking.take() {
-                lines.push(group.line());
-            }
-            let ending = match status {
-                ToolStatus::Pending(_) => Ending::Waiting,
-                ToolStatus::Running => Ending::Running,
-                ToolStatus::Done(result) if crate::tools_ui::result_failed(result) => {
-                    Ending::Failed(self.done_summary(item.index, item.kind, &call.name, result))
-                }
-                // An edit says how much it changed, the same counts its
-                // card's diff has.
-                ToolStatus::Done(_) if item.kind == Kind::Edit => Ending::Done(
-                    self.patch_for(item.index, call)
-                        .map(|patch| format!("+{} −{}", patch.adds, patch.removes))
-                        .unwrap_or_default(),
-                ),
-                ToolStatus::Done(result) => {
-                    Ending::Done(self.done_summary(item.index, item.kind, &call.name, result))
-                }
-            };
-            // A change says why, in the words that announced it; the
-            // rest say how long they took.
-            let detail = match status {
-                ToolStatus::Done(_) if item.kind == Kind::Edit => self
-                    .why_for(item.index)
-                    .map(|why| why.trim_end_matches(['.', ':']).to_string()),
-                ToolStatus::Done(_) => self.tool_times.get(&call.id).map(|took| clock(*took)),
-                _ => None,
-            };
-            lines.push(LiveLine {
-                detail,
-                key: format!("step-{}", item.index),
-                number: item.number,
-                index: Some(item.index),
-                label: self.step_label_at(
-                    item.index,
-                    call,
-                    !matches!(status, ToolStatus::Done(_)),
-                    pending,
-                ),
-                ending,
-            });
-        }
-        // Calls still being written go last, where they'll land: a read
-        // joins the looking line it will fold into, so the line grows
-        // rather than appearing twice.
-        for (call, number) in self.writing_numbers(view) {
-            if self.writing_kind(&call) == Kind::Explore {
-                let group = looking.get_or_insert_with(|| Looking {
-                    key: format!("look-writing-{}", call.index),
-                    number,
-                    ..Looking::default()
-                });
-                group.labels.push(writing_doing(&call));
-                if call.name == "read_file" {
-                    group.reads += 1;
-                    group.files.push(
-                        call.path()
-                            .map(gertie_core::strip_invisible)
-                            .unwrap_or_else(|| "a file".into()),
-                    );
-                }
-                group.live = true;
-                continue;
-            }
-            if let Some(group) = looking.take() {
-                lines.push(group.line());
-            }
-            lines.push(LiveLine {
-                detail: None,
-                key: format!("writing-{}", call.index),
-                number,
-                index: None,
-                label: writing_doing(&call),
-                ending: if call.written {
-                    Ending::Next
-                } else {
-                    Ending::Writing
-                },
-            });
-        }
-        if let Some(group) = looking.take() {
-            lines.push(group.line());
-        }
-        lines
-    }
-
-    fn writing_kind(&self, call: &Writing) -> Kind {
-        self.kind_of_call(&ToolCall {
-            id: String::new(),
-            name: call.name.clone(),
-            arguments: call.arguments(),
-        })
+        let writing = self.writing_numbers(view);
+        live_lines_for(
+            &self.turns,
+            &view.shape,
+            self.verify.as_deref(),
+            &writing,
+            &|index, call, live, waiting| self.step_label_at(index, call, live, waiting),
+            &|index, kind, name, result| self.done_summary(index, kind, name, result),
+            &|index, call| {
+                self.patch_for(index, call)
+                    .map(|patch| format!("+{} −{}", patch.adds, patch.removes))
+            },
+            &|index| {
+                self.why_for(index)
+                    .map(|why| why.trim_end_matches(['.', ':']).to_string())
+            },
+            &|call_id| self.tool_times.get(call_id).map(|took| clock(*took)),
+        )
     }
 
     /// The running list as words (#101), and the now line's.
@@ -724,39 +607,13 @@ impl ChatView {
     /// The run of steps that starts at `index`: its rows up to the next
     /// words. `None` when the row is not the first of one. Bookkeeping
     /// calls and empty replies neither start nor end a run.
-    fn step_run(&self, index: usize) -> Option<std::ops::Range<usize>> {
-        // Some(true): a step. Some(false): the run ends. None: neither.
-        let step = |turn: &Turn| {
-            match turn {
-                Turn::Tool { call, status, .. } => match self.kind_of_call(call) {
-                    // A plan moved along says nothing here; one that asks does.
-                    Kind::Plan => matches!(status, ToolStatus::Pending(_)).then_some(false),
-                    Kind::Quiet => None,
-                    kind => Some(!matches!(kind, Kind::Ask | Kind::Memory)),
-                },
-                Turn::Message {
-                    role: Role::Assistant,
-                    text,
-                    ..
-                } if text.trim().is_empty() => None,
-                _ => Some(false),
-            }
-        };
-        if step(self.turns.get(index)?) != Some(true)
-            || self.turns[..index].iter().rev().find_map(step) == Some(true)
-        {
-            return None;
-        }
-        let end = self.turns[index..]
-            .iter()
-            .position(|turn| step(turn) == Some(false))
-            .map_or(self.turns.len(), |length| index + length);
-        Some(index..end)
+    pub(crate) fn step_run(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        step_run_in(&self.turns, index, &|call| self.kind_of_call(call))
     }
 
     /// What the finished steps of a run did. Memoized until another one
     /// finishes: a long run's arguments are not parsed on every frame.
-    fn step_counts(&self, run: std::ops::Range<usize>) -> StepCounts {
+    pub(crate) fn step_counts(&self, run: std::ops::Range<usize>) -> StepCounts {
         let finished = self.turns[run.clone()]
             .iter()
             .filter(|turn| {
@@ -775,50 +632,11 @@ impl ChatView {
         {
             return counts.clone();
         }
-        let mut counts = StepCounts::default();
-        let mut read = std::collections::HashSet::new();
-        let mut changed = std::collections::HashSet::new();
-        for turn in &self.turns[run.clone()] {
-            let Turn::Tool {
-                call,
-                status: ToolStatus::Done(result),
-                ..
-            } = turn
-            else {
-                continue;
-            };
-            let kind = self.kind_of_call(call);
-            let failed = super::panes::result_failed(result);
-            if failed && !matches!(kind, Kind::Quiet | Kind::Plan) {
-                counts.failed += 1;
-            }
-            let path = super::shape::path_of(&call.arguments);
-            if call.name == "generate_image" {
-                if !failed {
-                    counts.drew += 1;
-                }
-                continue;
-            }
-            match kind {
-                Kind::Explore if call.name == "read_file" => {
-                    read.extend(path);
-                }
-                Kind::Explore => counts.searched += 1,
-                // A change that failed changed nothing.
-                Kind::Edit if !failed => {
-                    changed.extend(path);
-                }
-                Kind::Edit => counts.missed += 1,
-                Kind::Check | Kind::Run => counts.commands += 1,
-                Kind::Worker => counts.agents += 1,
-                _ => {}
-            }
-        }
-        counts.read = read.len();
-        counts.changed = changed.len();
+        let start = run.start;
+        let counts = step_counts_in(&self.turns, run, self.verify.as_deref());
         self.step_counts
             .borrow_mut()
-            .insert(run.start, (key, counts.clone()));
+            .insert(start, (key, counts.clone()));
         counts
     }
 
@@ -1659,7 +1477,7 @@ impl ChatView {
 /// How a command went, in words (#141): a check's counts, a short
 /// one-line answer as it is, else how much it printed. The first line
 /// of a long output said little and often looked like noise.
-fn command_ending(kind: Kind, result: &str) -> String {
+pub(crate) fn command_ending(kind: Kind, result: &str) -> String {
     if let Some(rest) = result.strip_prefix(gertie_tools::jobs::STARTED) {
         let id = rest.split_whitespace().next().unwrap_or_default();
         return format!("job {id}, in the background");
@@ -1692,7 +1510,7 @@ fn command_ending(kind: Kind, result: &str) -> String {
 }
 
 /// What a call being written will do, before it has run.
-fn writing_doing(call: &Writing) -> String {
+pub(crate) fn writing_doing(call: &Writing) -> String {
     call.doing()
 }
 
@@ -1700,7 +1518,7 @@ fn writing_doing(call: &Writing) -> String {
 /// shows the state, so no trailing ellipsis. A command reads as what
 /// it does (#141), except while it waits on the human: then the line
 /// names the command itself.
-fn step_label(name: &str, arguments: &str, live: bool, waiting: bool) -> String {
+pub(crate) fn step_label(name: &str, arguments: &str, live: bool, waiting: bool) -> String {
     if waiting {
         crate::tools_ui::action_label(name, arguments, live)
     } else {
@@ -1715,6 +1533,224 @@ fn step_label(name: &str, arguments: &str, live: bool, waiting: bool) -> String 
 /// "Drawing a picture · 14s" or "Thinking… 1,200 tokens · 8s".
 pub(crate) fn now_words(activity: &str, elapsed: std::time::Duration) -> String {
     format!("{activity} · {}", super::clock(elapsed))
+}
+
+/// Free-function twin of `ChatView::live_lines`, shared with the remote page
+/// for stored conversations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn live_lines_for(
+    turns: &[Turn],
+    shape: &super::shape::Shape,
+    verify: Option<&str>,
+    writing: &[(Writing, Option<usize>)],
+    label_of: &dyn Fn(usize, &ToolCall, bool, bool) -> String,
+    done_summary: &dyn Fn(usize, Kind, &str, &str) -> String,
+    patch_label: &dyn Fn(usize, &ToolCall) -> Option<String>,
+    why_label: &dyn Fn(usize) -> Option<String>,
+    took_label: &dyn Fn(&str) -> Option<String>,
+) -> Vec<LiveLine> {
+    let mut lines: Vec<LiveLine> = Vec::new();
+    let mut looking: Option<Looking> = None;
+    for item in &shape.items {
+        let Some(Turn::Tool { call, status, .. }) = turns.get(item.index) else {
+            continue;
+        };
+        let pending = matches!(status, ToolStatus::Pending(_));
+        if matches!(item.kind, Kind::Ask | Kind::Memory | Kind::Plan)
+            || (item.kind == Kind::Quiet && !pending)
+        {
+            continue;
+        }
+        let running = matches!(status, ToolStatus::Running);
+        if item.kind == Kind::Explore && !pending {
+            let group = looking.get_or_insert_with(|| Looking {
+                key: format!("look-{}", item.index),
+                number: item.number,
+                index: Some(item.index),
+                ..Looking::default()
+            });
+            group
+                .labels
+                .push(label_of(item.index, call, running, false));
+            if call.name == "read_file" {
+                group.reads += 1;
+                group.files.push(
+                    super::shape::path_of(&call.arguments)
+                        .map(|path| gertie_core::strip_invisible(&path))
+                        .unwrap_or_else(|| "a file".into()),
+                );
+            }
+            group.live |= running;
+            if let ToolStatus::Done(result) = status {
+                if crate::tools_ui::result_failed(result) {
+                    group.failed += 1;
+                } else {
+                    group.lines += result.lines().count();
+                }
+            }
+            continue;
+        }
+        if let Some(group) = looking.take() {
+            lines.push(group.line());
+        }
+        let ending = match status {
+            ToolStatus::Pending(_) => Ending::Waiting,
+            ToolStatus::Running => Ending::Running,
+            ToolStatus::Done(result) if crate::tools_ui::result_failed(result) => {
+                Ending::Failed(done_summary(item.index, item.kind, &call.name, result))
+            }
+            ToolStatus::Done(_) if item.kind == Kind::Edit => {
+                Ending::Done(patch_label(item.index, call).unwrap_or_default())
+            }
+            ToolStatus::Done(result) => {
+                Ending::Done(done_summary(item.index, item.kind, &call.name, result))
+            }
+        };
+        let detail = match status {
+            ToolStatus::Done(_) if item.kind == Kind::Edit => why_label(item.index),
+            ToolStatus::Done(_) => took_label(&call.id),
+            _ => None,
+        };
+        lines.push(LiveLine {
+            detail,
+            key: format!("step-{}", item.index),
+            number: item.number,
+            index: Some(item.index),
+            label: label_of(
+                item.index,
+                call,
+                !matches!(status, ToolStatus::Done(_)),
+                pending,
+            ),
+            ending,
+        });
+    }
+    for (call, number) in writing {
+        if shape::kind_of(&call.name, &call.arguments(), verify) == Kind::Explore {
+            let group = looking.get_or_insert_with(|| Looking {
+                key: format!("look-writing-{}", call.index),
+                number: *number,
+                ..Looking::default()
+            });
+            group.labels.push(writing_doing(call));
+            if call.name == "read_file" {
+                group.reads += 1;
+                group.files.push(
+                    call.path()
+                        .map(gertie_core::strip_invisible)
+                        .unwrap_or_else(|| "a file".into()),
+                );
+            }
+            group.live = true;
+            continue;
+        }
+        if let Some(group) = looking.take() {
+            lines.push(group.line());
+        }
+        lines.push(LiveLine {
+            detail: None,
+            key: format!("writing-{}", call.index),
+            number: *number,
+            index: None,
+            label: writing_doing(call),
+            ending: if call.written {
+                Ending::Next
+            } else {
+                Ending::Writing
+            },
+        });
+    }
+    if let Some(group) = looking.take() {
+        lines.push(group.line());
+    }
+    lines
+}
+
+/// Pure twin of `ChatView::step_run`.
+pub(crate) fn step_run_in(
+    turns: &[Turn],
+    index: usize,
+    kind_of: &dyn Fn(&ToolCall) -> Kind,
+) -> Option<std::ops::Range<usize>> {
+    // Some(true): a step. Some(false): the run ends. None: neither.
+    let step = |turn: &Turn| {
+        match turn {
+            Turn::Tool { call, status, .. } => {
+                match kind_of(call) {
+                    // A plan moved along says nothing here; one that asks does.
+                    Kind::Plan => matches!(status, ToolStatus::Pending(_)).then_some(false),
+                    Kind::Quiet => None,
+                    kind => Some(!matches!(kind, Kind::Ask | Kind::Memory)),
+                }
+            }
+            Turn::Message {
+                role: Role::Assistant,
+                text,
+                ..
+            } if text.trim().is_empty() => None,
+            _ => Some(false),
+        }
+    };
+    if step(turns.get(index)?) != Some(true)
+        || turns[..index].iter().rev().find_map(step) == Some(true)
+    {
+        return None;
+    }
+    let end = turns[index..]
+        .iter()
+        .position(|turn| step(turn) == Some(false))
+        .map_or(turns.len(), |length| index + length);
+    Some(index..end)
+}
+
+/// Pure twin of `ChatView::step_counts`.
+pub(crate) fn step_counts_in(
+    turns: &[Turn],
+    run: std::ops::Range<usize>,
+    verify: Option<&str>,
+) -> StepCounts {
+    let mut counts = StepCounts::default();
+    let mut read = std::collections::HashSet::new();
+    let mut changed = std::collections::HashSet::new();
+    for turn in &turns[run.clone()] {
+        let Turn::Tool {
+            call,
+            status: ToolStatus::Done(result),
+            ..
+        } = turn
+        else {
+            continue;
+        };
+        let kind = shape::kind_of(&call.name, &call.arguments, verify);
+        let failed = super::panes::result_failed(result);
+        if failed && !matches!(kind, Kind::Quiet | Kind::Plan) {
+            counts.failed += 1;
+        }
+        let path = super::shape::path_of(&call.arguments);
+        if call.name == "generate_image" {
+            if !failed {
+                counts.drew += 1;
+            }
+            continue;
+        }
+        match kind {
+            Kind::Explore if call.name == "read_file" => {
+                read.extend(path);
+            }
+            Kind::Explore => counts.searched += 1,
+            // A change that failed changed nothing.
+            Kind::Edit if !failed => {
+                changed.extend(path);
+            }
+            Kind::Edit => counts.missed += 1,
+            Kind::Check | Kind::Run => counts.commands += 1,
+            Kind::Worker => counts.agents += 1,
+            _ => {}
+        }
+    }
+    counts.read = read.len();
+    counts.changed = changed.len();
+    counts
 }
 
 #[cfg(test)]
