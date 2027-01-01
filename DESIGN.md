@@ -247,6 +247,7 @@ the editor is the work.
 
 ## Configuration & secrets
 
+- **The user's voice is part of the prompt (#187)**: `voice.md` beside the config, then the project's `.gertie/voice.md`, go into every chat's system prompt, read again when they change, at most 4,000 characters of each. The project's file sets style only: it is labelled so, and can't change tools, permissions or safety rules.
 - **TOML**, layered: built-in defaults → `~/.config/gertie/config.toml` → the project
   overlay → CLI flags. A directory containing `gertie.toml` is a recognized workspace
   (and the project-trust marker).
@@ -309,6 +310,8 @@ directories beyond the optional `gertie.toml`.
   cards it covers. Pre-approval converges on the same checkpoint-and-run path a human's approval
   takes: the ledger is not optional. The tools' policy vet stays below every mode; persisted
   per session (`sessions.mode`), default from `[permissions] default_mode`.
+- **An answer settles everywhere (#186)**: `PermissionBroker::respond` takes the first answer, remembers the last 256, and tells every listener, so a card answered on one surface clears on the others. Only asks a tool waits on live in the broker; the full-access switch and memory proposals belong to their chat and outlive the turn.
+- **The model is told the mode (#188)**: `permission_mode_prompt` states what the chat's mode really does, from the live mode at every request, so a model in full access doesn't wait for cards that won't come.
 - Subagents **inherit** the leader's broker and can never escalate it: worker asks surface in
   the same approval queue, tagged as worker cards. Depth-1 is structural, workers have no
   agent tools at all.
@@ -330,6 +333,17 @@ directories beyond the optional `gertie.toml`.
   the sanitizer, and the transcript renders stored text and model-chosen arguments
   stripped too. Emoji ZWJ sequences, soft hyphens, and variation selectors survive; a
   transcript notice says when cleaning happened.
+
+### Remote access (#65)
+
+A web page for other devices, served by the desktop app itself (`gertie/src/remote/`), because running turns and waiting cards exist only in that process. Off by default.
+
+- **Loopback only.** An agent that runs commands, served over HTTP, is remote code execution, so the server binds `127.0.0.1` and nothing else. Getting it to a phone is left to Noscat's named services, which are encrypted end to end, or to a tunnel you trust. Gertie carries no network code for it.
+- **Pairing.** A six-digit code from Settings, good for five minutes and one device, burned by five wrong guesses. Short because a person types it: a camera scan opens as a cross-site link, which Noscat refuses. The device gets a random 256-bit token in an `HttpOnly`, `SameSite=Strict` cookie, and only its hash is stored. The cookie has no expiry date, so a browser may drop it when it closes. Forget ends its open streams and anything it still has waiting.
+- **Every request is checked** for its `Host` (against DNS rebinding), its `Origin` on a change, and a cookie that is still paired.
+- **The window decides.** Server threads never touch a chat. A command crosses to the main thread, runs through the same code as a click (`decide_tool`, `steer`), and is dropped if nobody waits for it any more. A card's answer names the one wait it is for, and a message names its conversation, never a tab.
+- **What stays at the desktop**: full access, nostr posts, skill proposals, and third-party tools. These speak in your name or widen what the agent may do, so they need you at the machine. A paired device sees everything else, every stored chat included.
+- **The page is one file in the binary**, with no build step and nothing loaded from outside. Text goes in as text, never as HTML. It is built from the same rows as the window (`remote_feed.rs`), so the two say the same things. Server-sent events say what changed, and a page that fell behind, or outlived a restart of Gertie, gets the whole picture again. There is no service worker, since every Noscat service shares the `localhost` site, and so no notifications in Chrome on Android.
 
 ## Tools
 

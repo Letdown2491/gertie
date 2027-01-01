@@ -6,7 +6,7 @@
 //! - Binds `127.0.0.1` only; off by default.
 //! - `Host` allowlist on every request (DNS-rebinding defense).
 //! - `Origin` match + `Sec-Fetch-Site` rejection + zero CORS headers.
-//! - One-time 128-bit pairing codes (5 min, max 10 fails / IP per 60s).
+//! - One-time 6-digit pairing codes (5 min, burned by 5 wrong guesses).
 //! - Session tokens are 256-bit random; only SHA-256 hashes touch SQLite.
 //! - Mutating commands never run on tokio threads: they cross to GPUI's
 //!   main thread over a channel and await a oneshot reply.

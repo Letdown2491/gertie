@@ -313,3 +313,13 @@ api_key_env = "MY_API_KEY"
 #[repo_map]
 #enabled = true
 #budget_tokens = 500
+
+# Remote access: your chats as a web page, for a browser here or on
+# another device. Off by default, and it only ever listens on 127.0.0.1;
+# Noscat (or a tunnel of your own) carries it further. Devices pair with
+# a code from Settings, Remote access, where all three are set as well.
+#[remote]
+#enabled = false
+#port = 7171
+#device_name = "my-laptop"   # only if Noscat calls this computer
+#                            # something else than its host name

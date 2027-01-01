@@ -153,12 +153,12 @@ When a chat has worked something out that you'll want again, type `/learn`. Gert
 
 The writing skill matches a voice sample: a `voice.md` beside your config, seeded on
 first run and yours to edit, or `.gertie/voice.md` to give one project its own. It
-sets the sentence length, word choice and punctuation the agent uses for anything you
-keep. With neither file, it falls back to the writing skill's own rules.
+sets the sentence length, word choice and punctuation the agent uses, in its replies as
+well as in anything you keep, and an edit reaches an open chat on its next turn. With neither file, it falls back to the writing skill's own rules.
 
 ## Memory
 
-The agent remembers across sessions, and you control every entry. Facts it proposes arrive as a seal in the words, after a few turns while you work or when you settle the session; keep, edit, or let them go. Links between memories you already have apply on their own, on a seal whose **let it go** undoes them. Once a week, in a quiet moment, the model looks over memories that overlap, are flagged or have never been used and suggests merges and retirements on one seal; it writes what it did to `dreams/` beside your memories. Entries cite the files they
+The agent remembers across sessions, and you control every entry. Facts it proposes arrive as a seal in the words, after a few turns while you work or when you settle the session; keep, edit, or let them go. Links between memories you already have apply on their own, on a seal whose **let it go** undoes them. Settings, Memory, **Automatic memory writes** can let new facts apply the same way, or turn all of it off. Once a week, in a quiet moment, the model looks over memories that overlap, are flagged or have never been used and suggests merges and retirements on one seal; it writes what it did to `dreams/` beside your memories. Entries cite the files they
 came from and are flagged when those files change; correcting an entry flags the ones
 that rested on it, for you to keep or archive. Rules that must always apply belong in
 `AGENTS.md` instead (one in a subdirectory applies when the agent works under it); the
@@ -190,11 +190,21 @@ The rail on the window's left edge puts live chats first: one square per chat th
 ## Settings
 
 Settings opens as a modal over the whole window, from the gear on the rail, `/settings`
-in the composer, or the palette (`ctrl-k`, `>settings`): seven sections in a left nav
-(Chat, Endpoints, Memory, Tools & agents, Skills, Design, Nostr), and every open lands on Chat. Every change
+in the composer, or the palette (`ctrl-k`, `>settings`): eight sections in a left nav
+(Chat, Endpoints, Memory, Tools & agents, Skills, Design, Nostr, Remote access), and every open lands on Chat. Every change
 saves the moment you make it, into your `config.toml` with its comments kept; MCP servers'
 `args` and `env` pass through untouched. Every change applies right away, to a turn that is
 already running too, and no restart is needed. Escape closes it, so does the ✕ in its corner.
+
+## Gertie on your phone
+
+Turn on **Settings, Remote access** and Gertie serves its chats as a web page on this computer. It looks like the window: your chats at the side, the conversation, and the work beside it or, on a phone, a tap away. You can read any chat, continue it, steer a turn that is running, answer questions, settle memories, and approve or refuse commands and edits. Whichever screen answers first wins, and the other one follows.
+
+To reach it from a phone, share it through [Noscat](https://github.com/Letdown2491/noscat). Settings says whether Noscat is running and sharing `gertie`, what to do if it isn't, and the address to open. Type the address into the phone's browser, or tap Open beside gertie in the Noscat app: scanning the QR code with the camera doesn't work there, because Noscat refuses links that come from outside. Then type the six-digit code from Settings. It lasts five minutes and pairs one device. A browser may forget the pairing when you close it completely, and then you pair again with a new code. **Open on this computer** pairs a browser here, with no Noscat.
+
+The page can tell you when a chat needs you or finishes while you look elsewhere: click **Notify me** once. Chrome on Android doesn't allow this from a page like Gertie's.
+
+Some things stay at the window: switching to full access, nostr posts, skill proposals, and MCP or other third-party tools. So do slash commands, new chats and the choice of model. A paired device can read every chat you have and approve commands, and a chat left in full access goes on in full access, so click **Forget** on a device you lose.
 
 ## MCP: your tools, its hands
 
@@ -223,3 +233,5 @@ and keep a record of the results.
 `gertie doctor` checks the setup end to end: config resolution, endpoint and key, MCP servers, agent pins, the session store, memory's health, and whether a newer release exists. Exit 0 means ready; every line says what it checked and what it found.
 
 When a turn feels slow, `providers.log` in Gertie's data folder (`~/.local/share/gertie/`) says where the time went: each reply's wait for its first word, its thinking and its answer, slow tools, and how long it waited on you. It holds timings and names only, never a prompt or a reply.
+
+When tool calls keep arriving with fields missing, start Gertie with `GERTIE_TOOL_LOG=<file>` and it writes down each call as an OpenAI-compatible endpoint sent it. That file does hold what the calls hold, so read it before you share it.
